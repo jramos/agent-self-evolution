@@ -6,6 +6,7 @@ B) SessionDB mining — extract real usage patterns and score with LLM-as-judge
 C) Golden sets — hand-curated JSONL files
 """
 
+import hashlib
 import json
 import logging
 import random
@@ -146,6 +147,26 @@ class EvalDataset:
             ).with_inputs("task_input")
             for ex in data
         ]
+
+
+def mined_split_group(source: str, session_id: object, task_input: str) -> str:
+    """The ``split_group`` key for an example mined from session history.
+
+    Keyed by session so a conversation's turns stay in one split, and scoped by
+    ``source`` so two importers that happen to reuse an id never merge. Only a
+    non-blank string counts as an id; anything else falls back to a hash of
+    ``task_input``, which callers must pass as the stored (truncated) text so
+    rows that persist identically also group identically. A blank id must not
+    become one shared key, or every id-less row would collapse into one group.
+
+    Identical prompts in different sessions, or under different sources, still
+    get different keys: that is duplicate-example leakage, a separate problem
+    this key does not address.
+    """
+    if isinstance(session_id, str) and session_id.strip():
+        return f"{source}:session:{session_id.strip()}"
+    digest = hashlib.sha256(task_input.encode("utf-8")).hexdigest()
+    return f"{source}:prompt:{digest}"
 
 
 def split_examples(

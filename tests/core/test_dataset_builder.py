@@ -1,5 +1,6 @@
 """Tests for dataset construction reproducibility."""
 
+import hashlib
 import json
 import os
 import random
@@ -13,6 +14,7 @@ from evolution.core.dataset_builder import (
     EvalExample,
     GoldenDatasetLoader,
     SyntheticDatasetBuilder,
+    mined_split_group,
     split_examples,
 )
 
@@ -444,3 +446,16 @@ class TestSplitGroupPersistence:
         }) + "\n")
         loaded = EvalDataset.load(tmp_path)
         assert [ex.split_group for ex in loaded.train] == [None]
+
+
+class TestMinedSplitGroup:
+    def test_session_id_keys_by_source_and_stripped_id(self):
+        assert mined_split_group("claude-code", " abc ", "x") == "claude-code:session:abc"
+
+    @pytest.mark.parametrize("session_id", ["", "   ", None, 123])
+    def test_blank_or_missing_session_id_falls_back_to_prompt_hash(self, session_id):
+        expected = "hermes:prompt:" + hashlib.sha256(b"do it").hexdigest()
+        assert mined_split_group("hermes", session_id, "do it") == expected
+
+    def test_same_id_in_two_sources_is_two_groups(self):
+        assert mined_split_group("copilot", "s", "x") != mined_split_group("hermes", "s", "x")
