@@ -1,5 +1,6 @@
 """Tests for evolution.tools.session_mining — Hermes session log mining."""
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from evolution.core.dataset_builder import EvalExample
+from evolution.core.dataset_builder import EvalDataset, EvalExample
 from evolution.core.external_importers import HermesSessionImporter
 from evolution.tools.session_mining import (
     CATEGORY_AGREED,
@@ -553,3 +554,70 @@ class TestBuildToolDatasetFromSessions:
         assert drops["short_task"] == 1
         # Judge-stage keys aren't present when the importer surfaces zero candidates.
         assert "judge_irrelevant" not in drops
+
+
+_AGREEING_SCORING = json.dumps({
+    "relevant": True, "correct_tool": "search_files", "confidence": 0.9,
+})
+
+
+class TestToolMiningSplitGroup:
+    """Mined tool-selection turns must keep their session identity to the
+    split, or one conversation lands in train and holdout at once."""
+
+    @pytest.fixture(autouse=True)
+    def _skill_source_env(self, tmp_path, monkeypatch):
+        fake_repo = tmp_path / "fake_skill_repo"
+        (fake_repo / "skills").mkdir(parents=True)
+        monkeypatch.setenv("SKILL_SOURCES_HERMES_REPO", str(fake_repo))
+
+    def test_examples_carry_session_group(self, manifest, mock_dspy_for_filter):
+        rf = _make_filter_with_scorer(manifest, _AGREEING_SCORING)
+        candidates = [
+            {"task_input": "Find Python tests", "invoked_tool": "search_files",
+             "source": "hermes", "session_id": "sess-a"},
+            {"task_input": "Find Rust tests", "invoked_tool": "search_files", "source": "hermes"},
+        ]
+
+        examples, _ = rf.filter_and_score(candidates, max_examples=10)
+
+        by_input = {ex.task_input: ex.split_group for ex in examples}
+        assert by_input["Find Python tests"] == "hermes:session:sess-a"
+        assert by_input["Find Rust tests"] == (
+            "hermes:prompt:" + hashlib.sha256(b"Find Rust tests").hexdigest()
+        )
+
+    def test_tool_dataset_keeps_sessions_whole(
+        self, manifest, session_dir, mock_dspy_for_filter, tmp_path,
+    ):
+        for k in range(10):
+            turns = []
+            for i in range(3):
+                turns.append({"role": "user", "content": f"Find the test files for module {k} part {i}"})
+                turns.append({"role": "assistant", "tool_calls": [{"function": {"name": "search_files"}}]})
+            _write_session(session_dir, f"s{k}", turns, session_id=f"sess-{k}")
+
+        def _init(self, model, manifest, seed=42):
+            populated = _make_filter_with_scorer(manifest, _AGREEING_SCORING)
+            self.__dict__.update(populated.__dict__)
+
+        out_dir = tmp_path / "dataset_out"
+        with patch.object(ToolRelevanceFilter, "__init__", _init):
+            dataset, _ = build_tool_dataset_from_sessions(
+                manifest=manifest,
+                target_tool="search_files",
+                output_path=out_dir,
+                model="test-model",
+                max_examples=100,
+            )
+
+        assert len(dataset.all_examples) == 30
+        slots: dict[str, set[str]] = {}
+        for split in ("train", "val", "holdout"):
+            for ex in getattr(dataset, split):
+                slots.setdefault(ex.split_group, set()).add(split)
+        assert set(slots) == {f"hermes:session:sess-{k}" for k in range(10)}
+        assert all(len(s) == 1 for s in slots.values()), slots
+
+        reloaded = EvalDataset.load(out_dir)
+        assert {ex.split_group for ex in reloaded.all_examples} == set(slots)
