@@ -583,6 +583,36 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
     `json_object`); #196 (`--skill-source-dir <parent> --skill <name>` already evolves any
     `<dir>/<name>/SKILL.md`, verified with a dry-run).
 
+- **2026-11-30** — #184 (reject an unchanged skill candidate) **fixed** on the skill path.
+  `_is_unchanged_candidate` runs immediately after the optimizer's candidate is reassembled and
+  compares it with the baseline body put through the same `reassemble_skill`, so the comparison is
+  between deployable files rather than raw optimizer output: surrounding whitespace and a mimicked
+  frontmatter block the reassembly strips both count as unchanged, while any internal edit counts
+  as a change. A match writes a `reject` decision with `reason: unchanged_candidate` and returns
+  before static checks, holdout scoring and any closed-loop run, so the check also saves the judge
+  calls (and, in `weak_signal`, the closed-loop spend) that previously went into scoring a copy of
+  the baseline. The payload mirrors the static-failure variant, including
+  `decision_signal: "synthetic"`, rather than introducing a new signal value consumers do not
+  handle. Tests drive the real `evolve()` flow: three unchanged variants rejected in `healthy` with
+  the holdout scorer never called, the `weak_signal` case rejected without `force_run`, and a
+  negative control where a one-character internal change under the same zero-delta setup still
+  reaches the gate and deploys. Red before the fix: all three `healthy` variants recorded
+  `deploy`. Tools and prompt-section paths remain an open action item.
+  Review of the first pass found that the short-circuit **blocked the compiled-floor fallback**:
+  `resolve_floor_fallback` is documented to deploy the floor even when GEPA produced a no-op
+  candidate — common on saturated baselines, exactly where the floor matters — and the early
+  return fired before the floor was ever evaluated, turning a `floor_fallback` deploy into a
+  reject. Nothing exercised the floor through `evolve()`, so the suite stayed green. Now the
+  short-circuit applies only when no floor compiled; otherwise the run continues and the unchanged
+  candidate is vetoed at the fallback decision, so the outcome is the floor or a reject, never the
+  copy — which also covers a closed-loop re-run of the baseline's own text scoring a gain by chance.
+  The same review caught two record-keeping gaps: the early return skipped the search ledger,
+  dropping precisely the seed-win runs the ledger exists to measure (a bias, not just sparsity),
+  and it omitted `pr_created` and the `--apply`/`--patch` stderr notices, leaving a `--patch`
+  caller with empty stdout and no reason. All three fixed; the notices are now one helper shared
+  with the normal reject path. 9 tests, the floor veto mutation-verified (removing it ships the copy
+  with `reason: passed`); full non-slow suite green (1866 passed), ruff clean.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -604,7 +634,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #154, #179 | **Importer and dataset-builder hardening** — malformed JSON raises our own error; non-UTF8 session files are skipped instead of crashing the importer | Two sites extract a JSON substring and then parse it unguarded, so a bracketed-but-malformed payload escapes as a raw decode error. Separately, `UnicodeDecodeError` is uncaught where legacy session files and the Claude Code history log are decoded — and the history log is the likelier of the two to be mixed-encoding. | `evolution/core/dataset_builder.py`, `evolution/core/external_importers.py` | **DONE** — both extract-then-parse sites route through shared guarded helpers that also check element shape; both decode sites widened (`UnicodeDecodeError` on the legacy read, `errors="replace"` on the history log, where decoding happens during iteration outside the per-line guard); no new dependency — see review log, 2026-08-31 | ✅ |
 | — (found in review) | **Authoritative failure sets** — a pytest run that could not answer must not be scored as "nothing failed" | `failing_tests` discarded the exit code, and the failure parser returns an empty set on unrecognised output, so a timed-out, killed or uncollectable run certified a wrong repair as `correct` through the oracle gate. Demonstrated against the real gate. | `evolution/code/worktree.py` (`failing_tests`), `evolution/code/harvest.py` (`_failures`), `evolution/code/gate.py` (the parser) | **DONE** — the seam refuses a run that produced **no failure evidence and no authoritative exit**; the same guard added to both regression floors and the held-out check; `harvest._failures` delegates instead of re-parsing; a distinct error type keeps the ledger honest, and an inconclusive run while scoring counts as a failed seed rather than a dropped organism — see review log, 2026-08-31 | ✅ |
 | #174 (partial) | **MIPROv2 fallback receives the held-out valset** | The fallback optimizer compiles without `valset` while the primary path passes it, so a fallback run loses its held-out set for internal candidate selection. Narrow: deploy integrity is unaffected, since the deploy gate runs its own held-out behavioral validation downstream. | `evolution/skills/evolve_skill.py` (`_default_mipro_runner`) | **DONE** — the fallback receives the held-out split, with `valset or None` so an empty split keeps the optimizer's internal behaviour rather than crashing the path that exists to survive a GEPA failure. `num_trials` stays excluded (mutually exclusive with the `auto` preset) — see review log, 2026-08-31 | ✅ |
-| #184 (+ #147, #209) | **Reject a skill candidate identical to the baseline** before any gate scores it | An unchanged body has zero growth, so the synthetic gate reduces to `mean >= 0` / non-inferiority, which a zero delta passes; the behavioral gate decides only in `weak_signal`. Reproduced: verbatim, whitespace-padded and frontmatter-mimicking copies each recorded `deploy`. Reverses the 2026-07-06 #147 skip. | `evolution/skills/evolve_skill.py` (post-GEPA, before `validate_static`) | **REBUILD** | open |
+| #184 (+ #147, #209) | **Reject a skill candidate identical to the baseline** before any gate scores it | An unchanged body has zero growth, so the synthetic gate reduces to `mean >= 0` / non-inferiority, which a zero delta passes; the behavioral gate decides only in `weak_signal`. Reproduced: verbatim, whitespace-padded and frontmatter-mimicking copies each recorded `deploy`. Reverses the 2026-07-06 #147 skip. | `evolution/skills/evolve_skill.py` (post-GEPA, before `validate_static`) | **DONE** — `_is_unchanged_candidate` compares the reassembled deploy file with the baseline put through the same reassembly; a match writes `reason: unchanged_candidate` and returns before static checks, holdout scoring and any closed-loop run when no compiled floor exists; with a floor, the unchanged candidate is vetoed at the fallback decision instead so the floor can still deploy — see review log, 2026-11-30 | ✅ |
 | #184 (follow-up) | **Same check for the tools and prompt-section evolvers** | Neither compares the candidate to the baseline; the prompt gate's `decide()` passes on `n_losses == 0`, so an identical section likely deploys after a full closed-loop run. The prompt path needs a decision about the `--compile-floor` fallback when the evolved text is unchanged. | `evolution/tools/evolve_tool.py`, `evolution/prompts/evolve_prompt_section.py` (`evolved_text`) | **REBUILD** | open |
 | #211 | **Group-aware split for mined data** — whole sessions go to one split | Mined turns from one conversation land in train and holdout (simulated: 8/12 sessions straddled the boundary); inflates holdout and narrows the bootstrap interval. Both skill and tool mining paths. | `evolution/core/dataset_builder.py` (`EvalExample`, `split_examples`), `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **REBUILD** — group on `(source, session_id)`, blank id = missing, fallback `(source, task_input)`; keep configured ratios | open |
 | #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **REBUILD** | open |
