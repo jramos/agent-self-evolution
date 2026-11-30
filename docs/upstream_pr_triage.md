@@ -629,21 +629,28 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   while an older checkout re-saving a newer file drops the key (read-compatible, not round-trip).
   Upstream's version was not adopted: it hardcodes 50/25/25 and seed 0, always places the largest
   session in train, and covers only the skill importer.
-  `gate_decision.json` now records `dataset.split_groups` (distinct groups per split) when a dataset
-  is grouped, and both evolvers warn — decision rule unchanged, per the owner's warn-only call —
-  when the holdout has fewer sessions than `min_holdout_size`, since the paired bootstrap resamples
-  correlated rows as independent. The holdout-too-small exit now notes that session grouping can
-  shorten the holdout.
+  `gate_decision.json` now records `dataset.split_groups` (distinct groups per split, an ungrouped
+  row counting as one) when a dataset is grouped, and both evolvers warn when the holdout has fewer
+  independent groups than `min_holdout_size` and more rows than groups, since the paired bootstrap
+  resamples correlated rows as independent. The warning leaves the decision rule unchanged; making
+  it a gate belongs with a session-level bootstrap. The holdout-too-small exit now notes that
+  session grouping can shorten the holdout, and the skill path exits before optimization if a
+  grouped split leaves val empty — reachable under `--closed-loop-gate-primary`, which skips the
+  holdout exit.
   Both reviews of the plan changed it before any code: the first caught a val guard that crashed
   on degenerate ratios, a key hashing the raw rather than stored prompt, a truncated 64-bit hash,
   and an unstated effective-sample problem; the second caught planned tests that a wrong
   implementation would pass (an unpinned guard target, alphabetical first-seen order hiding key
   sorting, helpers never shown to print, a key-set check standing in for byte identity).
-  47 tests across the core splitter, both mining paths end to end through the real filters and
+  Branch review then tightened the warning: it had fired when every holdout row was its own group
+  (no correlation to warn about) and printed "0 rows from 0 sessions" for an empty holdout, and it
+  called distinct groups "sessions" although an ungrouped row counts as one.
+  54 tests across the core splitter, both mining paths end to end through the real filters and
   dataset builders, both payloads, and both CLIs. Mutation-checked: reverting to a row shuffle,
-  cutting by group count, dropping the key at either importer, hashing the raw prompt, and counting
-  rows instead of distinct groups each fail at least one test. No existing test was edited; full
-  non-slow suite green (1913 passed), ruff clean.
+  cutting by group count, dropping the key at either importer, hashing the raw prompt on either
+  path, counting rows instead of distinct groups, and appending the exit hint unconditionally each
+  fail at least one test. No existing assertion changed (one test import was widened); full
+  non-slow suite green (1920 passed), ruff clean.
   **Residuals, each its own future item:** (a) the paired bootstrap still treats correlated holdout
   rows as independent — the warning surfaces it, a session-level bootstrap would fix it; (b) the
   filters' caps select by message, so a session can be kept in part (no leakage once grouped, but

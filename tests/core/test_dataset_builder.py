@@ -478,9 +478,24 @@ class TestSplitGroupCounts:
     def test_warning_below_threshold(self):
         ds = EvalDataset(train=_rows(5), holdout=_grouped([("a", 7), ("b", 7)]))
         assert holdout_group_warning(ds, 10) == (
-            "Holdout has 14 rows from 2 sessions; the bootstrap treats them as "
-            "14 independent observations, so the interval is narrower than the "
-            "evidence supports."
+            "Holdout has 14 rows from only 2 independent groups (a mined session "
+            "counts once); the bootstrap treats them as 14 independent observations, "
+            "so the interval is narrower than the evidence supports."
+        )
+
+    def test_no_warning_when_every_holdout_row_is_its_own_group(self):
+        ds = EvalDataset(holdout=_grouped([(f"g{i}", 1) for i in range(5)]))
+        assert holdout_group_warning(ds, 10) is None
+
+    def test_no_warning_for_empty_holdout(self):
+        ds = EvalDataset(train=_grouped([("a", 30)]))
+        assert holdout_group_warning(ds, 10) is None
+
+    def test_ungrouped_holdout_rows_count_as_independent(self):
+        ds = EvalDataset(holdout=_grouped([("a", 4), ("b", 4)]) + _rows(8))
+        assert holdout_group_warning(ds, 10) is None
+        assert holdout_group_warning(ds, 11).startswith(
+            "Holdout has 16 rows from only 10 independent groups"
         )
 
     def test_no_warning_at_or_above_threshold(self):

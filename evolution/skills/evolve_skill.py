@@ -970,6 +970,17 @@ def evolve(
                 )
                 sys.exit(1)
 
+            # One session larger than the val+holdout share can leave val empty,
+            # and --closed-loop-gate-primary skips the holdout exit above, so an
+            # empty valset would otherwise fail late inside the optimizer.
+            if not dataset.val and split_group_counts(dataset) is not None:
+                console.print(
+                    "[red]✗ Validation split is empty: mined rows are split by session, "
+                    "and one session took the whole train share. Mine more sessions or "
+                    "raise val_ratio.[/red]"
+                )
+                sys.exit(1)
+
             # Guard: GEPA's reflective batch sampler asserts
             # len(trainset) >= reflection_minibatch_size mid-optimization
             # (gepa/strategies/batch_sampler.py). Catch the misconfiguration

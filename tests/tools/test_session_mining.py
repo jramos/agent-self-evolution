@@ -587,6 +587,20 @@ class TestToolMiningSplitGroup:
             "hermes:prompt:" + hashlib.sha256(b"Find Rust tests").hexdigest()
         )
 
+    def test_group_uses_stored_truncated_prompt(self, manifest, mock_dspy_for_filter):
+        rf = _make_filter_with_scorer(manifest, _AGREEING_SCORING)
+        prefix = "Find " + "x" * 2100
+        candidates = [
+            {"task_input": prefix + "A", "invoked_tool": "search_files", "source": "hermes"},
+            {"task_input": prefix + "B", "invoked_tool": "search_files", "source": "hermes"},
+        ]
+
+        examples, _ = rf.filter_and_score(candidates, max_examples=10)
+
+        assert len(examples) == 2
+        expected = "hermes:prompt:" + hashlib.sha256(prefix[:2000].encode()).hexdigest()
+        assert [ex.split_group for ex in examples] == [expected, expected]
+
     def test_tool_dataset_keeps_sessions_whole(
         self, manifest, session_dir, mock_dspy_for_filter, tmp_path,
     ):

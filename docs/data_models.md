@@ -568,7 +568,7 @@ Runs of `evolution.tools.evolve_tool` write the same schema with four extra top-
 
 | Field | Type | Notes |
 |---|---|---|
-| `dataset.split_groups` | `{"train": int, "val": int, "holdout": int}` | Present only when some example carries a `split_group` (today: `--eval-source sessiondb` on either path). Counts **distinct** groups per split, an ungrouped row counting as one. Compare `split_groups.holdout` with `size_holdout`: many rows from few sessions means the paired bootstrap, which resamples rows as independent, reports a narrower interval than the evidence supports — the run also prints a warning when `split_groups.holdout` is below `min_holdout_size`. |
+| `dataset.split_groups` | `{"train": int, "val": int, "holdout": int}` | Present only when some example carries a `split_group` (today: `--eval-source sessiondb` on either path). Counts **distinct** groups per split, an ungrouped row counting as one. Compare `split_groups.holdout` with `size_holdout`: many rows from few sessions means the paired bootstrap, which resamples rows as independent, reports a narrower interval than the evidence supports — the run also prints a warning when `split_groups.holdout` is below `min_holdout_size` and smaller than `size_holdout`. A grouped dataset whose split leaves val empty exits before optimization on the skill path (the tool path's holdout exit already catches it). |
 
 ### Schema v5 additions
 

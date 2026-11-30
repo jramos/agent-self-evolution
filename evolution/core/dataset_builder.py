@@ -191,17 +191,20 @@ def split_group_counts(dataset: EvalDataset) -> Optional[dict[str, int]]:
 
 
 def holdout_group_warning(dataset: EvalDataset, min_holdout_size: int) -> Optional[str]:
-    """A warning when a grouped holdout has fewer sessions than the gate's
-    minimum: rows from one session are correlated, but the paired bootstrap
-    resamples them as independent observations."""
+    """A warning when a grouped holdout has fewer independent groups than the
+    gate's minimum and more rows than groups: rows from one session are
+    correlated, but the paired bootstrap resamples them as independent
+    observations. An ungrouped row is its own independent group."""
     counts = split_group_counts(dataset)
-    if counts is None or counts["holdout"] >= min_holdout_size:
+    if counts is None:
         return None
-    n_rows = len(dataset.holdout)
+    n_rows, n_groups = len(dataset.holdout), counts["holdout"]
+    if n_groups >= min_holdout_size or n_rows <= n_groups:
+        return None
     return (
-        f"Holdout has {n_rows} rows from {counts['holdout']} sessions; the bootstrap "
-        f"treats them as {n_rows} independent observations, so the interval is "
-        f"narrower than the evidence supports."
+        f"Holdout has {n_rows} rows from only {n_groups} independent groups (a mined "
+        f"session counts once); the bootstrap treats them as {n_rows} independent "
+        f"observations, so the interval is narrower than the evidence supports."
     )
 
 

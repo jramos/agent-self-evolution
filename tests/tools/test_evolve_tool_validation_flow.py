@@ -1130,13 +1130,20 @@ class TestToolGroupedDatasetConsoleWiring:
     def test_warns_when_holdout_has_few_sessions(self, tmp_path):
         code, out = self._run(tmp_path, _grouped_tool_rows(10, 6))
         assert code == 1
-        assert "sessions; the bootstrap treats them as" in out
+        assert "independent groups (a mined session counts once); the bootstrap treats them as" in out
 
     def test_no_warning_for_ungrouped_dataset(self, tmp_path):
         rows = [EvalExample(task_input=f"t{i}", expected_behavior="write_file") for i in range(60)]
         code, out = self._run(tmp_path, rows)
         assert code == 1
-        assert "sessions; the bootstrap" not in out
+        assert "the bootstrap treats them as" not in out
+
+    def test_holdout_exit_has_no_session_hint_when_ungrouped(self, tmp_path):
+        rows = [EvalExample(task_input=f"t{i}", expected_behavior="write_file") for i in range(12)]
+        code, out = self._run(tmp_path, rows)
+        assert code == 1
+        assert "Holdout has only" in out
+        assert "split by session" not in out
 
     def test_holdout_exit_names_sessions_when_grouped(self, tmp_path):
         code, out = self._run(tmp_path, _grouped_tool_rows(2, 6))

@@ -1151,12 +1151,34 @@ class TestGroupedDatasetConsoleWiring:
         )
         code, out = self._run(skill_dir, ds, monkeypatch)
         assert code == 1
-        assert "Holdout has 12 rows from 3 sessions" in out
+        assert "Holdout has 12 rows from only 3 independent groups" in out
 
     def test_no_warning_for_ungrouped_dataset(self, skill_dir, monkeypatch):
         code, out = self._run(skill_dir, _fake_skill_dataset(), monkeypatch)
         assert code == 1
-        assert "sessions; the bootstrap" not in out
+        assert "the bootstrap treats them as" not in out
+
+    def test_holdout_exit_has_no_session_hint_when_ungrouped(self, skill_dir, monkeypatch):
+        ds = EvalDataset(
+            train=_fake_skill_dataset().train,
+            val=_fake_skill_dataset().val,
+            holdout=_fake_skill_dataset().holdout[:4],
+        )
+        code, out = self._run(skill_dir, ds, monkeypatch)
+        assert code == 1
+        assert "Holdout has only 4 examples" in out
+        assert "split by session" not in out
+
+    def test_empty_val_from_grouping_exits_before_optimization(self, skill_dir, monkeypatch):
+        ds = EvalDataset(
+            train=_grouped_rows([("a", 20)]),
+            val=[],
+            holdout=_grouped_rows([(f"h{i}", 1) for i in range(12)]),
+        )
+        code, out = self._run(skill_dir, ds, monkeypatch)
+        assert code == 1
+        assert "Validation split is empty" in out
+        assert "exceeds trainset size" not in out
 
     def test_holdout_exit_names_sessions_when_grouped(self, skill_dir, monkeypatch):
         ds = EvalDataset(
