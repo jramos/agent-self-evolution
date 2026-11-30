@@ -82,15 +82,20 @@ class EvalExample:
     difficulty: str = "medium"  # easy, medium, hard
     category: str = "general"  # Category for stratified eval
     source: str = "synthetic"  # synthetic, sessiondb, golden
+    # Rows sharing a non-None key land in the same train/val/holdout split.
+    split_group: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "task_input": self.task_input,
             "expected_behavior": self.expected_behavior,
             "difficulty": self.difficulty,
             "category": self.category,
             "source": self.source,
         }
+        if self.split_group is not None:
+            d["split_group"] = self.split_group
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "EvalExample":
@@ -153,6 +158,13 @@ def split_examples(
 ) -> EvalDataset:
     """Shuffle ``examples`` and split into train/val/holdout.
 
+    Rows that share a non-None ``split_group`` (e.g. turns mined from one
+    conversation) always land in the same split, so a holdout never scores
+    rows whose siblings were trained on. Groups are taken in first-seen order,
+    shuffled with ``seed``, and assigned whole by how many rows were placed
+    before them against the row-count cut points. Ungrouped input is every
+    row its own group, which splits exactly as a plain row shuffle would.
+
     Ratios are normalized internally — they don't need to sum to 1. Empty
     input returns an empty dataset. All three ratios are required (no
     defaults) so callers can't drift from EvolutionConfig defaults silently.
@@ -160,18 +172,40 @@ def split_examples(
     if not examples:
         return EvalDataset()
 
-    shuffled = list(examples)
-    random.Random(seed).shuffle(shuffled)
+    groups: list[list[EvalExample]] = []
+    index: dict[str, int] = {}
+    for ex in examples:
+        if ex.split_group is None:
+            groups.append([ex])
+        elif ex.split_group in index:
+            groups[index[ex.split_group]].append(ex)
+        else:
+            index[ex.split_group] = len(groups)
+            groups.append([ex])
+    random.Random(seed).shuffle(groups)
 
-    n_total = len(shuffled)
+    n_total = len(examples)
     ratio_sum = train_ratio + val_ratio + holdout_ratio
     n_train = max(1, int(n_total * train_ratio / ratio_sum))
     n_val = max(1, int(n_total * val_ratio / ratio_sum))
 
+    parts: tuple[list[list[EvalExample]], ...] = ([], [], [])
+    placed = 0
+    for group in groups:
+        slot = 0 if placed < n_train else 1 if placed < n_train + n_val else 2
+        parts[slot].append(group)
+        placed += len(group)
+    train_g, val_g, holdout_g = parts
+    # A large group can overshoot the train cut and leave val empty. For
+    # ungrouped input val is only empty when train took every row, which leaves
+    # holdout empty too — so this can never change an ungrouped split.
+    if not val_g and holdout_g:
+        val_g.append(holdout_g.pop(0))
+
     return EvalDataset(
-        train=shuffled[:n_train],
-        val=shuffled[n_train:n_train + n_val],
-        holdout=shuffled[n_train + n_val:],
+        train=[ex for g in train_g for ex in g],
+        val=[ex for g in val_g for ex in g],
+        holdout=[ex for g in holdout_g for ex in g],
     )
 
 
