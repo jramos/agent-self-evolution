@@ -179,6 +179,8 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
     `material_diff` separately so a run never claims a deployable win when the saved `SKILL.md` is
     byte-identical to baseline — is largely subsumed here: an identical artifact scores ~0 improvement and our
     behavioral deploy gate won't deploy it. Low-value belt-and-suspenders; parked, not adopted. SKIP.
+    *(Rationale wrong — corrected 2026-11-29: in the default band the behavioral gate does not decide, and a
+    zero delta passes the synthetic gate.)*
 - **2026-07-06** — #142 (partial, symlink-aware skill resolver) **fixed**. `HermesSkillSource` discovery used
   `Path.rglob("SKILL.md")` at three sites; `rglob` refuses to descend into **symlinked** directories on Python
   <3.13 (the `recurse_symlinks` kwarg is 3.13-only), so a Hermes layout that symlinks user-installed skills into
@@ -483,6 +485,104 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   behavioural validation downstream.
   8 tests, full non-slow suite green (1836 passed, +8), ruff clean.
 
+- **2026-11-29** — Quarterly sweep. Backlog **92 → 108 open**: 25 opened (#192 opened *and*
+  closed inside the window), 9 closed — 8 of them previously tracked (#112, #142, #146, #157, #168,
+  #176, #179, #180). Upstream merged nothing; this fork is **162 ahead, 0 behind**. Of the **24 new
+  open PRs** (#184–#211): **6** carry an idea worth rebuilding, **1** goes to a measure-first
+  investigation, **15** SKIP, **2** do-not-merge. Unlike recent cycles, the yield is not gaps
+  upstream built that we skipped — three are **defects in our own deploy path** that upstream
+  contributors happened to describe while fixing upstream's tree. Four reviewers ran in parallel
+  (cluster confirmation, data/importers, gates/guards, compat/providers); the two gate facts below
+  were re-verified in code before being recorded.
+  - **Correction to the 2026-07-06 #147 disposition.** #184 (and #209, independently) propose
+    rejecting a run whose optimizer returned the skill unchanged. We skipped #147's version of this on
+    the grounds that "our behavioral deploy gate won't deploy it." That is false on the default path:
+    the closed-loop gate decides only in the `weak_signal` band or under `--closed-loop-gate-primary`
+    (`_should_use_cl_primary`), and an unchanged body has zero growth, so the synthetic gate reduces to
+    `mean >= 0` (or a non-inferiority bound) — which a zero delta clears. Reproduced against the real
+    `evolve()` flow: a verbatim, whitespace-padded, or frontmatter-mimicking copy of the baseline body
+    each recorded `decision: deploy` in the `healthy` band. Promoted to an action item; the skill path
+    is fixed in the same PR as this entry (below). The tools and prompt-section evolvers have no
+    equivalent check either; the prompt gate's `decide()` passes on `n_losses == 0`, so an identical
+    section would likely deploy after a full closed-loop run.
+  - **#211** (sunghunkwag, keep mined conversation turns in the same split) — **verified leakage.**
+    Importers record a session id per message, but `filter_and_score` builds `EvalExample` without
+    it (the dataclass has no field for one) and `split_examples` shuffles row by row — on both the
+    skill and the tool mining paths. Simulated through the real filter and splitter: all 12 sessions
+    of 4 turns spanned more than one split, 8 had turns in both train and holdout. GEPA can learn
+    session-specific detail from train that scores on the sibling holdout turns, and the paired
+    bootstrap treats correlated holdout rows as independent, so the interval is too narrow. Scope is
+    the sessiondb source (not the default). REBUILD: group-aware split on `(source, session_id)`, a
+    blank id treated as missing, falling back to `(source, task_input)`, which also closes the
+    duplicate-prompt leak; keep our configured ratios rather than the PR's fixed 50/25/25.
+  - **#206** (MaxFreedomPollard, harden relevance-scoring JSON) — **verified, wider than the PR.**
+    `parse_scoring_json` was untouched by the 2026-08-31 hardening: a string `"relevant": "false"` is
+    truthy and admits irrelevant messages; a stray `{` before the payload discards valid JSON; and on
+    the tool path a non-string `correct_tool` reaches `.strip()` unguarded and **crashes the mining
+    run** (reproduced). REBUILD: strict boolean reader shared by both paths, an object scan instead of
+    first-`{` trust, type checks at the validator.
+  - **#205** (MaxFreedomPollard, harden synthetic test-case extraction) — the crash half is already
+    fixed here; the remainder is the opposite failure: a greedy first-`[`-to-last-`]` match rejects
+    valid output when prose around a fenced payload contains brackets, a `{"test_cases": [...]}`
+    wrapper fails the list-shape check, and one `null` item fails the whole list — each aborting the
+    run after its single expensive generation call. REBUILD, bundled with #206.
+  - **#201** (Mrtcdq, content-retention guard) and **#202** (sunghunkwag, lesson probes), both from
+    upstream issue #200 ("optimizer deletes critical incident-lesson content and scores higher") —
+    **the issue's premise holds here.** A candidate that *shrinks* the skill falls into the
+    zero-required-improvement branch of `resolve_decision_rule`, and in the `healthy` band its only
+    deploy evidence is the judge's holdout mean, where the default `balanced` profile weights
+    conciseness at 0.2. Our lesion finding shows the behavioral gate would catch a load-bearing
+    deletion — but only when that gate decides *and* the suite exercises the deleted content.
+    #201's hard ≥60%-retained floors are not the fix: they block legitimate compression, are
+    gameable by keeping a paragraph's distinctive tokens, and test text rather than behavior (the
+    family of the Jaccard check rejected under #133). REBUILD #201 as a verdict-neutral deletion
+    report in the dossier and `gate_decision.json`. #202's lesion-validated probe is our own
+    methodology, but its implementation is circular (a single LM call with the skill text in
+    context can echo a `must_include` phrase back), single-rep, and substring-graded. REBUILD the
+    idea on our harness: a lesion arm in `suite_discrimination.classify_task` with reps and a flip
+    floor labels `guards` tasks, which are re-run on every candidate — even in the `healthy` band —
+    and veto on regression. Pilot before building.
+  - **#207** (oluxid, routing evaluation), from upstream issue #186 — issue's premise does not apply
+    to skills here (`reassemble_skill` preserves frontmatter, so we never mutate a description and
+    cannot cause description competition; tool competition is already measured through
+    `expected_tools`/`forbidden_tools` with the full toolset). The PR itself is a single-`Predict`
+    selector stand-in with point-estimate acceptance and a core→skills layering violation. But
+    discovery is non-inferable — an agent knows a skill exists only through its description — which
+    is exactly where our findings say text moves behavior. INVESTIGATE with a kill-gate: ~30
+    hand-labelled queries over a real catalog through `claude -p --plugin-dir`, scored on the `Skill`
+    call; kill if baseline routing is already high, as with #132.
+  - **DSPy pin** (#189, #190, #210 are on dspy 3.4/3.5). Their fixes are all upstream's pre-3.x
+    API — the settled compat cluster. But probing a bump surfaced breaks the mocked suite does not
+    see. On **3.4.1** the full non-slow suite passes, yet the new default `engine="auto"` routes
+    OpenAI/OpenRouter/Anthropic calls past litellm, so the litellm callbacks behind `CostLedger`,
+    the `--max-cost-usd` kill switch and the auth abort stop firing at every `dspy.LM(...)` site that
+    passes neither `request_timeout` nor `num_retries`. On **3.5.0**: 7 failures; `LM.forward` is
+    gone, so the Codex/Nous OAuth-refresh subclasses become dead code while calls still succeed; the
+    default adapter moves to XML, so judge and proposer scores are not comparable across the bump;
+    and `openai/*` with a custom `api_base` goes to `/v1/responses`. `uv lock` also resolves dspy 3.5
+    against our gepa SHA despite the version conflict. Disposition: do not bump yet; have Dependabot
+    ignore `dspy`/`gepa` so the bump stays a planned migration (3.4 ≈ a day: `engine="litellm"` at
+    `instantiate_lm`, route direct `dspy.LM(` sites through it, drop the gepa override for 0.1.4, a
+    test that the callback fires, a live smoke; 3.5 adds the OAuth rewrite, `model_type="chat"`, and
+    an adapter decision with re-baselining).
+  - **#187** (EmilianoCuti) — validate-full cluster, but commits two run-output directories and a
+    script carrying a credential-shaped value and a contributor's local home path. Do-not-merge.
+  - **#209** (baz2024, "Set up DevCo") — a third-party orchestration template applied to a divergent
+    fork and opened upstream: an 8k-line parallel package, sprint ledgers and docs under the fork's
+    internal codes, and a `.claude/settings.json` registering a repo-supplied `PreToolUse` hook that
+    would run on every Bash/Write/Edit for anyone using Claude Code in the repo. No credentials found
+    (6 large test files exceeded the diff API and were not scanned). Do-not-merge, next to #69. Its
+    one relevant idea — a `skill_changed` flag — corroborates #184.
+  - **Remaining SKIPs**, by cluster: validate-full / extraction / "make the loop evolve" #185, #188,
+    #191, #193, #194, #204, #208 (#193's host-repo pytest run was removed here on purpose in favor
+    of closed-loop validation); GEPA/DSPy compat #189, #190, #210 (#210's "GuardedProposer" reverts
+    to the parent on a missing marker, which our proposers deliberately refuse — a revert manufactures
+    a candidate identical to its parent); providers #195, #197, #198, #203 (#195/#198 are identical
+    diffs keyed to one model name; #203's class-wide `supports_response_schema` override addresses a
+    path we barely reach — every output field is `str` and JSONAdapter already retries with plain
+    `json_object`); #196 (`--skill-source-dir <parent> --skill <name>` already evolves any
+    `<dir>/<name>/SKILL.md`, verified with a dry-run).
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -504,6 +604,14 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #154, #179 | **Importer and dataset-builder hardening** — malformed JSON raises our own error; non-UTF8 session files are skipped instead of crashing the importer | Two sites extract a JSON substring and then parse it unguarded, so a bracketed-but-malformed payload escapes as a raw decode error. Separately, `UnicodeDecodeError` is uncaught where legacy session files and the Claude Code history log are decoded — and the history log is the likelier of the two to be mixed-encoding. | `evolution/core/dataset_builder.py`, `evolution/core/external_importers.py` | **DONE** — both extract-then-parse sites route through shared guarded helpers that also check element shape; both decode sites widened (`UnicodeDecodeError` on the legacy read, `errors="replace"` on the history log, where decoding happens during iteration outside the per-line guard); no new dependency — see review log, 2026-08-31 | ✅ |
 | — (found in review) | **Authoritative failure sets** — a pytest run that could not answer must not be scored as "nothing failed" | `failing_tests` discarded the exit code, and the failure parser returns an empty set on unrecognised output, so a timed-out, killed or uncollectable run certified a wrong repair as `correct` through the oracle gate. Demonstrated against the real gate. | `evolution/code/worktree.py` (`failing_tests`), `evolution/code/harvest.py` (`_failures`), `evolution/code/gate.py` (the parser) | **DONE** — the seam refuses a run that produced **no failure evidence and no authoritative exit**; the same guard added to both regression floors and the held-out check; `harvest._failures` delegates instead of re-parsing; a distinct error type keeps the ledger honest, and an inconclusive run while scoring counts as a failed seed rather than a dropped organism — see review log, 2026-08-31 | ✅ |
 | #174 (partial) | **MIPROv2 fallback receives the held-out valset** | The fallback optimizer compiles without `valset` while the primary path passes it, so a fallback run loses its held-out set for internal candidate selection. Narrow: deploy integrity is unaffected, since the deploy gate runs its own held-out behavioral validation downstream. | `evolution/skills/evolve_skill.py` (`_default_mipro_runner`) | **DONE** — the fallback receives the held-out split, with `valset or None` so an empty split keeps the optimizer's internal behaviour rather than crashing the path that exists to survive a GEPA failure. `num_trials` stays excluded (mutually exclusive with the `auto` preset) — see review log, 2026-08-31 | ✅ |
+| #184 (+ #147, #209) | **Reject a skill candidate identical to the baseline** before any gate scores it | An unchanged body has zero growth, so the synthetic gate reduces to `mean >= 0` / non-inferiority, which a zero delta passes; the behavioral gate decides only in `weak_signal`. Reproduced: verbatim, whitespace-padded and frontmatter-mimicking copies each recorded `deploy`. Reverses the 2026-07-06 #147 skip. | `evolution/skills/evolve_skill.py` (post-GEPA, before `validate_static`) | **REBUILD** | open |
+| #184 (follow-up) | **Same check for the tools and prompt-section evolvers** | Neither compares the candidate to the baseline; the prompt gate's `decide()` passes on `n_losses == 0`, so an identical section likely deploys after a full closed-loop run. The prompt path needs a decision about the `--compile-floor` fallback when the evolved text is unchanged. | `evolution/tools/evolve_tool.py`, `evolution/prompts/evolve_prompt_section.py` (`evolved_text`) | **REBUILD** | open |
+| #211 | **Group-aware split for mined data** — whole sessions go to one split | Mined turns from one conversation land in train and holdout (simulated: 8/12 sessions straddled the boundary); inflates holdout and narrows the bootstrap interval. Both skill and tool mining paths. | `evolution/core/dataset_builder.py` (`EvalExample`, `split_examples`), `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **REBUILD** — group on `(source, session_id)`, blank id = missing, fallback `(source, task_input)`; keep configured ratios | open |
+| #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **REBUILD** | open |
+| #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **REBUILD (diagnostic only)** | open |
+| #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **REBUILD — pilot first** | open |
+| #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
+| — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **REBUILD (tiny now; migration later)** | open |
 
 ## Optional / low-value (parked)
 
@@ -518,11 +626,22 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 - **#69** — its only salvageable idea is a ~50-line TF-IDF/embedding "purpose-drift" gate.
   Reimplement against our `quality_gate.py`/`constraints.py` if ever wanted —
   **do not merge the PR** (see do-not-merge below).
+- **#190** — a Codex CLI session-history importer (`~/.codex/*.sqlite`), a source we lack; low
+  priority given how little usable supply our earlier mining found. Its parallel relevance scoring
+  is performance-only, and a naive pool would undo the #149 ordering fix (the early stop makes
+  order decide the output set).
+- **#197** — our `copilot` provider sends `GITHUB_TOKEN` straight to `api.githubcopilot.com` with no
+  token exchange or integration headers, so it may not work; needs the same terms-of-service check
+  as #85 before any fix. Also: no per-role base URL, so two LM roles cannot use two different
+  OpenAI-compatible endpoints.
+- **#196** — evolving a skill file not named `SKILL.md` (the one case `--skill-source-dir` does not
+  cover).
 
 ## Already covered — do not re-review (unless our code in that area changes)
 
 - **Constraint-validator "validate `evolved_full` not `evolved_body`" cluster**
-  (#7, #23, #50, #53, #95, #97, #104, #113, #114, #140, #154, #161, #173, #174, #177): we validate the reassembled full skill
+  (#7, #23, #50, #53, #95, #97, #104, #113, #114, #140, #154, #161, #173, #174, #177, #184, #185,
+  #187, #188, #191, #193, #194, #204, #208): we validate the reassembled full skill
   at every gate; upstream's patched call site (`validate_all(evolved_body, …)`) doesn't
   exist in our tree. #140 (fixes #119) also re-fixes #104 (frontmatter strip) + #41/#105 (optuna
   dep), both already done here — see review log, 2026-06-30.
@@ -531,15 +650,15 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
   propose-only `--allow-pr` boundary on top. #139 adds a skill-only subset of this — see review
   log, 2026-06-30.
 - **GEPA / DSPy 3.x compat** (#13, #14, #35, #46, #48, #73, #91, #109, #137-core, #142-core,
-  #153, #155, #159, #167, #168, #173, #177, #178, #183): moot —
+  #153, #155, #159, #167, #168, #173, #177, #178, #183, #189, #190, #191, #210): moot —
   we pin `dspy>=3.2.0,<3.3` + a gepa git override and call the modern API
   (`max_full_evals`, `reflection_lm`, 5-arg metric); the SkillModule "GEPA mutates
   `signature.instructions`" fix is already in (`skill_module.py`).
-- **Skill-text extraction** (#5, #24, #49, #146, #174): done — `skill_text` is a property over
+- **Skill-text extraction** (#5, #24, #49, #146, #174, #188, #194): done — `skill_text` is a property over
   `signature.instructions`.
 - **Fitness / judge** (#25, #28): superseded by our `LLMJudge` + closed-loop behavioral
   scoring; #28's deterministic text-similarity proxy is a step backward.
-- **Model providers** (#8, #15, #19, #22, #92, #112): subsumed by `resolve_default_lm`
+- **Model providers** (#8, #15, #19, #22, #92, #112, #195, #197, #198, #203): subsumed by `resolve_default_lm`
   (~20 providers, OpenAI-wire/local, two OAuth backends with token refresh the PRs lack).
   #85 (Claude subscription) looked genuinely new but is **SKIP** — re-exposing subscription
   OAuth is ToS-prohibited and server-side-blocked (see review log, 2026-06-28).
@@ -580,6 +699,11 @@ These commit material that violates our non-exposure posture; never import them:
   lines from `.gitignore` (removing the guardrail that keeps run output out of git), and adds
   ~1.6k lines of off-topic generated content. No credentials found, but reject on content and
   intent; do not mine it for salvage.
+- **#187** — commits run-output directories and a script carrying a credential-shaped value (a
+  truncated key fingerprint) and a contributor's local home path.
+- **#209** — a third-party orchestration template plus a divergent fork's internal sprint output;
+  registers a repo-supplied `PreToolUse` hook in `.claude/settings.json` that would run on every
+  tool call for anyone using Claude Code here.
 - **#69** — a fork-of-a-fork dump (parallel `*_v2` architecture + an unrelated kanban
   side-project + run-output bloat + local plan docs); ~85% noise around one small idea.
 
@@ -636,3 +760,20 @@ window), 6 of the previously-tracked 72 closed. Disposition split: 21 S, 1 actio
 - **Do not merge** (1): #157 X — see below
 
 Group counts: 11 + 2 + 1 + 3 + 2 + 2 + 4 + 1 = **26**, matching the ledger above.
+
+### Delta — 108 open PRs (2026-11-29)
+
+Twenty-four new open PRs (#184–#211; #192 opened and closed inside the window). Ledger: 25 opened,
+9 closed, 8 of the previously-tracked 92 closed (#112, #142, #146, #157, #168, #176, #179, #180).
+Disposition split: 6 R, 1 I, 15 S, 2 X.
+
+- **Validate-full / extraction / "make the loop evolve"** (9): #184 **R (reject unchanged
+  candidate)**, #185 S, #187 X, #188 S, #191 S, #193 S, #194 S, #204 S, #208 S
+- **GEPA/DSPy compat** (3): #189 S, #190 S, #210 S — the pin itself is an action item
+- **Model providers** (4): #195 S, #197 S, #198 S, #203 S
+- **Session importers / datasets** (4): #196 S, #205 **R**, #206 **R**, #211 **R (group-aware split)**
+- **Gates / guards** (2): #201 **R (deletion report)**, #202 **R (lesion-labelled guard tasks)**
+- **New evaluation axes** (1): #207 **I (routing kill-gate)**
+- **Do not merge** (1): #209 X
+
+Group counts: 9 + 3 + 4 + 4 + 2 + 1 + 1 = **24**.
