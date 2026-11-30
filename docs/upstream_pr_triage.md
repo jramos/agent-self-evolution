@@ -613,6 +613,46 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   with the normal reject path. 9 tests, the floor veto mutation-verified (removing it ships the copy
   with `reason: passed`); full non-slow suite green (1866 passed), ruff clean.
 
+- **2026-11-30** — #211 (session-grouped split for mined data) **fixed** on both the skill and tool
+  `sessiondb` paths. `EvalExample` gains an optional `split_group`; both relevance filters set it
+  with one shared helper, `mined_split_group` — `{source}:session:{id}` for a non-blank string id,
+  otherwise `{source}:prompt:{sha256 of the stored, truncated task_input}`, so a blank id never
+  pools every id-less row into one group and two rows that persist as the same text group together.
+  `split_examples` gathers rows by key in first-seen order, shuffles the groups with the seed, and
+  assigns each whole group by how many rows were placed before it against the existing row-count
+  cut points; a val-empty guard moves the first holdout group to val. An ungrouped row is its own
+  group, so the shuffle consumes the RNG identically and synthetic/golden splits are **unchanged** —
+  proved by an oracle test against a verbatim copy of the old algorithm (n=0–120, fixed ratio sets
+  including `1/0/0`, `0/1/0`, `0/0/1`, plus 500 random ratio draws with zeros); the guard provably
+  cannot fire there, since val is only empty when train took every row. The key is persisted to
+  dataset JSONL only when set, so ungrouped files are byte-identical; old files load as ungrouped,
+  while an older checkout re-saving a newer file drops the key (read-compatible, not round-trip).
+  Upstream's version was not adopted: it hardcodes 50/25/25 and seed 0, always places the largest
+  session in train, and covers only the skill importer.
+  `gate_decision.json` now records `dataset.split_groups` (distinct groups per split) when a dataset
+  is grouped, and both evolvers warn — decision rule unchanged, per the owner's warn-only call —
+  when the holdout has fewer sessions than `min_holdout_size`, since the paired bootstrap resamples
+  correlated rows as independent. The holdout-too-small exit now notes that session grouping can
+  shorten the holdout.
+  Both reviews of the plan changed it before any code: the first caught a val guard that crashed
+  on degenerate ratios, a key hashing the raw rather than stored prompt, a truncated 64-bit hash,
+  and an unstated effective-sample problem; the second caught planned tests that a wrong
+  implementation would pass (an unpinned guard target, alphabetical first-seen order hiding key
+  sorting, helpers never shown to print, a key-set check standing in for byte identity).
+  47 tests across the core splitter, both mining paths end to end through the real filters and
+  dataset builders, both payloads, and both CLIs. Mutation-checked: reverting to a row shuffle,
+  cutting by group count, dropping the key at either importer, hashing the raw prompt, and counting
+  rows instead of distinct groups each fail at least one test. No existing test was edited; full
+  non-slow suite green (1913 passed), ruff clean.
+  **Residuals, each its own future item:** (a) the paired bootstrap still treats correlated holdout
+  rows as independent — the warning surfaces it, a session-level bootstrap would fix it; (b) the
+  filters' caps select by message, so a session can be kept in part (no leakage once grouped, but
+  more rows per session); (c) Hermes `parent_session_id` is not read, so a compression child could
+  group apart from its parent (all local rows are NULL today); (d) split directories already on disk
+  and reused via `--eval-source golden` carry no keys and are loaded as split; (e)
+  `scripts/generate_large_holdout.py` already misdescribes `0/0/1` ratios; (f) duplicate-example
+  leakage — an identical prompt in two sessions or sources still gets two keys.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -636,12 +676,14 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #174 (partial) | **MIPROv2 fallback receives the held-out valset** | The fallback optimizer compiles without `valset` while the primary path passes it, so a fallback run loses its held-out set for internal candidate selection. Narrow: deploy integrity is unaffected, since the deploy gate runs its own held-out behavioral validation downstream. | `evolution/skills/evolve_skill.py` (`_default_mipro_runner`) | **DONE** — the fallback receives the held-out split, with `valset or None` so an empty split keeps the optimizer's internal behaviour rather than crashing the path that exists to survive a GEPA failure. `num_trials` stays excluded (mutually exclusive with the `auto` preset) — see review log, 2026-08-31 | ✅ |
 | #184 (+ #147, #209) | **Reject a skill candidate identical to the baseline** before any gate scores it | An unchanged body has zero growth, so the synthetic gate reduces to `mean >= 0` / non-inferiority, which a zero delta passes; the behavioral gate decides only in `weak_signal`. Reproduced: verbatim, whitespace-padded and frontmatter-mimicking copies each recorded `deploy`. Reverses the 2026-07-06 #147 skip. | `evolution/skills/evolve_skill.py` (post-GEPA, before `validate_static`) | **DONE** — `_is_unchanged_candidate` compares the reassembled deploy file with the baseline put through the same reassembly; a match writes `reason: unchanged_candidate` and returns before static checks, holdout scoring and any closed-loop run when no compiled floor exists; with a floor, the unchanged candidate is vetoed at the fallback decision instead so the floor can still deploy — see review log, 2026-11-30 | ✅ |
 | #184 (follow-up) | **Same check for the tools and prompt-section evolvers** | Neither compares the candidate to the baseline; the prompt gate's `decide()` passes on `n_losses == 0`, so an identical section likely deploys after a full closed-loop run. The prompt path needs a decision about the `--compile-floor` fallback when the evolved text is unchanged. | `evolution/tools/evolve_tool.py`, `evolution/prompts/evolve_prompt_section.py` (`evolved_text`) | **REBUILD** | open |
-| #211 | **Group-aware split for mined data** — whole sessions go to one split | Mined turns from one conversation land in train and holdout (simulated: 8/12 sessions straddled the boundary); inflates holdout and narrows the bootstrap interval. Both skill and tool mining paths. | `evolution/core/dataset_builder.py` (`EvalExample`, `split_examples`), `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **REBUILD** — group on `(source, session_id)`, blank id = missing, fallback `(source, task_input)`; keep configured ratios | open |
+| #211 | **Group-aware split for mined data** — whole sessions go to one split | Mined turns from one conversation land in train and holdout (simulated: 8/12 sessions straddled the boundary); inflates holdout and narrows the bootstrap interval. Both skill and tool mining paths. | `evolution/core/dataset_builder.py` (`EvalExample`, `split_examples`), `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — `split_group` set by both miners via `mined_split_group`; `split_examples` assigns whole groups by cumulative rows (ungrouped splits proved unchanged); `dataset.split_groups` + a few-sessions warning; residuals (a)–(f) recorded — see review log, 2026-11-30 | ✅ |
 | #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **REBUILD** | open |
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **REBUILD (diagnostic only)** | open |
 | #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **REBUILD — pilot first** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **REBUILD (tiny now; migration later)** | open |
+| #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **REBUILD** — dedup before the split | open |
+| #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **INVESTIGATE** — a gate-semantics change; needs group ids past the split | open |
 
 ## Optional / low-value (parked)
 
