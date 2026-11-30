@@ -70,7 +70,14 @@ from evolution.core.search_telemetry import (
 )
 from evolution.core.saturation_telemetry import record_saturation_telemetry
 from evolution.core.skill_sources import discover_skill_sources
-from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset, GoldenDatasetLoader
+from evolution.core.dataset_builder import (
+    GROUPED_HOLDOUT_HINT,
+    EvalDataset,
+    GoldenDatasetLoader,
+    SyntheticDatasetBuilder,
+    holdout_group_warning,
+    split_group_counts,
+)
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.power_report import (
     format_power_line,
@@ -133,13 +140,17 @@ def _dataset_payload(dataset: EvalDataset) -> dict[str, Any]:
     for ex in dataset.all_examples:
         src = ex.source or "unknown"
         sources[src] = sources.get(src, 0) + 1
-    return {
+    payload: dict[str, Any] = {
         "size_total": len(dataset.all_examples),
         "size_train": len(dataset.train),
         "size_val": len(dataset.val),
         "size_holdout": len(dataset.holdout),
         "sources": sources,
     }
+    groups = split_group_counts(dataset)
+    if groups is not None:
+        payload["split_groups"] = groups
+    return payload
 
 
 def _compute_win_loss(
@@ -942,6 +953,9 @@ def evolve(
                 sys.exit(1)
 
             console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
+            group_warning = holdout_group_warning(dataset, config.min_holdout_size)
+            if group_warning is not None:
+                console.print(f"[yellow]⚠ {group_warning}[/yellow]")
 
             # A 1-2 example holdout has stdev ~0.2 — the bootstrap CI swamps any
             # real lift signal. Raise eval_dataset_size or holdout_ratio rather
@@ -949,9 +963,10 @@ def evolve(
             # the deploy decision then scores on the behavioral oracle, not this
             # synthetic holdout, so its size doesn't bound the gate's power.
             if len(dataset.holdout) < config.min_holdout_size and not closed_loop_gate_primary:
+                hint = GROUPED_HOLDOUT_HINT if split_group_counts(dataset) is not None else ""
                 console.print(
                     f"[red]✗ Holdout has only {len(dataset.holdout)} examples; need ≥{config.min_holdout_size} "
-                    f"to gate on improvement signal. Increase eval_dataset_size or holdout_ratio.[/red]"
+                    f"to gate on improvement signal. Increase eval_dataset_size or holdout_ratio.{hint}[/red]"
                 )
                 sys.exit(1)
 

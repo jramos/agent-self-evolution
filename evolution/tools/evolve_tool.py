@@ -47,9 +47,12 @@ from evolution.core.constraints import (
     resolve_decision_rule,
 )
 from evolution.core.dataset_builder import (
+    GROUPED_HOLDOUT_HINT,
     EvalDataset,
     SyntheticDatasetBuilder,
+    holdout_group_warning,
     split_examples,
+    split_group_counts,
 )
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
@@ -186,6 +189,9 @@ def _dataset_payload(
         # internal key set.
         payload["sessiondb_drops"] = dict(sessiondb_drops)
         payload["dropped_non_manifest_count"] = int(sessiondb_drops.get("non_manifest", 0))
+    groups = split_group_counts(dataset)
+    if groups is not None:
+        payload["split_groups"] = groups
     return payload
 
 
@@ -598,11 +604,15 @@ def evolve(
                 f"  Generated {len(dataset.all_examples)} examples — "
                 f"{len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout"
             )
+            group_warning = holdout_group_warning(dataset, config.min_holdout_size)
+            if group_warning is not None:
+                console.print(f"[yellow]⚠ {group_warning}[/yellow]")
 
             if len(dataset.holdout) < config.min_holdout_size:
+                hint = GROUPED_HOLDOUT_HINT if split_group_counts(dataset) is not None else ""
                 console.print(
                     f"[red]✗ Holdout has only {len(dataset.holdout)} examples; need ≥{config.min_holdout_size} "
-                    f"to gate on improvement signal. Increase eval_dataset_size or holdout_ratio.[/red]"
+                    f"to gate on improvement signal. Increase eval_dataset_size or holdout_ratio.{hint}[/red]"
                 )
                 sys.exit(1)
 

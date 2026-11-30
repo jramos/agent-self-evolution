@@ -265,6 +265,21 @@ class TestGrowthGateDecisionSchema:
                 f"missing dataset.{required_in_dataset}"
             )
 
+    def test_split_groups_round_trip_when_dataset_is_grouped(self, tmp_path: Path):
+        payload = {
+            "schema_version": "5",
+            "decision": "reject",
+            "dataset": {
+                "size_total": 20, "size_train": 8, "size_val": 6, "size_holdout": 6,
+                "sources": {"claude-code": 20},
+                "split_groups": {"train": 3, "val": 2, "holdout": 2},
+            },
+        }
+        loaded = json.loads(_write_gate_decision(tmp_path, payload).read_text())
+        groups = loaded["dataset"]["split_groups"]
+        assert set(groups) == {"train", "val", "holdout"}
+        assert all(isinstance(v, int) for v in groups.values())
+
 
 class TestRunInputsBlock:
     """The `run_inputs` block records the inputs that produced the run so a
@@ -1066,3 +1081,90 @@ class TestPRAutomationWiring:
         assert payload["pr_created"]["status"] == "skipped"
         assert "git-backed" in payload["pr_created"]["reason"]
         assert payload["run_inputs"]["create_pr"] is True
+
+
+def _grouped_rows(spec: list[tuple[str, int]]) -> list[EvalExample]:
+    return [
+        EvalExample(task_input=f"{key} {i}", expected_behavior="e", split_group=key)
+        for key, size in spec
+        for i in range(size)
+    ]
+
+
+class TestDatasetPayloadSplitGroups:
+    def test_absent_when_ungrouped(self):
+        assert "split_groups" not in _dataset_payload(_fake_skill_dataset())
+
+    def test_distinct_counts_when_grouped(self):
+        from evolution.core.dataset_builder import split_group_counts
+
+        ds = EvalDataset(
+            train=_grouped_rows([("a", 3), ("b", 2)]),
+            val=_grouped_rows([("c", 4)]),
+            holdout=_grouped_rows([("d", 2)]) + [EvalExample(task_input="u", expected_behavior="e")],
+        )
+        payload = _dataset_payload(ds)
+        assert payload["split_groups"] == split_group_counts(ds) == {
+            "train": 2, "val": 1, "holdout": 2,
+        }
+        json.dumps(payload)
+
+
+class TestGroupedDatasetConsoleWiring:
+    """The few-sessions warning and the exit hint must reach the operator,
+    not just exist as helpers."""
+
+    @pytest.fixture
+    def skill_dir(self, tmp_path):
+        skills_root = tmp_path / "skills"
+        skill_path = skills_root / "demo-skill"
+        skill_path.mkdir(parents=True)
+        (skill_path / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
+        )
+        return skills_root
+
+    @staticmethod
+    def _run(skill_dir: Path, dataset: EvalDataset, monkeypatch) -> tuple[int, str]:
+        monkeypatch.chdir(skill_dir.parent)
+        fake_builder = MagicMock()
+        fake_builder.generate.return_value = dataset
+        with patch(
+            "evolution.skills.evolve_skill.SyntheticDatasetBuilder", return_value=fake_builder,
+        ), patch("evolution.skills.evolve_skill._preflight_lm_credentials"), patch(
+            "evolution.skills.evolve_skill.dspy.GEPA",
+        ) as gepa:
+            result = CliRunner().invoke(
+                evolve_skill_cli,
+                ["--skill", "demo-skill", "--skill-source-dir", str(skill_dir),
+                 "--iterations", "1", "--no-preflight", "--no-saturation-check",
+                 "--gepa-minibatch-size", "1000"],
+            )
+        gepa.assert_not_called()
+        return result.exit_code, " ".join(result.output.split())
+
+    def test_warns_when_holdout_has_few_sessions(self, skill_dir, monkeypatch):
+        ds = EvalDataset(
+            train=_grouped_rows([("a", 6), ("b", 6)]),
+            val=_grouped_rows([("c", 6)]),
+            holdout=_grouped_rows([("d", 4), ("e", 4), ("f", 4)]),
+        )
+        code, out = self._run(skill_dir, ds, monkeypatch)
+        assert code == 1
+        assert "Holdout has 12 rows from 3 sessions" in out
+
+    def test_no_warning_for_ungrouped_dataset(self, skill_dir, monkeypatch):
+        code, out = self._run(skill_dir, _fake_skill_dataset(), monkeypatch)
+        assert code == 1
+        assert "sessions; the bootstrap" not in out
+
+    def test_holdout_exit_names_sessions_when_grouped(self, skill_dir, monkeypatch):
+        ds = EvalDataset(
+            train=_grouped_rows([("a", 6)]),
+            val=_grouped_rows([("b", 3)]),
+            holdout=_grouped_rows([("c", 4)]),
+        )
+        code, out = self._run(skill_dir, ds, monkeypatch)
+        assert code == 1
+        assert "Holdout has only 4 examples" in out
+        assert "Mined rows are split by session, so a few long sessions can leave the holdout short." in out

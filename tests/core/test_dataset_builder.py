@@ -14,8 +14,10 @@ from evolution.core.dataset_builder import (
     EvalExample,
     GoldenDatasetLoader,
     SyntheticDatasetBuilder,
+    holdout_group_warning,
     mined_split_group,
     split_examples,
+    split_group_counts,
 )
 
 
@@ -459,3 +461,31 @@ class TestMinedSplitGroup:
 
     def test_same_id_in_two_sources_is_two_groups(self):
         assert mined_split_group("copilot", "s", "x") != mined_split_group("hermes", "s", "x")
+
+
+class TestSplitGroupCounts:
+    def test_none_when_ungrouped(self):
+        assert split_group_counts(EvalDataset(train=_rows(3), val=_rows(2), holdout=_rows(2))) is None
+
+    def test_counts_distinct_groups_not_rows(self):
+        ds = EvalDataset(
+            train=_grouped([("t", 2)]),
+            val=_rows(1),
+            holdout=_grouped([("a", 5)]) + _rows(2),
+        )
+        assert split_group_counts(ds) == {"train": 1, "val": 1, "holdout": 3}
+
+    def test_warning_below_threshold(self):
+        ds = EvalDataset(train=_rows(5), holdout=_grouped([("a", 7), ("b", 7)]))
+        assert holdout_group_warning(ds, 10) == (
+            "Holdout has 14 rows from 2 sessions; the bootstrap treats them as "
+            "14 independent observations, so the interval is narrower than the "
+            "evidence supports."
+        )
+
+    def test_no_warning_at_or_above_threshold(self):
+        ds = EvalDataset(holdout=_grouped([(f"g{i}", 2) for i in range(10)]))
+        assert holdout_group_warning(ds, 10) is None
+
+    def test_no_warning_when_ungrouped(self):
+        assert holdout_group_warning(EvalDataset(holdout=_rows(3)), 10) is None

@@ -169,6 +169,42 @@ def mined_split_group(source: str, session_id: object, task_input: str) -> str:
     return f"{source}:prompt:{digest}"
 
 
+GROUPED_HOLDOUT_HINT = (
+    " Mined rows are split by session, so a few long sessions can leave the holdout short."
+)
+
+
+def split_group_counts(dataset: EvalDataset) -> Optional[dict[str, int]]:
+    """Distinct groups per split, or ``None`` when no row carries a group.
+
+    An ungrouped row counts as its own group, matching how ``split_examples``
+    treats it.
+    """
+    if not any(ex.split_group is not None for ex in dataset.all_examples):
+        return None
+    counts: dict[str, int] = {}
+    for name in ("train", "val", "holdout"):
+        rows = getattr(dataset, name)
+        keys = {ex.split_group for ex in rows if ex.split_group is not None}
+        counts[name] = len(keys) + sum(1 for ex in rows if ex.split_group is None)
+    return counts
+
+
+def holdout_group_warning(dataset: EvalDataset, min_holdout_size: int) -> Optional[str]:
+    """A warning when a grouped holdout has fewer sessions than the gate's
+    minimum: rows from one session are correlated, but the paired bootstrap
+    resamples them as independent observations."""
+    counts = split_group_counts(dataset)
+    if counts is None or counts["holdout"] >= min_holdout_size:
+        return None
+    n_rows = len(dataset.holdout)
+    return (
+        f"Holdout has {n_rows} rows from {counts['holdout']} sessions; the bootstrap "
+        f"treats them as {n_rows} independent observations, so the interval is "
+        f"narrower than the evidence supports."
+    )
+
+
 def split_examples(
     examples: list[EvalExample],
     *,
