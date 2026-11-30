@@ -530,6 +530,37 @@ def _emit_patch(baseline_text: str, evolved_text: str, path: Path) -> str:
     return "".join(diff_lines)
 
 
+def _print_skipped_output_notices(
+    reason: str, *, apply_in_place: bool, emit_patch: bool,
+) -> None:
+    """Tell ``--apply`` / ``--patch`` callers on stderr why nothing was written,
+    so a script reading the patch from stdout isn't left with silent emptiness."""
+    if apply_in_place:
+        print(
+            f"--apply skipped: gate rejected (decision: reject, reason: {reason})",
+            file=sys.stderr,
+        )
+    if emit_patch:
+        print(
+            f"--patch skipped: gate rejected (decision: reject, reason: {reason})",
+            file=sys.stderr,
+        )
+
+
+def _is_unchanged_candidate(
+    frontmatter: str, baseline_body: str, evolved_full: str,
+) -> bool:
+    """Whether the file a candidate would deploy is the baseline's own file.
+
+    Both sides go through ``reassemble_skill`` so the comparison is between
+    deployable artifacts, not raw optimizer output: a body that differs only
+    in surrounding whitespace, or by a mimicked frontmatter block the
+    reassembly strips, deploys the same bytes as the baseline.
+    """
+    baseline_full = reassemble_skill(frontmatter, baseline_body)
+    return evolved_full.rstrip() == baseline_full.rstrip()
+
+
 def _should_use_cl_primary(
     *,
     gate_primary: bool,
@@ -1264,6 +1295,54 @@ def evolve(
             evolved_body = optimized_module.skill_text
             evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
 
+            candidate_unchanged = _is_unchanged_candidate(
+                skill["frontmatter"], skill["body"], evolved_full,
+            )
+            # A compiled floor can still deploy when GEPA returned the seed, so
+            # only short-circuit when no floor exists; otherwise the unchanged
+            # candidate is barred from shipping at the fallback decision below.
+            if candidate_unchanged and floor_text is None:
+                console.print(
+                    "[yellow]✗ Optimizer returned the baseline unchanged — "
+                    "nothing to deploy[/yellow]"
+                )
+                write_gate_decision(output_dir, {
+                    "schema_version": "5",
+                    "decision": "reject",
+                    "reason": "unchanged_candidate",
+                    "decision_signal": "synthetic",
+                    "baseline_chars": len(skill["raw"]),
+                    "evolved_chars": len(evolved_full),
+                    "val_aggregate_scores": val_aggregate_scores,
+                    "knee_point": knee_payload,
+                    "dataset": _dataset_payload(dataset),
+                    "run_inputs": build_run_inputs(
+                        config=config,
+                        iterations=iterations,
+                        optimizer_model=optimizer_model,
+                        quality_gate_preset=quality_gate,
+                        eval_source=eval_source,
+                        gepa_acceptance=config.gepa_acceptance,
+                        create_pr=create_pr_flag,
+                    ),
+                    "pr_created": disabled_pr_block(),
+                })
+                if val_aggregate_scores is not None:
+                    append_search_telemetry(
+                        resolve_ledger_root(output_dir),
+                        artifact=skill_name,
+                        artifact_type="skill",
+                        val_scores=val_aggregate_scores,
+                        best_idx=best_candidate_idx,
+                        decision="reject",
+                    )
+                _print_skipped_output_notices(
+                    "unchanged_candidate",
+                    apply_in_place=apply_in_place,
+                    emit_patch=emit_patch,
+                )
+                return
+
             # Fail-fast on broken artifacts before spending judge-call budget on
             # the holdout. Growth-with-quality is checked after the holdout.
             console.print("\n[bold]Validating evolved skill (static checks)[/bold]")
@@ -1599,9 +1678,10 @@ def evolve(
             # deployed_full carries what actually ships.
             # CL-primary deployability requires a strict gain, so improved ==
             # deployable here (both are growth_pass).
+            evolved_ships = growth_pass and not candidate_unchanged
             choice = resolve_floor_fallback(
-                evolved_improved=growth_pass,
-                evolved_deployable=growth_pass,
+                evolved_improved=evolved_ships,
+                evolved_deployable=evolved_ships,
                 floor_clears=floor_gate is not None and floor_gate.passed,
             )
             floor_deployed = choice == "floor"
@@ -1650,6 +1730,8 @@ def evolve(
                 decision_reason = "floor_fallback" if floor_deployed else "passed"
             elif benchmark_block is not None and not benchmark_block["passed"]:
                 decision_reason = "benchmark_failed"
+            elif candidate_unchanged:
+                decision_reason = "unchanged_candidate"
             else:
                 decision_reason = "growth_quality_gate"
             decision_payload = {
@@ -1834,17 +1916,11 @@ def evolve(
                 # True until the benchmark flipped it), else the evolved candidate.
                 failed_path.write_text(deployed_full)
                 console.print(f"  Saved failed variant to {failed_path}")
-                reject_reason = decision_payload.get("reason", "growth_quality_gate")
-                if apply_in_place:
-                    print(
-                        f"--apply skipped: gate rejected (decision: reject, reason: {reject_reason})",
-                        file=sys.stderr,
-                    )
-                if emit_patch:
-                    print(
-                        f"--patch skipped: gate rejected (decision: reject, reason: {reject_reason})",
-                        file=sys.stderr,
-                    )
+                _print_skipped_output_notices(
+                    decision_payload.get("reason", "growth_quality_gate"),
+                    apply_in_place=apply_in_place,
+                    emit_patch=emit_patch,
+                )
                 return
 
             table = Table(title="Evolution Results")
