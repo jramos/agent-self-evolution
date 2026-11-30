@@ -6,6 +6,7 @@ B) SessionDB mining — extract real usage patterns and score with LLM-as-judge
 C) Golden sets — hand-curated JSONL files
 """
 
+import hashlib
 import json
 import logging
 import random
@@ -82,15 +83,20 @@ class EvalExample:
     difficulty: str = "medium"  # easy, medium, hard
     category: str = "general"  # Category for stratified eval
     source: str = "synthetic"  # synthetic, sessiondb, golden
+    # Rows sharing a non-None key land in the same train/val/holdout split.
+    split_group: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "task_input": self.task_input,
             "expected_behavior": self.expected_behavior,
             "difficulty": self.difficulty,
             "category": self.category,
             "source": self.source,
         }
+        if self.split_group is not None:
+            d["split_group"] = self.split_group
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "EvalExample":
@@ -143,6 +149,65 @@ class EvalDataset:
         ]
 
 
+def mined_split_group(source: str, session_id: object, task_input: str) -> str:
+    """The ``split_group`` key for an example mined from session history.
+
+    Keyed by session so a conversation's turns stay in one split, and scoped by
+    ``source`` so two importers that happen to reuse an id never merge. Only a
+    non-blank string counts as an id; anything else falls back to a hash of
+    ``task_input``, which callers must pass as the stored (truncated) text so
+    rows that persist identically also group identically. A blank id must not
+    become one shared key, or every id-less row would collapse into one group.
+
+    Identical prompts in different sessions, or under different sources, still
+    get different keys: that is duplicate-example leakage, a separate problem
+    this key does not address.
+    """
+    if isinstance(session_id, str) and session_id.strip():
+        return f"{source}:session:{session_id.strip()}"
+    digest = hashlib.sha256(task_input.encode("utf-8")).hexdigest()
+    return f"{source}:prompt:{digest}"
+
+
+GROUPED_HOLDOUT_HINT = (
+    " Mined rows are split by session, so a few long sessions can leave the holdout short."
+)
+
+
+def split_group_counts(dataset: EvalDataset) -> Optional[dict[str, int]]:
+    """Distinct groups per split, or ``None`` when no row carries a group.
+
+    An ungrouped row counts as its own group, matching how ``split_examples``
+    treats it.
+    """
+    if not any(ex.split_group is not None for ex in dataset.all_examples):
+        return None
+    counts: dict[str, int] = {}
+    for name in ("train", "val", "holdout"):
+        rows = getattr(dataset, name)
+        keys = {ex.split_group for ex in rows if ex.split_group is not None}
+        counts[name] = len(keys) + sum(1 for ex in rows if ex.split_group is None)
+    return counts
+
+
+def holdout_group_warning(dataset: EvalDataset, min_holdout_size: int) -> Optional[str]:
+    """A warning when a grouped holdout has fewer independent groups than the
+    gate's minimum and more rows than groups: rows from one session are
+    correlated, but the paired bootstrap resamples them as independent
+    observations. An ungrouped row is its own independent group."""
+    counts = split_group_counts(dataset)
+    if counts is None:
+        return None
+    n_rows, n_groups = len(dataset.holdout), counts["holdout"]
+    if n_groups >= min_holdout_size or n_rows <= n_groups:
+        return None
+    return (
+        f"Holdout has {n_rows} rows from only {n_groups} independent groups (a mined "
+        f"session counts once); the bootstrap treats them as {n_rows} independent "
+        f"observations, so the interval is narrower than the evidence supports."
+    )
+
+
 def split_examples(
     examples: list[EvalExample],
     *,
@@ -153,6 +218,13 @@ def split_examples(
 ) -> EvalDataset:
     """Shuffle ``examples`` and split into train/val/holdout.
 
+    Rows that share a non-None ``split_group`` (e.g. turns mined from one
+    conversation) always land in the same split, so a holdout never scores
+    rows whose siblings were trained on. Groups are taken in first-seen order,
+    shuffled with ``seed``, and assigned whole by how many rows were placed
+    before them against the row-count cut points. Ungrouped input is every
+    row its own group, which splits exactly as a plain row shuffle would.
+
     Ratios are normalized internally — they don't need to sum to 1. Empty
     input returns an empty dataset. All three ratios are required (no
     defaults) so callers can't drift from EvolutionConfig defaults silently.
@@ -160,18 +232,40 @@ def split_examples(
     if not examples:
         return EvalDataset()
 
-    shuffled = list(examples)
-    random.Random(seed).shuffle(shuffled)
+    groups: list[list[EvalExample]] = []
+    index: dict[str, int] = {}
+    for ex in examples:
+        if ex.split_group is None:
+            groups.append([ex])
+        elif ex.split_group in index:
+            groups[index[ex.split_group]].append(ex)
+        else:
+            index[ex.split_group] = len(groups)
+            groups.append([ex])
+    random.Random(seed).shuffle(groups)
 
-    n_total = len(shuffled)
+    n_total = len(examples)
     ratio_sum = train_ratio + val_ratio + holdout_ratio
     n_train = max(1, int(n_total * train_ratio / ratio_sum))
     n_val = max(1, int(n_total * val_ratio / ratio_sum))
 
+    parts: tuple[list[list[EvalExample]], ...] = ([], [], [])
+    placed = 0
+    for group in groups:
+        slot = 0 if placed < n_train else 1 if placed < n_train + n_val else 2
+        parts[slot].append(group)
+        placed += len(group)
+    train_g, val_g, holdout_g = parts
+    # A large group can overshoot the train cut and leave val empty. For
+    # ungrouped input val is only empty when train took every row, which leaves
+    # holdout empty too — so this can never change an ungrouped split.
+    if not val_g and holdout_g:
+        val_g.append(holdout_g.pop(0))
+
     return EvalDataset(
-        train=shuffled[:n_train],
-        val=shuffled[n_train:n_train + n_val],
-        holdout=shuffled[n_train + n_val:],
+        train=[ex for g in train_g for ex in g],
+        val=[ex for g in val_g for ex in g],
+        holdout=[ex for g in holdout_g for ex in g],
     )
 
 

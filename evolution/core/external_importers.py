@@ -36,7 +36,12 @@ from rich.console import Console
 from rich.progress import Progress
 
 from evolution.core.config import EvolutionConfig
-from evolution.core.dataset_builder import EvalExample, EvalDataset, split_examples
+from evolution.core.dataset_builder import (
+    EvalDataset,
+    EvalExample,
+    mined_split_group,
+    split_examples,
+)
 from evolution.core.hermes_provider import resolve_default_lm
 
 console = Console()
@@ -655,6 +660,11 @@ class RelevanceFilter:
                         if validated:
                             examples.append(EvalExample(
                                 source=msg["source"],
+                                split_group=mined_split_group(
+                                    msg["source"],
+                                    msg.get("session_id"),
+                                    validated["task_input"],
+                                ),
                                 **validated,
                             ))
 

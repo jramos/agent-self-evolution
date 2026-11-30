@@ -1755,3 +1755,110 @@ class TestRelevanceRanking:
 
         assert rf.scorer.call_args_list, "backfill should still be scored"
         assert examples
+
+
+_RELEVANT_SCORING = (
+    '{"relevant": true, "expected_behavior": "group by topic", '
+    '"difficulty": "easy", "category": "sorting"}'
+)
+
+
+class TestRelevanceFilterSplitGroup:
+    """Mined turns must keep their conversation identity all the way to the
+    split, or turns of one session land in train and holdout at once."""
+
+    @pytest.fixture(autouse=True)
+    def _skill_source_env(self, tmp_path, monkeypatch):
+        fake_repo = tmp_path / "fake_skill_repo"
+        (fake_repo / "skills").mkdir(parents=True)
+        monkeypatch.setenv("SKILL_SOURCES_HERMES_REPO", str(fake_repo))
+
+    @pytest.fixture
+    def mock_dspy(self):
+        with patch("evolution.core.external_importers.dspy") as mock:
+            mock.context.return_value.__enter__ = MagicMock(return_value=None)
+            mock.context.return_value.__exit__ = MagicMock(return_value=False)
+            yield mock
+
+    @staticmethod
+    def _filter() -> RelevanceFilter:
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = "test-model"
+        rf.seed = 42
+        rf.scorer = MagicMock(return_value=SimpleNamespace(scoring=_RELEVANT_SCORING))
+        return rf
+
+    def test_examples_carry_session_group(self, mock_dspy):
+        messages = [
+            {"task_input": "categorize message one", "source": "claude-code", "session_id": "s1"},
+            {"task_input": "categorize message two", "source": "claude-code", "session_id": "s1"},
+            {"task_input": "categorize message three", "source": "claude-code", "session_id": "s2"},
+        ]
+
+        examples = self._filter().filter_and_score(
+            messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+        )
+
+        by_input = {ex.task_input: ex.split_group for ex in examples}
+        assert by_input == {
+            "categorize message one": "claude-code:session:s1",
+            "categorize message two": "claude-code:session:s1",
+            "categorize message three": "claude-code:session:s2",
+        }
+
+    def test_group_uses_stored_truncated_prompt(self, mock_dspy):
+        prefix = "categorize " + "x" * 2100
+        messages = [
+            {"task_input": prefix + "A", "source": "claude-code"},
+            {"task_input": prefix + "B", "source": "claude-code"},
+        ]
+
+        examples = self._filter().filter_and_score(
+            messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+        )
+
+        assert len(examples) == 2
+        assert examples[0].split_group == examples[1].split_group
+        assert examples[0].split_group.startswith("claude-code:prompt:")
+
+    def test_build_dataset_keeps_sessions_whole(self, mock_dspy, tmp_path):
+        messages = [
+            {
+                "task_input": f"categorize session {k} message {i}",
+                "source": "claude-code",
+                "session_id": f"s{k}",
+            }
+            for k in range(12)
+            for i in range(4)
+        ]
+
+        def _init(self, model, seed=42):
+            self.model = model
+            self.seed = seed
+            self.scorer = MagicMock(return_value=SimpleNamespace(scoring=_RELEVANT_SCORING))
+
+        output = tmp_path / "out"
+        with patch.object(ClaudeCodeImporter, "extract_messages", return_value=messages), \
+             patch.object(RelevanceFilter, "__init__", _init):
+            dataset = build_dataset_from_external(
+                skill_name="categorize",
+                skill_text="Sort text into topics. Categorize content.",
+                sources=["claude-code"],
+                output_path=output,
+                model="test-model",
+                max_examples=100,
+                seed=42,
+            )
+
+        assert len(dataset.all_examples) == 48
+        slots: dict[str, set[str]] = {}
+        for split in ("train", "val", "holdout"):
+            for ex in getattr(dataset, split):
+                slots.setdefault(ex.split_group, set()).add(split)
+        assert len(slots) == 12
+        assert all(len(s) == 1 for s in slots.values()), slots
+
+        from evolution.core.dataset_builder import EvalDataset
+
+        reloaded = EvalDataset.load(output)
+        assert {ex.split_group for ex in reloaded.all_examples} == set(slots)

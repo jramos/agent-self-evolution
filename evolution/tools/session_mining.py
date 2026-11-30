@@ -37,7 +37,12 @@ from typing import Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
-from evolution.core.dataset_builder import EvalDataset, EvalExample, split_examples
+from evolution.core.dataset_builder import (
+    EvalDataset,
+    EvalExample,
+    mined_split_group,
+    split_examples,
+)
 from evolution.core.external_importers import (
     contains_secret,
     iter_hermes_sessions,
@@ -280,12 +285,16 @@ class ToolRelevanceFilter:
                 continue
 
             expected, category = decision
+            task_input = cand["task_input"][:2000]
             examples.append(EvalExample(
-                task_input=cand["task_input"][:2000],
+                task_input=task_input,
                 expected_behavior=expected,
                 difficulty="medium",
                 category=category,
                 source=cand["source"],
+                split_group=mined_split_group(
+                    cand["source"], cand.get("session_id"), task_input,
+                ),
             ))
 
             if len(examples) >= max_examples:

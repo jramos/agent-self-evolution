@@ -1065,3 +1065,88 @@ class TestGepaAcceptanceFlag:
         assert captured.get("gepa_kwargs", {}).get("acceptance_criterion") == "strict", (
             f"Expected acceptance_criterion=strict; got {captured!r}"
         )
+
+
+def _grouped_tool_rows(n_groups: int, size: int) -> list[EvalExample]:
+    return [
+        EvalExample(
+            task_input=f"task {g}-{i}", expected_behavior="write_file",
+            source="hermes", split_group=f"hermes:session:s{g}",
+        )
+        for g in range(n_groups)
+        for i in range(size)
+    ]
+
+
+class TestToolDatasetPayloadSplitGroups:
+    def test_absent_when_ungrouped(self):
+        from evolution.tools.evolve_tool import _dataset_payload
+
+        ds = EvalDataset(train=[EvalExample(task_input="a", expected_behavior="b")])
+        assert "split_groups" not in _dataset_payload(ds)
+
+    def test_distinct_counts_when_grouped(self):
+        from evolution.core.dataset_builder import split_group_counts
+        from evolution.tools.evolve_tool import _dataset_payload
+
+        rows = _grouped_tool_rows(3, 2)
+        ds = EvalDataset(train=rows[:4], val=rows[4:], holdout=[])
+        payload = _dataset_payload(ds)
+        assert payload["split_groups"] == split_group_counts(ds) == {
+            "train": 2, "val": 1, "holdout": 0,
+        }
+        json.dumps(payload)
+
+
+class TestToolGroupedDatasetConsoleWiring:
+    """The few-sessions warning and the exit hint must reach the operator
+    on the tool path too."""
+
+    @staticmethod
+    def _run(tmp_path: Path, examples: list[EvalExample]) -> tuple[int, str]:
+        from unittest.mock import MagicMock
+
+        from click.testing import CliRunner
+
+        from evolution.tools.evolve_tool import main as evolve_tool_main
+        from tests.tools.test_evolve_tool_saturation_preflight import _minimal_manifest_dir
+
+        manifest_dir = _minimal_manifest_dir(tmp_path)
+        fake_builder = MagicMock()
+        fake_builder.generate_tool_selection.return_value = examples
+        with patch(
+            "evolution.tools.evolve_tool.SyntheticDatasetBuilder", return_value=fake_builder,
+        ), patch("evolution.tools.evolve_tool._preflight_lm_credentials"), patch(
+            "evolution.tools.evolve_tool.saturation_preflight",
+        ), patch("evolution.tools.evolve_tool.dspy.GEPA") as gepa:
+            result = CliRunner().invoke(
+                evolve_tool_main,
+                ["--tool", "write_file", "--manifest", str(manifest_dir),
+                 "--iterations", "1", "--no-preflight", "--gepa-minibatch-size", "1000"],
+            )
+        gepa.assert_not_called()
+        return result.exit_code, " ".join(result.output.split())
+
+    def test_warns_when_holdout_has_few_sessions(self, tmp_path):
+        code, out = self._run(tmp_path, _grouped_tool_rows(10, 6))
+        assert code == 1
+        assert "independent groups (a mined session counts once); the bootstrap treats them as" in out
+
+    def test_no_warning_for_ungrouped_dataset(self, tmp_path):
+        rows = [EvalExample(task_input=f"t{i}", expected_behavior="write_file") for i in range(60)]
+        code, out = self._run(tmp_path, rows)
+        assert code == 1
+        assert "the bootstrap treats them as" not in out
+
+    def test_holdout_exit_has_no_session_hint_when_ungrouped(self, tmp_path):
+        rows = [EvalExample(task_input=f"t{i}", expected_behavior="write_file") for i in range(12)]
+        code, out = self._run(tmp_path, rows)
+        assert code == 1
+        assert "Holdout has only" in out
+        assert "split by session" not in out
+
+    def test_holdout_exit_names_sessions_when_grouped(self, tmp_path):
+        code, out = self._run(tmp_path, _grouped_tool_rows(2, 6))
+        assert code == 1
+        assert "Holdout has only" in out
+        assert "Mined rows are split by session, so a few long sessions can leave the holdout short." in out
