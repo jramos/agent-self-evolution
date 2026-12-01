@@ -23,6 +23,7 @@ Usage from evolve_skill.py:
 """
 
 import json
+import logging
 import re
 from functools import lru_cache
 import random
@@ -39,12 +40,14 @@ from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import (
     EvalDataset,
     EvalExample,
+    _iter_top_level,
     mined_split_group,
     split_examples,
 )
 from evolution.core.hermes_provider import resolve_default_lm
 
 console = Console()
+logger = logging.getLogger(__name__)
 
 # Patterns are anchored to known key formats so prose-mining doesn't drop
 # legitimate text containing the substring "password" or "token".
@@ -90,6 +93,24 @@ def contains_secret(text: str) -> bool:
     return bool(SECRET_PATTERNS.search(text))
 
 
+def _relevance_flag(value: object) -> Optional[bool]:
+    """Read a scorer's ``relevant`` field strictly.
+
+    Only a boolean, or the strings ``"true"``/``"false"`` (any case, surrounding
+    whitespace ignored), counts. Anything else — ``"no"``, ``1``, a missing key
+    — is a malformed reply rather than a truthy or falsy one, because
+    ``"false"`` is truthy and used to admit the very messages the scorer had
+    rejected.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "false"):
+            return normalized == "true"
+    return None
+
+
 def _validate_eval_example(
     task_input: str,
     expected_behavior: str,
@@ -101,16 +122,16 @@ def _validate_eval_example(
     Returns:
         Dict of validated fields, or None if the example should be skipped.
     """
-    if not task_input or not task_input.strip():
+    if not isinstance(task_input, str) or not task_input.strip():
         return None
-    if not expected_behavior or not expected_behavior.strip():
+    if not isinstance(expected_behavior, str) or not expected_behavior.strip():
         return None
 
-    difficulty = difficulty.strip().lower() if difficulty else "medium"
+    difficulty = difficulty.strip().lower() if isinstance(difficulty, str) and difficulty else "medium"
     if difficulty not in VALID_DIFFICULTIES:
         difficulty = "medium"
 
-    category = category.strip() if category else "general"
+    category = category.strip() if isinstance(category, str) and category else "general"
     if not category:
         category = "general"
 
@@ -628,6 +649,7 @@ class RelevanceFilter:
 
         examples = []
         errors = 0
+        scored = 0
         _lm = resolve_default_lm(role="judge", explicit_model=self.model)
         lm = dspy.LM(_lm.model, **_lm.lm_kwargs, temperature=0.0, max_tokens=2000)
 
@@ -635,6 +657,7 @@ class RelevanceFilter:
             task = progress.add_task("Scoring relevance...", total=len(candidates))
 
             for msg in candidates:
+                scored += 1
                 try:
                     with dspy.context(lm=lm):
                         result = self.scorer(
@@ -645,12 +668,18 @@ class RelevanceFilter:
                         )
 
                     scoring = parse_scoring_json(result.scoring)
-                    if scoring is None:
+                    relevant = None if scoring is None else _relevance_flag(scoring.get("relevant"))
+                    # A reply whose flag can't be read, or that claims relevance
+                    # with the rubric missing or not a string, is malformed and
+                    # counted. An empty rubric string is still a plain drop.
+                    if relevant is None or (
+                        relevant and not isinstance(scoring.get("expected_behavior"), str)
+                    ):
                         errors += 1
                         progress.update(task, advance=1)
                         continue
 
-                    if scoring.get("relevant", False):
+                    if relevant:
                         validated = _validate_eval_example(
                             task_input=msg["task_input"],
                             expected_behavior=scoring.get("expected_behavior", ""),
@@ -676,68 +705,52 @@ class RelevanceFilter:
                 if len(examples) >= max_examples:
                     break
 
-        total_scored = len(candidates)
         if errors > 0:
             console.print(
-                f"  [yellow]LLM scoring: {errors}/{total_scored} failed "
-                f"({errors / max(1, total_scored) * 100:.0f}% error rate)[/yellow]"
+                f"  [yellow]LLM scoring: {errors}/{scored} failed "
+                f"({errors / max(1, scored) * 100:.0f}% error rate)[/yellow]"
             )
 
         return examples
 
 
-def parse_scoring_json(text: str) -> Optional[dict]:
-    """Extract a JSON object from LLM scoring output.
+def parse_scoring_json(text: object) -> Optional[dict]:
+    """Extract the scorer's JSON object from LLM scoring output.
 
-    First tries ``json.loads`` for clean output, then falls back to a
-    balanced-brace walk. Regex extraction was rejected — ``r'\\{[^}]+\\}'``
-    breaks on nested braces (e.g. "handle {edge} cases" inside a string).
-    Returns None when no valid JSON object is found.
+    Scans the top-level JSON values in the reply (see ``_iter_top_level``), so
+    a brace in surrounding prose can't discard the real object and an object
+    nested in another can't be mistaken for it. Candidates are the top-level
+    objects, or — when there are none — the objects that are direct elements of
+    a top-level list. If the candidates carrying ``"relevant"`` all agree, that
+    object is the reply; if they differ (an echoed example plus the answer,
+    say) the reply is ambiguous, a warning is logged and None is returned.
+    Otherwise the first candidate is returned. Never raises; None for
+    non-string input or when no object is found.
 
     Public helper — `evolution.tools.session_mining` imports it for the
     tool-mining path's judge-response parse.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
-
-    try:
-        result = json.loads(text)
-        if isinstance(result, dict):
-            return result
-    except json.JSONDecodeError:
-        pass
-
-    start = text.find('{')
-    if start == -1:
+    values = list(_iter_top_level(text))
+    candidates = [value for value in values if isinstance(value, dict)]
+    if not candidates:
+        candidates = [
+            item for value in values if isinstance(value, list)
+            for item in value if isinstance(item, dict)
+        ]
+    flagged: list[dict] = []
+    for obj in candidates:
+        if "relevant" in obj and obj not in flagged:
+            flagged.append(obj)
+    if len(flagged) == 1:
+        return flagged[0]
+    if flagged:
+        logger.warning(
+            "Scorer reply is ambiguous: %d different objects carry \"relevant\"", len(flagged),
+        )
         return None
-
-    depth = 0
-    in_string = False
-    escape_next = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if escape_next:
-            escape_next = False
-            continue
-        if ch == '\\' and in_string:
-            escape_next = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[start:i + 1])
-                except json.JSONDecodeError:
-                    return None
-
-    return None
+    return candidates[0] if candidates else None
 
 
 def build_dataset_from_external(

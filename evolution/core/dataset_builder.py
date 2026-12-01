@@ -13,7 +13,7 @@ import random
 import re
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 import dspy
 
@@ -25,54 +25,170 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _extract_json_list(text: str) -> list:
-    """Parse a JSON array from LLM output, tolerating prose around it.
+def _extract_json_list(text: str, *, wrapper_key: Optional[str] = None) -> list:
+    """The first JSON array of objects in LLM output, tolerating prose around it.
 
-    Both failures it raises for used to escape differently: a bracketed but
-    malformed payload came out as a raw JSONDecodeError past the surrounding
-    ValueError, and a payload of the wrong shape parsed fine and then failed much
-    later with an AttributeError when something called .get on an int — far from
-    the cause.
+    With ``wrapper_key``, an object holding such an array under that key also
+    counts. Non-object items are dropped with a logged count; a list with no
+    objects at all, or an empty list that isn't the whole reply, is passed over
+    in favour of a later one. Raises ``ValueError`` — "Could not parse" when no
+    JSON was found, "wrong shape" when only unusable JSON was.
     """
-    parsed = _extract_json(text, r"\[.*\]", list, "list")
-    # Callers read each element as a mapping, so a list of scalars is just as
-    # unusable as unparseable text -- it simply fails later, at a .get() far from
-    # the cause.
-    if not all(isinstance(item, dict) for item in parsed):
-        raise ValueError(
-            f"LLM output is a JSON list but not of objects — wrong shape: {text[:200]}"
-        )
-    return parsed
+    first_type: Optional[str] = None
+    saw_list = False
+    saw_empty = False
+    for value in _iter_top_level(text):
+        if first_type is None:
+            first_type = type(value).__name__
+        items = value
+        if wrapper_key is not None and isinstance(value, dict):
+            items = value.get(wrapper_key)
+        if not isinstance(items, list):
+            continue
+        saw_list = True
+        if not items:
+            saw_empty = True
+            continue
+        # Callers read each element as a mapping, so a list with no objects at
+        # all is as unusable as unparseable text; a stray non-object among
+        # usable ones is dropped and counted rather than costing the whole reply.
+        objects = [item for item in items if isinstance(item, dict)]
+        if not objects:
+            continue
+        if len(objects) < len(items):
+            logger.warning(
+                "LLM output list: skipped %d non-object item(s) of %d",
+                len(items) - len(objects), len(items),
+            )
+        return objects
+    if saw_empty:
+        return []
+    raise _no_payload_error(text, "list", first_type, saw_list)
 
 
-def _extract_json_object(text: str) -> dict:
-    """Parse a JSON object from LLM output, tolerating prose around it."""
-    return _extract_json(text, r"\{.*\}", dict, "object")
+def _extract_json_object(text: str, *, require_key: Optional[str] = None) -> dict:
+    """The first JSON object in LLM output, tolerating prose around it.
+
+    With ``require_key``, only an object carrying that key counts, so an
+    unrelated object earlier in the reply is passed over. If no top-level
+    object qualifies, an object that is a direct element of a top-level list
+    does — a model that wraps its answer in a list does so on every call.
+    """
+    values = list(_iter_top_level(text))
+
+    def qualifies(value: object) -> bool:
+        return isinstance(value, dict) and (require_key is None or require_key in value)
+
+    for value in values:
+        if qualifies(value):
+            return value
+    for value in values:
+        if isinstance(value, list):
+            for item in value:
+                if qualifies(item):
+                    return item
+    first_type = type(values[0]).__name__ if values else None
+    saw_object = any(isinstance(value, dict) for value in values)
+    raise _no_payload_error(text, "object", first_type, saw_object)
 
 
-def _extract_json(text: str, pattern: str, expected: type, label: str):
-    import re as _re
+def _matching_closers(text: str) -> dict[int, int]:
+    """Map each ``{``/``[`` that closes to the index of its closer, skipping
+    double-quoted strings. Openers that never close are absent."""
+    closers: dict[int, int] = {}
+    stack: list[int] = []
+    in_string = escaped = False
+    for i, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(i)
+        elif ch in "}]" and stack:
+            closers[stack.pop()] = i
+    return closers
 
+
+def _iter_top_level(text: object, *, max_attempts: int = 256) -> Iterator[Any]:
+    """Yield each top-level JSON value embedded in ``text``, in order.
+
+    A value nested inside one that decodes is never yielded on its own. When an
+    opener fails to decode but its brackets close, the whole malformed container
+    is skipped, so a valid object buried in a broken one can't pose as the
+    reply; when the opener never closes — a stray brace in prose, say — the scan
+    moves on a character, so a reply after it is still found. A truncated
+    malformed container never closes either, so a value nested in one can still
+    surface. At most ``max_attempts`` decodes are tried, successful or not,
+    which keeps a long malformed reply cheap; anything past that is not examined
+    and a warning is logged.
+    """
+    if not isinstance(text, str):
+        return
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        match = _re.search(pattern, text, _re.DOTALL)
-        if not match:
-            raise ValueError(
-                f"Could not parse a JSON {label} from LLM output: {text[:200]}"
-            ) from None
+        whole = json.loads(text)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        yield whole
+        return
+    decoder = json.JSONDecoder()
+    closers: Optional[dict[int, int]] = None
+    warned_depth = False
+    attempts = 0
+    i = 0
+    while i < len(text):
+        if text[i] not in "{[":
+            i += 1
+            continue
+        if attempts >= max_attempts:
+            logger.warning(
+                "JSON scan stopped after %d decode attempts; the rest of the LLM "
+                "output was not examined", max_attempts,
+            )
+            return
+        attempts += 1
         try:
-            parsed = json.loads(match.group())
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Could not parse a JSON {label} from LLM output: {text[:200]}"
-            ) from exc
-    if not isinstance(parsed, expected):
-        raise ValueError(
-            f"LLM output parsed as {type(parsed).__name__}, not a JSON {label} — "
-            f"wrong shape: {text[:200]}"
+            value, end = decoder.raw_decode(text, i)
+        except (ValueError, RecursionError) as exc:
+            if isinstance(exc, RecursionError) and not warned_depth:
+                logger.warning(
+                    "JSON scan skipped a value nested too deeply to decode at offset %d", i,
+                )
+                warned_depth = True
+            if closers is None:
+                closers = _matching_closers(text)
+            close = closers.get(i)
+            i = close + 1 if close is not None else i + 1
+            continue
+        yield value
+        i = end
+
+
+def _no_payload_error(
+    text: object, label: str, first_type: Optional[str], saw_container: bool,
+) -> ValueError:
+    preview = str(text)[:200]
+    if saw_container:
+        return ValueError(
+            f"LLM output has a JSON {label} but not of the expected contents — "
+            f"wrong shape: {preview}"
         )
-    return parsed
+    if first_type is not None:
+        return ValueError(
+            f"LLM output parsed as {first_type}, not a JSON {label} — "
+            f"wrong shape: {preview}"
+        )
+    return ValueError(f"Could not parse a JSON {label} from LLM output: {preview}")
+
+
+def _nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 @dataclass
@@ -317,19 +433,29 @@ class SyntheticDatasetBuilder:
                 num_cases=n,
             )
 
-        cases_raw = _extract_json_list(result.test_cases)
+        cases_raw = _extract_json_list(
+            getattr(result, "test_cases", None), wrapper_key="test_cases",
+        )
 
-        examples = [
-            EvalExample(
-                task_input=c.get("task_input", ""),
-                expected_behavior=c.get("expected_behavior", ""),
-                difficulty=c.get("difficulty", "medium"),
-                category=c.get("category", "general"),
+        examples = []
+        for c in cases_raw:
+            task_input, expected = c.get("task_input"), c.get("expected_behavior")
+            if not _nonempty_str(task_input) or not _nonempty_str(expected):
+                continue
+            difficulty, category = c.get("difficulty"), c.get("category")
+            examples.append(EvalExample(
+                task_input=task_input,
+                expected_behavior=expected,
+                difficulty=difficulty if _nonempty_str(difficulty) else "medium",
+                category=category if _nonempty_str(category) else "general",
                 source="synthetic",
+            ))
+        if len(examples) < len(cases_raw):
+            logger.warning(
+                "Synthetic generation: skipped %d row(s) without a usable "
+                "task_input/expected_behavior, of %d",
+                len(cases_raw) - len(examples), len(cases_raw),
             )
-            for c in cases_raw
-            if c.get("task_input") and c.get("expected_behavior")
-        ]
 
         return split_examples(
             examples,
@@ -448,15 +574,19 @@ class SyntheticDatasetBuilder:
             manifest=manifest, target_tool=target_tool, bucket=bucket, count=count,
             previously_generated=previously_generated, with_reminder=False,
         )
-        raw_tasks = response.get("tasks", [])
-        filtered = self._filter_trivial_tasks(raw_tasks, manifest)
+        raw_tasks = response.get("tasks")
+        filtered = self._filter_trivial_tasks(self._usable_bucket_tasks(raw_tasks), manifest)
+        # Measured against everything the reply sent, so unusable items count
+        # toward the retry the same way trivial ones do.
         if raw_tasks and len(filtered) < 0.7 * len(raw_tasks):
             # >30% dropped — retry with a reminder.
             response = self._call_lm_for_bucket(
                 manifest=manifest, target_tool=target_tool, bucket=bucket, count=count,
                 previously_generated=previously_generated, with_reminder=True,
             )
-            filtered = self._filter_trivial_tasks(response.get("tasks", []), manifest)
+            filtered = self._filter_trivial_tasks(
+                self._usable_bucket_tasks(response.get("tasks")), manifest,
+            )
 
         return [
             EvalExample(
@@ -522,13 +652,40 @@ class SyntheticDatasetBuilder:
         with dspy.context(lm=lm):
             raw = lm(prompt=prompt)
 
-        text = raw[0] if isinstance(raw, list) else raw
-        return self._parse_bucket_json(text)
+        if isinstance(raw, list):
+            raw = raw[0] if raw else None
+        return self._parse_bucket_json(raw)
 
     @staticmethod
     def _parse_bucket_json(text: str) -> dict:
-        """Parse a JSON object from a bucket LM response, tolerating prose around it."""
-        return _extract_json_object(text)
+        """Parse the bucket reply object — the one carrying ``"tasks"`` — from an
+        LM response, tolerating prose and unrelated objects around it."""
+        return _extract_json_object(text, require_key="tasks")
+
+    @staticmethod
+    def _usable_bucket_tasks(raw: object) -> list[dict]:
+        """The bucket reply's tasks that can become examples.
+
+        A ``tasks`` value that isn't a list raises our shape error rather than a
+        TypeError deep in the filter; items that aren't objects with non-empty
+        string ``task`` and ``correct_tool`` are dropped and counted.
+        """
+        if not isinstance(raw, list):
+            raise ValueError(
+                f'Bucket reply\'s "tasks" is {type(raw).__name__}, not a list — wrong shape'
+            )
+        usable = [
+            item for item in raw
+            if isinstance(item, dict)
+            and _nonempty_str(item.get("task"))
+            and _nonempty_str(item.get("correct_tool"))
+        ]
+        if len(usable) < len(raw):
+            logger.warning(
+                "Bucket reply: skipped %d unusable task(s) of %d",
+                len(raw) - len(usable), len(raw),
+            )
+        return usable
 
     @staticmethod
     def _filter_trivial_tasks(

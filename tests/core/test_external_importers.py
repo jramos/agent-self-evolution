@@ -1862,3 +1862,179 @@ class TestRelevanceFilterSplitGroup:
 
         reloaded = EvalDataset.load(output)
         assert {ex.split_group for ex in reloaded.all_examples} == set(slots)
+
+
+class TestScoringJsonScan:
+    """A scorer reply is often wrapped in prose; a brace in that prose must not
+    discard the real reply, and an echoed or nested decoy must not be read as it."""
+
+    def test_stray_brace_before_reply(self):
+        assert parse_scoring_json('see {var}: {"relevant": true}') == {"relevant": True}
+
+    def test_unbalanced_brace_before_reply(self):
+        assert parse_scoring_json('if (x) { then {"relevant": true}') == {"relevant": True}
+
+    def test_relevant_dict_preferred_over_earlier_dict(self):
+        assert parse_scoring_json('{"note": 1} {"relevant": false}') == {"relevant": False}
+
+    def test_two_relevant_dicts_are_ambiguous(self):
+        text = 'Example: {"relevant": true} Actual: {"relevant": false}'
+        assert parse_scoring_json(text) is None
+
+    def test_nested_relevant_not_picked(self):
+        text = '{"metadata": {"relevant": true}, "answer": "x"}'
+        assert parse_scoring_json(text) == {"metadata": {"relevant": True}, "answer": "x"}
+
+    @pytest.mark.parametrize("value", [[], {"x": 1}, 5])
+    def test_non_string_input_returns_none(self, value):
+        assert parse_scoring_json(value) is None
+
+    def test_list_wrapped_reply_still_parses(self):
+        assert parse_scoring_json('Here: [{"relevant": true, "expected_behavior": "x"}]') == {
+            "relevant": True, "expected_behavior": "x",
+        }
+
+    def test_identical_repeated_answer_is_not_ambiguous(self):
+        assert parse_scoring_json('{"relevant": true} {"relevant": true}') == {"relevant": True}
+
+    def test_ambiguous_reply_is_logged(self, caplog):
+        import logging
+
+        caplog.set_level(logging.WARNING, logger="evolution.core.external_importers")
+        assert parse_scoring_json('{"relevant": true} {"relevant": false}') is None
+        assert any("ambiguous" in r.getMessage() for r in caplog.records)
+
+    def test_malformed_outer_object_hides_its_nested_flag(self):
+        text = '{"relevant": false, "note": {"relevant": true}, broken}'
+        assert parse_scoring_json(text) is None
+
+
+class TestStrictScorerReply:
+    """A scorer reply that is malformed must never be admitted and must be
+    counted, while a legitimate irrelevant or empty reply keeps today's
+    uncounted drop."""
+
+    SKILL_NAME = "categorize"
+    SKILL_TEXT = "Sort text into topics. Categorize content by theme."
+
+    @pytest.fixture
+    def mock_dspy(self):
+        with patch("evolution.core.external_importers.dspy") as mock:
+            mock.context.return_value.__enter__ = MagicMock(return_value=None)
+            mock.context.return_value.__exit__ = MagicMock(return_value=False)
+            yield mock
+
+    def _run(self, replies, n_messages=3, max_examples=10):
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = "test-model"
+        rf.seed = 42
+        if isinstance(replies, str):
+            rf.scorer = MagicMock(return_value=SimpleNamespace(scoring=replies))
+        else:
+            rf.scorer = MagicMock(side_effect=[SimpleNamespace(scoring=r) for r in replies])
+        messages = [
+            {"task_input": f"categorize message {i} into topics", "source": "claude-code"}
+            for i in range(n_messages)
+        ]
+        with patch("evolution.core.external_importers.console") as console:
+            examples = rf.filter_and_score(
+                messages, self.SKILL_NAME, self.SKILL_TEXT, max_examples=max_examples,
+            )
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
+        return examples, printed, rf.scorer
+
+    @staticmethod
+    def _reply(**fields) -> str:
+        base = {"expected_behavior": "group by topic", "difficulty": "easy", "category": "sorting"}
+        base.update(fields)
+        return json.dumps(base)
+
+    @pytest.mark.parametrize("flag", ["no", "0", 1, "maybe"])
+    def test_string_or_numeric_relevant_is_malformed(self, mock_dspy, flag):
+        examples, printed, _ = self._run(self._reply(relevant=flag))
+        assert examples == []
+        assert "3/3 failed" in printed
+
+    def test_false_string_relevant_is_an_irrelevant_reply(self, mock_dspy):
+        """The string "false" used to be truthy and admit the message; it now
+        reads as the scorer's rejection — dropped, and not counted as an error."""
+        examples, printed, _ = self._run(self._reply(relevant="false"))
+        assert examples == []
+        assert "failed" not in printed
+
+    def test_true_string_relevant_admitted(self, mock_dspy):
+        examples, _, _ = self._run(self._reply(relevant="True"))
+        assert len(examples) == 3
+
+    def test_clean_reply_still_admitted(self, mock_dspy):
+        examples, printed, _ = self._run(self._reply(relevant=True))
+        assert len(examples) == 3
+        assert examples[0].expected_behavior == "group by topic"
+        assert "failed" not in printed
+
+    @pytest.mark.parametrize("value", [123, False, 0, [], ["x"], None])
+    def test_wrong_typed_expected_behavior_counted(self, mock_dspy, value):
+        examples, printed, _ = self._run(self._reply(relevant=True, expected_behavior=value))
+        assert examples == []
+        assert "3/3 failed" in printed
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_empty_expected_behavior_is_an_uncounted_drop(self, mock_dspy, value):
+        examples, printed, _ = self._run(self._reply(relevant=True, expected_behavior=value))
+        assert examples == []
+        assert "failed" not in printed
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            json.dumps({"expected_behavior": "group by topic"}),
+            'Example: {"relevant": true} Actual: {"relevant": false}',
+        ],
+        ids=["missing_relevant", "ambiguous"],
+    )
+    def test_missing_or_ambiguous_relevant_counted(self, mock_dspy, reply):
+        examples, printed, _ = self._run(reply)
+        assert examples == []
+        assert "3/3 failed" in printed
+
+    @pytest.mark.parametrize("value", [123, None, "MISSING"])
+    def test_rejection_ignores_the_rubric(self, mock_dspy, value):
+        fields = {"relevant": False}
+        if value != "MISSING":
+            fields["expected_behavior"] = value
+        examples, printed, _ = self._run(json.dumps(fields))
+        assert examples == []
+        assert "failed" not in printed
+
+    def test_relevant_reply_without_a_rubric_key_counted(self, mock_dspy):
+        examples, printed, _ = self._run(json.dumps({"relevant": True}))
+        assert examples == []
+        assert "3/3 failed" in printed
+
+    def test_wrong_typed_optional_fields_default(self, mock_dspy):
+        examples, printed, _ = self._run(self._reply(relevant=True, difficulty=2, category=["x"]))
+        assert len(examples) == 3
+        assert examples[0].difficulty == "medium"
+        assert examples[0].category == "general"
+        assert "failed" not in printed
+
+    def test_error_rate_counts_only_scored_candidates(self, mock_dspy):
+        replies = ["not json", self._reply(relevant=True), self._reply(relevant=True)]
+        examples, printed, scorer = self._run(replies, n_messages=3, max_examples=1)
+        assert len(examples) == 1
+        assert scorer.call_count == 2
+        assert "1/2 failed" in printed
+
+
+class TestRelevanceFlag:
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (True, True), (False, False), ("true", True), (" FALSE ", False),
+            ("yes", None), (1, None), (0, None), (None, None), ([], None),
+        ],
+    )
+    def test_only_booleans_and_their_strings_count(self, value, expected):
+        from evolution.core.external_importers import _relevance_flag
+
+        assert _relevance_flag(value) is expected

@@ -635,3 +635,118 @@ class TestToolMiningSplitGroup:
 
         reloaded = EvalDataset.load(out_dir)
         assert {ex.split_group for ex in reloaded.all_examples} == set(slots)
+
+
+_CANDIDATE = {"task_input": "Find Python tests", "invoked_tool": "search_files", "source": "hermes"}
+
+
+class TestMalformedToolScorerReply:
+    """No scorer reply shape may crash tool mining; a malformed one is counted
+    as a judge error, while a legitimate rejection stays judge_irrelevant."""
+
+    @staticmethod
+    def _filter_returning(manifest, result) -> ToolRelevanceFilter:
+        rf = _make_filter_with_scorer(manifest, scorer_response="")
+        rf.scorer = MagicMock(return_value=result)
+        return rf
+
+    @pytest.mark.parametrize("scoring", [[], {"x": 1}, 5])
+    def test_non_string_scoring_counted_not_raised(self, manifest, mock_dspy_for_filter, scoring):
+        rf = self._filter_returning(manifest, SimpleNamespace(scoring=scoring))
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert examples == []
+        assert drops["judge_error"] == 1
+
+    def test_missing_scoring_attribute_counted(self, manifest, mock_dspy_for_filter):
+        rf = self._filter_returning(manifest, SimpleNamespace())
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert examples == []
+        assert drops["judge_error"] == 1
+
+    @pytest.mark.parametrize("correct_tool", [123, ["a"], "", "   ", "MISSING"])
+    def test_wrong_typed_correct_tool_counted(self, manifest, mock_dspy_for_filter, correct_tool):
+        reply = {"relevant": True, "confidence": 0.9}
+        if correct_tool != "MISSING":
+            reply["correct_tool"] = correct_tool
+        rf = _make_filter_with_scorer(manifest, json.dumps(reply))
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert examples == []
+        assert drops["judge_error"] == 1
+
+    def test_irrelevant_reply_needs_no_other_fields(self, manifest, mock_dspy_for_filter):
+        rf = _make_filter_with_scorer(manifest, json.dumps({"relevant": False}))
+        _, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert drops["judge_irrelevant"] == 1
+        assert drops["judge_error"] == 0
+
+    def test_false_string_relevant_is_irrelevant(self, manifest, mock_dspy_for_filter):
+        reply = {"relevant": "false", "correct_tool": "search_files", "confidence": 0.9}
+        rf = _make_filter_with_scorer(manifest, json.dumps(reply))
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert examples == []
+        assert drops["judge_irrelevant"] == 1
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            json.dumps({"correct_tool": "search_files", "confidence": 0.9}),
+            'Example: {"relevant": true} Actual: {"relevant": false}',
+        ],
+        ids=["missing_relevant", "ambiguous"],
+    )
+    def test_missing_or_ambiguous_relevant_counted(self, manifest, mock_dspy_for_filter, reply):
+        rf = _make_filter_with_scorer(manifest, reply)
+        _, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert drops["judge_error"] == 1
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            json.dumps({"relevant": True, "correct_tool": "grep_in_terminal", "confidence": True}),
+            '{"relevant": true, "correct_tool": "grep_in_terminal", "confidence": 1e999}',
+        ],
+        ids=["bool", "infinite"],
+    )
+    def test_bool_or_non_finite_confidence_is_garbage(self, manifest, mock_dspy_for_filter, reply):
+        rf = _make_filter_with_scorer(manifest, reply)
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert examples == []
+        assert drops["low_confidence"] == 1
+
+    @pytest.mark.parametrize("confidence", ["NaN", "-Infinity", "1" * 400])
+    def test_nan_negative_infinity_and_overflow_confidence(
+        self, manifest, mock_dspy_for_filter, confidence,
+    ):
+        reply = '{"relevant": true, "correct_tool": "grep_in_terminal", "confidence": ' + confidence + "}"
+        rf = _make_filter_with_scorer(manifest, reply)
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert examples == []
+        assert drops["low_confidence"] == 1
+
+    def test_list_wrapped_reply_is_scored(self, manifest, mock_dspy_for_filter):
+        reply = '[{"relevant": true, "correct_tool": "search_files", "confidence": 0.5}]'
+        rf = _make_filter_with_scorer(manifest, reply)
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert len(examples) == 1
+        assert drops["judge_error"] == 0
+
+    def test_malformed_replies_reach_the_returned_drops(
+        self, manifest, session_dir, mock_dspy_for_filter,
+    ):
+        _write_session(session_dir, "s", [
+            {"role": "user", "content": "Find the Python test files in src"},
+            {"role": "assistant", "tool_calls": [{"function": {"name": "search_files"}}]},
+        ], session_id="sess-1")
+
+        def _init(self, model, manifest, seed=42):
+            populated = _make_filter_with_scorer(manifest, scorer_response="")
+            self.__dict__.update(populated.__dict__)
+            self.scorer = MagicMock(return_value=SimpleNamespace(scoring=123))
+
+        with patch.object(ToolRelevanceFilter, "__init__", _init):
+            dataset, drops = build_tool_dataset_from_sessions(
+                manifest=manifest, target_tool="search_files", output_path=None,
+                model="test-model", max_examples=10,
+            )
+        assert dataset.all_examples == []
+        assert drops["judge_error"] >= 1
