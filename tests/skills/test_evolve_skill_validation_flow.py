@@ -300,6 +300,7 @@ class TestGrowthGateDecisionSchema:
             **evaluate_regression_guard({"t1": (3, 3)}, {"t1": (0, 3)}, reps=3),
             "suite_sha256": "abc",
             "cost_usd": 1.5,
+            "artifact": "evolved",
         }
         payload = {"schema_version": "5", "decision": "reject", "reason": "regression_guard",
                    "regression_guard": block}
@@ -307,7 +308,7 @@ class TestGrowthGateDecisionSchema:
         assert loaded["schema_version"] == "5"
         assert set(loaded["regression_guard"]) == {
             "ran", "reps", "guards", "vetoing", "partial_drops", "inconclusive",
-            "per_task", "suite_sha256", "cost_usd",
+            "per_task", "suite_sha256", "cost_usd", "artifact",
         }
         assert loaded["regression_guard"]["per_task"]["t1"] == {
             "baseline": [3, 3], "candidate": [0, 3],

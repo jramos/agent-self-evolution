@@ -202,11 +202,11 @@ def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> s
         def _ids(key: str) -> str:
             return ", ".join(f"`{tid}`" for tid in guard.get(key, [])) or "none"
 
+        # A PR exists only for a deploy, and a deploy has no vetoing task.
         lines += [
             "### Closed-loop regression guard",
-            f"- {len(guard.get('guards', []))} guard task(s), {guard.get('reps')} reps each: "
-            "the baseline passed every rep",
-            f"- lost on every rep (vetoing): {_ids('vetoing')}",
+            f"- {len(guard.get('guards', []))} guard task(s) held, {guard.get('reps')} reps "
+            "each: the baseline passed every rep and the candidate did not fail every rep",
             f"- partial drops (reported only): {_ids('partial_drops')}",
             f"- inconclusive (an abstained rep): {_ids('inconclusive')}",
             "",

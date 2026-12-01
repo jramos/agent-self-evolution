@@ -327,16 +327,18 @@ class TestPRBodyDeletionReport:
 
 class TestPRBodyRegressionGuard:
     _BLOCK = {
-        "ran": True, "reps": 3, "guards": ["t1", "t2", "t3"], "vetoing": ["t3"],
+        "ran": True, "reps": 3, "guards": ["t1", "t2", "t3"], "vetoing": [],
         "partial_drops": ["t2"], "inconclusive": ["t4"], "per_task": {},
-        "suite_sha256": "abc", "cost_usd": 2.0,
+        "suite_sha256": "abc", "cost_usd": 2.0, "artifact": "evolved",
     }
 
-    def test_section_lists_every_category(self):
+    def test_section_lists_what_a_deploy_can_carry(self):
         body = _format_pr_body({**_BASE_DECISION, "regression_guard": self._BLOCK}, _METRICS)
         section = body[body.index("### Closed-loop regression guard"):body.index("\n---\nGenerated")]
-        assert "3 guard task(s), 3 reps each" in section
-        assert "`t3`" in section and "`t2`" in section and "`t4`" in section
+        assert "3 guard task(s) held, 3 reps each" in section
+        assert "`t2`" in section and "`t4`" in section
+        # A PR only exists for a deploy, and a deploy has no vetoing task.
+        assert "vetoing" not in section
 
     def test_body_unchanged_without_a_run(self):
         plain = _format_pr_body(_BASE_DECISION, _METRICS)

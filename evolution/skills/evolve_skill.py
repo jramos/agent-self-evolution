@@ -633,13 +633,18 @@ def _run_regression_guard(
     validator,
     suite_path: Path,
     skill_name: str,
-    baseline_body: str,
-    candidate_body: str,
+    baseline_text: str,
+    candidate_text: str,
     reps: int,
 ) -> dict[str, Any]:
-    """Run baseline and candidate bodies over the full suite and apply the
-    unanimity rule. The suite is read from disk, never the compile-floor
-    holdout split, so every task can act as a guard."""
+    """Run the baseline and candidate SKILL.md files over the full suite and
+    return the guard block (``ran``, the unanimity-rule fields, ``suite_sha256``).
+
+    Both texts are whole files with frontmatter, exactly as they would ship, so
+    the agent discovers and triggers the skill the way it would in production.
+    The suite is read from disk, never the compile-floor holdout split, so
+    every task can act as a guard.
+    """
     import tempfile
 
     from evolution.core.closed_loop_feedback import write_text_artifact
@@ -650,8 +655,8 @@ def _run_regression_guard(
     with tempfile.TemporaryDirectory(prefix="regression_guard_") as tmp:
         baseline_path = Path(tmp) / "baseline.md"
         candidate_path = Path(tmp) / "candidate.md"
-        write_text_artifact(baseline_body, baseline_path)
-        write_text_artifact(candidate_body, candidate_path)
+        write_text_artifact(baseline_text, baseline_path)
+        write_text_artifact(candidate_text, candidate_path)
         report = validator.validate(ValidationInputs(
             tool_name=skill_name,
             suite=suite,
@@ -660,10 +665,13 @@ def _run_regression_guard(
         ))
 
     def counts(phase) -> dict[str, tuple[int, int]]:
-        return {
-            t.task_id: (t.n_passed or 0, t.n_scored or 0)
-            for t in phase.tasks
-        }
+        missing = [t.task_id for t in phase.tasks if t.n_passed is None or t.n_scored is None]
+        if missing:
+            raise ValueError(
+                f"regression guard needs per-task rep counts; the validator returned "
+                f"none for {', '.join(missing)}"
+            )
+        return {t.task_id: (t.n_passed, t.n_scored) for t in phase.tasks}
 
     return {
         "ran": True,
@@ -1795,28 +1803,62 @@ def evolve(
                     import tempfile
 
                     guard_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
-                    with tempfile.TemporaryDirectory(prefix="cl_guard_workdir_") as guard_workdir:
-                        guard_validator = _build_closed_loop_validator_skill(
-                            skill_name=skill_name,
-                            skill_path=skill_path,
-                            workdir=Path(guard_workdir),
-                            agent_backend=closed_loop_agent_backend,
-                            agent_model=closed_loop_agent_model,
-                            agent_timeout_seconds=closed_loop_task_timeout_seconds,
-                            reps=regression_guard_reps,
+                    guarded_artifact = "compiled_floor" if floor_deployed else "evolved"
+                    try:
+                        with tempfile.TemporaryDirectory(prefix="cl_guard_workdir_") as guard_workdir:
+                            guard_validator = _build_closed_loop_validator_skill(
+                                skill_name=skill_name,
+                                skill_path=skill_path,
+                                workdir=Path(guard_workdir),
+                                agent_backend=closed_loop_agent_backend,
+                                agent_model=closed_loop_agent_model,
+                                agent_timeout_seconds=closed_loop_task_timeout_seconds,
+                                reps=regression_guard_reps,
+                            )
+                            regression_guard_block = _run_regression_guard(
+                                validator=guard_validator,
+                                suite_path=closed_loop_suite_path,
+                                skill_name=skill_name,
+                                baseline_text=skill["raw"],
+                                candidate_text=deployed_full,
+                                reps=regression_guard_reps,
+                            )
+                    except Exception as exc:
+                        # Never deploy without a verdict; record why there is none.
+                        console.print(
+                            f"[red]✗ regression_guard failed: {exc}[/red] — writing aborted decision"
                         )
-                        regression_guard_block = _run_regression_guard(
-                            validator=guard_validator,
-                            suite_path=closed_loop_suite_path,
-                            skill_name=skill_name,
-                            baseline_body=skill["body"],
-                            candidate_body=split_frontmatter(deployed_full)[1],
-                            reps=regression_guard_reps,
-                        )
+                        failed_path = output_dir / "evolved_FAILED.md"
+                        failed_path.write_text(deployed_full)
+                        console.print(f"  Saved failed variant to {failed_path}")
+                        write_gate_decision(output_dir, {
+                            "schema_version": "5",
+                            "decision": "aborted",
+                            "reason": "regression_guard_failed",
+                            "decision_signal": "closed_loop" if use_cl_primary else "synthetic",
+                            "regression_guard_exception": f"{type(exc).__name__}: {exc}",
+                            "regression_guard": {
+                                "ran": False,
+                                "reps": regression_guard_reps,
+                                "artifact": guarded_artifact,
+                                "cost_usd": COST_LEDGER.summary().get("total_usd", 0.0)
+                                - guard_cost_before,
+                            },
+                            "baseline_chars": baseline_chars,
+                            "evolved_chars": evolved_chars,
+                            "growth_pct": growth_pct,
+                            "knee_point": knee_payload,
+                            "dataset": _dataset_payload(dataset),
+                            "run_inputs": run_inputs,
+                        })
+                        return
+                    regression_guard_block["artifact"] = guarded_artifact
                     regression_guard_block["cost_usd"] = (
                         COST_LEDGER.summary().get("total_usd", 0.0) - guard_cost_before
                     )
                     vetoing = regression_guard_block["vetoing"]
+                    guards = regression_guard_block["guards"]
+                    inconclusive = regression_guard_block["inconclusive"]
                     if vetoing:
                         regression_guard_veto = True
                         growth_pass = False
@@ -1825,11 +1867,17 @@ def evolve(
                             f"rep of {len(vetoing)} task(s) the baseline passes every rep: "
                             f"{', '.join(vetoing)}"
                         )
-                    else:
+                    elif not guards:
                         console.print(
-                            f"  [green]✓ regression_guard[/green]: "
-                            f"{len(regression_guard_block['guards'])} guard task(s) held "
-                            f"({regression_guard_reps} reps)"
+                            f"  [yellow]⚠ regression_guard: no task passed every baseline rep "
+                            f"({len(inconclusive)} inconclusive) — the guard did not test this "
+                            f"candidate[/yellow]"
+                        )
+                    else:
+                        note = f"; {len(inconclusive)} inconclusive" if inconclusive else ""
+                        console.print(
+                            f"  [green]✓ regression_guard[/green]: {len(guards)} guard task(s) "
+                            f"held ({regression_guard_reps} reps){note}"
                         )
 
             # Write artifacts before the hook so it can reference them via
