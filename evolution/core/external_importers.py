@@ -91,6 +91,23 @@ def contains_secret(text: str) -> bool:
     return bool(SECRET_PATTERNS.search(text))
 
 
+def _relevance_flag(value: object) -> Optional[bool]:
+    """Read a scorer's ``relevant`` field strictly.
+
+    Only a boolean, or the strings ``"true"``/``"false"``, counts. Anything
+    else — ``"no"``, ``1``, a missing key — is a malformed reply rather than a
+    truthy or falsy one, because ``"false"`` is truthy and used to admit the
+    very messages the scorer had rejected.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "false"):
+            return normalized == "true"
+    return None
+
+
 def _validate_eval_example(
     task_input: str,
     expected_behavior: str,
@@ -102,16 +119,18 @@ def _validate_eval_example(
     Returns:
         Dict of validated fields, or None if the example should be skipped.
     """
-    if not task_input or not task_input.strip():
+    if not isinstance(task_input, str) or not task_input.strip():
         return None
-    if not expected_behavior or not expected_behavior.strip():
+    if not isinstance(expected_behavior, str) or not expected_behavior.strip():
         return None
 
-    difficulty = difficulty.strip().lower() if difficulty else "medium"
+    # Optional fields degrade to defaults on a wrong type rather than failing
+    # the row, the way a garbage confidence degrades to 0.0 on the tool path.
+    difficulty = difficulty.strip().lower() if isinstance(difficulty, str) and difficulty else "medium"
     if difficulty not in VALID_DIFFICULTIES:
         difficulty = "medium"
 
-    category = category.strip() if category else "general"
+    category = category.strip() if isinstance(category, str) and category else "general"
     if not category:
         category = "general"
 
@@ -629,6 +648,7 @@ class RelevanceFilter:
 
         examples = []
         errors = 0
+        scored = 0
         _lm = resolve_default_lm(role="judge", explicit_model=self.model)
         lm = dspy.LM(_lm.model, **_lm.lm_kwargs, temperature=0.0, max_tokens=2000)
 
@@ -636,6 +656,7 @@ class RelevanceFilter:
             task = progress.add_task("Scoring relevance...", total=len(candidates))
 
             for msg in candidates:
+                scored += 1
                 try:
                     with dspy.context(lm=lm):
                         result = self.scorer(
@@ -646,12 +667,19 @@ class RelevanceFilter:
                         )
 
                     scoring = parse_scoring_json(result.scoring)
-                    if scoring is None:
+                    relevant = None if scoring is None else _relevance_flag(scoring.get("relevant"))
+                    # A reply whose flag can't be read, or that claims relevance
+                    # without a usable rubric, is malformed: count it rather than
+                    # let it pass as an ordinary drop. An empty rubric string stays
+                    # an uncounted drop, as before.
+                    if relevant is None or (
+                        relevant and not isinstance(scoring.get("expected_behavior", ""), str)
+                    ):
                         errors += 1
                         progress.update(task, advance=1)
                         continue
 
-                    if scoring.get("relevant", False):
+                    if relevant:
                         validated = _validate_eval_example(
                             task_input=msg["task_input"],
                             expected_behavior=scoring.get("expected_behavior", ""),
@@ -677,11 +705,10 @@ class RelevanceFilter:
                 if len(examples) >= max_examples:
                     break
 
-        total_scored = len(candidates)
         if errors > 0:
             console.print(
-                f"  [yellow]LLM scoring: {errors}/{total_scored} failed "
-                f"({errors / max(1, total_scored) * 100:.0f}% error rate)[/yellow]"
+                f"  [yellow]LLM scoring: {errors}/{scored} failed "
+                f"({errors / max(1, scored) * 100:.0f}% error rate)[/yellow]"
             )
 
         return examples
