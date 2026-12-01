@@ -377,6 +377,15 @@ Written when the optimizer's selected candidate would deploy the same file as th
 
 Without this check, an unchanged body has zero growth, so the growth-quality gate reduces to a no-regression or non-inferiority test that a zero delta passes — the run would record a deploy for an artifact that changes nothing.
 
+### Unchanged-candidate variant (tools and prompt sections)
+
+The tool-description and prompt-section evolvers apply the same rule with `quality_gate.text_unchanged`: a candidate is unchanged when it differs from the baseline only by leading or trailing whitespace. The deployed bytes may differ (a description or prompt constant with a trailing newline is a distinct string), but an edit that touches nothing else is declined rather than scored and shipped as a change.
+
+- **Tools** — checked after the static constraints, so a baseline that itself violates one still reports `static_constraint_failure`, and before the holdout evaluation, any closed-loop run, the benchmark hook, PR automation, `--patch` and `--apply`. The payload carries `decision_signal: "synthetic"`, `baseline_chars`, `evolved_chars`, `val_aggregate_scores`, `knee_point`, the tool `dataset` block, `run_inputs`, `pr_created`, and the tool fields (`artifact_type`, `target_tool`, `manifest_neighbor_count`, `sentinel_failures`). No `evolved_FAILED.json` is written. The tool path has no compiled floor, so this always returns early.
+- **Prompt sections** — when no compiled floor exists (`--compile-floor` off, or the floor compiled empty), the run rejects before the deploy gate, so no closed-loop run is spent on the section. The payload keeps the prompt path's `decision_signal: "closed_loop"` and adds `reason: "unchanged_candidate"`, `baseline_chars`, `evolved_chars`, `elapsed_seconds`, `cost`, `val_aggregate_scores`, `run_inputs` and the section fields; `pr_created` is `disabled`, or `skipped` with the deferred-automation reason when `--create-pr` was requested. With a usable floor the deploy gate runs as usual but the unchanged section is barred from shipping, so the outcome is `floor_fallback` (baseline + floor is what deploys) or a full-shape reject carrying this reason. With `--baseline-override-file`, "unchanged" is measured against the override, so a run that only reproduces the weakened seed is rejected rather than writing it over the live section.
+
+Every reject on these paths prints the `--apply skipped: gate rejected (decision: reject, reason: …)` notice on stderr (and the `--patch` one on the tool path).
+
 ### Benchmark-hook block (opt-in, present when `--benchmark-cmd` was set)
 
 When the run uses `--benchmark-cmd`, the gate decision carries an extra `benchmark` block regardless of pass/fail:

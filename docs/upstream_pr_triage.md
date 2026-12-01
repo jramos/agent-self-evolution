@@ -660,6 +660,35 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   `scripts/generate_large_holdout.py` already misdescribes `0/0/1` ratios; (f) duplicate-example
   leakage — an identical prompt in two sessions or sources still gets two keys.
 
+- **2026-11-30** — #184 follow-up (unchanged candidate on the **tool and prompt-section** paths)
+  **fixed**. Reproduced first through the real `evolve()`: an identical `search_files` description
+  recorded `decision: deploy` in the `healthy` band under the `non-inferiority`, `default` and
+  `off` presets, a +1 closed-loop flake deployed it in `weak_signal`, and `--apply` then rewrote
+  the source (and on a Hermes f-string description raised after the recorded deploy). The prompt
+  path's no-regression gate let an identical section tie 0/0 and deploy, let one noisy flip record
+  it as an improvement that beat a clearing floor, and first spent a full deploy-gate run on it.
+  One core helper, `quality_gate.text_unchanged`, defines unchanged as differing only by leading or
+  trailing whitespace — chosen over raw or per-target equality because a whitespace-only edit
+  carries no signal on any target and declining one loses only a cosmetic variant. The tool path
+  checks it after its static constraints and before every spend or side effect. The prompt path
+  rejects before the deploy gate when no compiled floor exists, and otherwise runs the gate but
+  vetoes the section at `resolve_floor_fallback`, so a clearing floor can still deploy and the copy
+  never ships. The `--apply`/`--patch` stderr notices moved into core and are shared by all three
+  evolvers; the prompt path's existing `closed_loop_gate` reject now prints its `--apply` notice too.
+  Tests drive the real evolvers through the real MCP-JSON, Hermes `*_SCHEMA`, Hermes prompt and
+  Claude `CLAUDE.md` sources, with tripwires proving the benchmark hook, PR creation and the source
+  writers never run on a reject and the files stay byte-identical; a floor deploy is checked by
+  reading back baseline + floor from the live file. Mutation-checked: raw equality, letting
+  unchanged win over a static failure, removing the prompt early return, removing the floor veto,
+  and hard-coding the prompt `pr_created` block each fail at least one test.
+  Found along the way: `tests/core/test_nous_provider.py` hardcoded OAuth expiries of
+  `2026-12-01T00:00:00Z`; once that passed, two tests attempted a real token refresh and failed
+  on every machine and in CI. The fixture dates moved to 2099.
+  Residuals: core still imports `evolution.skills.budget_aware_proposer` (pre-existing layering
+  violation); `apply_evolved` still raises on a Hermes f-string description for *changed*
+  candidates; the tool `weak_signal` reject of a changed candidate is still labelled
+  `growth_quality_gate` when it was the `cl_primary_gate` that failed.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -682,7 +711,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (found in review) | **Authoritative failure sets** — a pytest run that could not answer must not be scored as "nothing failed" | `failing_tests` discarded the exit code, and the failure parser returns an empty set on unrecognised output, so a timed-out, killed or uncollectable run certified a wrong repair as `correct` through the oracle gate. Demonstrated against the real gate. | `evolution/code/worktree.py` (`failing_tests`), `evolution/code/harvest.py` (`_failures`), `evolution/code/gate.py` (the parser) | **DONE** — the seam refuses a run that produced **no failure evidence and no authoritative exit**; the same guard added to both regression floors and the held-out check; `harvest._failures` delegates instead of re-parsing; a distinct error type keeps the ledger honest, and an inconclusive run while scoring counts as a failed seed rather than a dropped organism — see review log, 2026-08-31 | ✅ |
 | #174 (partial) | **MIPROv2 fallback receives the held-out valset** | The fallback optimizer compiles without `valset` while the primary path passes it, so a fallback run loses its held-out set for internal candidate selection. Narrow: deploy integrity is unaffected, since the deploy gate runs its own held-out behavioral validation downstream. | `evolution/skills/evolve_skill.py` (`_default_mipro_runner`) | **DONE** — the fallback receives the held-out split, with `valset or None` so an empty split keeps the optimizer's internal behaviour rather than crashing the path that exists to survive a GEPA failure. `num_trials` stays excluded (mutually exclusive with the `auto` preset) — see review log, 2026-08-31 | ✅ |
 | #184 (+ #147, #209) | **Reject a skill candidate identical to the baseline** before any gate scores it | An unchanged body has zero growth, so the synthetic gate reduces to `mean >= 0` / non-inferiority, which a zero delta passes; the behavioral gate decides only in `weak_signal`. Reproduced: verbatim, whitespace-padded and frontmatter-mimicking copies each recorded `deploy`. Reverses the 2026-07-06 #147 skip. | `evolution/skills/evolve_skill.py` (post-GEPA, before `validate_static`) | **DONE** — `_is_unchanged_candidate` compares the reassembled deploy file with the baseline put through the same reassembly; a match writes `reason: unchanged_candidate` and returns before static checks, holdout scoring and any closed-loop run when no compiled floor exists; with a floor, the unchanged candidate is vetoed at the fallback decision instead so the floor can still deploy — see review log, 2026-11-30 | ✅ |
-| #184 (follow-up) | **Same check for the tools and prompt-section evolvers** | Neither compares the candidate to the baseline; the prompt gate's `decide()` passes on `n_losses == 0`, so an identical section likely deploys after a full closed-loop run. The prompt path needs a decision about the `--compile-floor` fallback when the evolved text is unchanged. | `evolution/tools/evolve_tool.py`, `evolution/prompts/evolve_prompt_section.py` (`evolved_text`) | **REBUILD** | open |
+| #184 (follow-up) | **Same check for the tools and prompt-section evolvers** | Neither compares the candidate to the baseline; the prompt gate's `decide()` passes on `n_losses == 0`, so an identical section likely deploys after a full closed-loop run. The prompt path needs a decision about the `--compile-floor` fallback when the evolved text is unchanged. | `evolution/tools/evolve_tool.py`, `evolution/prompts/evolve_prompt_section.py` (`evolved_text`) | **DONE** — `quality_gate.text_unchanged` (edge-whitespace equality); the tool path returns early after its static checks; the prompt path returns early when no floor exists and otherwise vetoes the section at the floor fallback; shared `--apply`/`--patch` notices — see review log, 2026-11-30 | ✅ |
 | #211 | **Group-aware split for mined data** — whole sessions go to one split | Mined turns from one conversation land in train and holdout (simulated: 8/12 sessions straddled the boundary); inflates holdout and narrows the bootstrap interval. Both skill and tool mining paths. | `evolution/core/dataset_builder.py` (`EvalExample`, `split_examples`), `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — `split_group` set by both miners via `mined_split_group`; `split_examples` assigns whole groups by cumulative rows (ungrouped splits proved unchanged); `dataset.split_groups` + a few-sessions warning; residuals (a)–(f) recorded — see review log, 2026-11-30 | ✅ |
 | #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **REBUILD** | open |
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **REBUILD (diagnostic only)** | open |
