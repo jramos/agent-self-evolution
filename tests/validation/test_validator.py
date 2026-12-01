@@ -219,6 +219,71 @@ class TestClosedLoopValidatorReps:
         ))
         assert report.baseline.tasks[0].pass_rate == 0.0
         assert report.baseline.tasks[0].abstained is True
+        assert report.baseline.tasks[0].n_scored == 0
+        assert report.baseline.tasks[0].n_passed == 0
+
+    def test_reps3_keeps_passed_and_scored_counts(self, tmp_path):
+        """Pass, abstain, fail over three reps: the counts survive, not just
+        the rate, so a caller can tell 1/2 scored from 1/3."""
+        target = tmp_path / "tool.py"
+        target.write_text("# original\n")
+        baseline = tmp_path / "baseline.py"
+        baseline.write_text("# baseline\n")
+        evolved = tmp_path / "evolved.py"
+        evolved.write_text("# evolved\n")
+
+        class _PassAbstainFailRunner:
+            target_path = target
+            calls = 0
+
+            def run(self_, ctx):
+                self_.calls += 1
+                step = (self_.calls - 1) % 3
+                if step == 1:
+                    return AgentRunResult(
+                        tool_calls_seq=[], final_text_tail="",
+                        duration_seconds=0.1, error="timed out",
+                    )
+                seq = ["patch"] if step == 0 else ["read_file"]
+                return AgentRunResult(
+                    tool_calls_seq=seq, final_text_tail="", duration_seconds=0.1,
+                )
+
+        installer = _StubInstaller(target)
+        validator = ClosedLoopValidator(installer, _PassAbstainFailRunner(), reps=3)
+        report = validator.validate(ValidationInputs(
+            tool_name="patch", suite=self._suite(tmp_path),
+            baseline_artifact=baseline, evolved_artifact=evolved,
+        ))
+        task = report.baseline.tasks[0]
+        assert (task.n_passed, task.n_scored) == (1, 2)
+        assert task.pass_rate == 0.5
+        assert task.abstained is False
+
+
+class TestTaskResultCounts:
+    def test_counts_default_to_none(self):
+        from evolution.validation.report import TaskResult
+
+        result = TaskResult(task_id="t", passed=True, abstained=False,
+                            tool_calls_seq=[], duration_seconds=0.0)
+        assert (result.n_passed, result.n_scored) == (None, None)
+
+    def test_positional_construction_still_binds_pass_rate(self):
+        from evolution.validation.report import TaskResult
+
+        result = TaskResult("t", True, False, [], 0.0, "m", None, 0.75)
+        assert result.pass_rate == 0.75
+        assert result.n_passed is None
+
+    def test_counts_serialise(self):
+        from dataclasses import asdict
+
+        from evolution.validation.report import TaskResult
+
+        result = TaskResult(task_id="t", passed=True, abstained=False, tool_calls_seq=[],
+                            duration_seconds=0.0, n_passed=2, n_scored=3)
+        assert asdict(result)["n_passed"] == 2 and asdict(result)["n_scored"] == 3
 
 
 class TestClosedLoopValidatorHappyPath:
