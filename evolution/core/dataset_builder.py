@@ -26,16 +26,17 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_json_list(text: str, *, wrapper_key: Optional[str] = None) -> list:
-    """Parse a JSON array from LLM output, tolerating prose around it.
+    """The first JSON array of objects in LLM output, tolerating prose around it.
 
-    Both failures it raises for used to escape differently: a bracketed but
-    malformed payload came out as a raw JSONDecodeError past the surrounding
-    ValueError, and a payload of the wrong shape parsed fine and then failed much
-    later with an AttributeError when something called .get on an int — far from
-    the cause.
+    With ``wrapper_key``, an object holding such an array under that key also
+    counts. Non-object items are dropped with a logged count; a list with no
+    objects at all, or an empty list that isn't the whole reply, is passed over
+    in favour of a later one. Raises ``ValueError`` — "Could not parse" when no
+    JSON was found, "wrong shape" when only unusable JSON was.
     """
     first_type: Optional[str] = None
     saw_list = False
+    saw_empty = False
     for value in _iter_top_level(text):
         if first_type is None:
             first_type = type(value).__name__
@@ -45,11 +46,14 @@ def _extract_json_list(text: str, *, wrapper_key: Optional[str] = None) -> list:
         if not isinstance(items, list):
             continue
         saw_list = True
+        if not items:
+            saw_empty = True
+            continue
         # Callers read each element as a mapping, so a list with no objects at
         # all is as unusable as unparseable text; a stray non-object among
         # usable ones is dropped and counted rather than costing the whole reply.
         objects = [item for item in items if isinstance(item, dict)]
-        if items and not objects:
+        if not objects:
             continue
         if len(objects) < len(items):
             logger.warning(
@@ -57,68 +61,113 @@ def _extract_json_list(text: str, *, wrapper_key: Optional[str] = None) -> list:
                 len(items) - len(objects), len(items),
             )
         return objects
+    if saw_empty:
+        return []
     raise _no_payload_error(text, "list", first_type, saw_list)
 
 
 def _extract_json_object(text: str, *, require_key: Optional[str] = None) -> dict:
-    """Parse a JSON object from LLM output, tolerating prose around it.
+    """The first JSON object in LLM output, tolerating prose around it.
 
     With ``require_key``, only an object carrying that key counts, so an
-    unrelated object earlier in the reply is passed over.
+    unrelated object earlier in the reply is passed over. If no top-level
+    object qualifies, an object that is a direct element of a top-level list
+    does — a model that wraps its answer in a list does so on every call.
     """
-    return _extract_json(
-        text, dict, "object",
-        accept=lambda value: require_key is None or require_key in value,
-    )
+    values = list(_iter_top_level(text))
+
+    def qualifies(value: object) -> bool:
+        return isinstance(value, dict) and (require_key is None or require_key in value)
+
+    for value in values:
+        if qualifies(value):
+            return value
+    for value in values:
+        if isinstance(value, list):
+            for item in value:
+                if qualifies(item):
+                    return item
+    first_type = type(values[0]).__name__ if values else None
+    saw_object = any(isinstance(value, dict) for value in values)
+    raise _no_payload_error(text, "object", first_type, saw_object)
+
+
+def _matching_closers(text: str) -> dict[int, int]:
+    """Map each ``{``/``[`` that closes to the index of its closer, skipping
+    double-quoted strings. Openers that never close are absent."""
+    closers: dict[int, int] = {}
+    stack: list[int] = []
+    in_string = escaped = False
+    for i, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(i)
+        elif ch in "}]" and stack:
+            closers[stack.pop()] = i
+    return closers
 
 
 def _iter_top_level(text: object, *, max_attempts: int = 256) -> Iterator[Any]:
     """Yield each top-level JSON value embedded in ``text``, in order.
 
-    A value is only ever decoded from a position outside every value decoded so
-    far, so a list or object nested inside another is never yielded on its own
-    — a decoy buried in an earlier object can't be mistaken for the reply. At
-    most ``max_attempts`` decodes are tried, which keeps a long malformed reply
-    from costing a decode per character; a valid value hidden behind more
-    failed openers than that is given up on.
+    A value nested inside one that decodes is never yielded on its own. When an
+    opener fails to decode but its brackets close, the whole malformed container
+    is skipped, so a valid object buried in a broken one can't pose as the
+    reply; when the opener never closes — a stray brace in prose, say — the scan
+    moves on a character, so a reply after it is still found. A truncated
+    malformed container never closes either, so a value nested in one can still
+    surface. At most ``max_attempts`` decodes are tried, successful or not,
+    which keeps a long malformed reply cheap; anything past that is not examined
+    and a warning is logged.
     """
     if not isinstance(text, str):
         return
     try:
         whole = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         pass
     else:
         yield whole
         return
     decoder = json.JSONDecoder()
+    closers: Optional[dict[int, int]] = None
+    warned_depth = False
     attempts = 0
     i = 0
-    while i < len(text) and attempts < max_attempts:
+    while i < len(text):
         if text[i] not in "{[":
             i += 1
             continue
+        if attempts >= max_attempts:
+            logger.warning(
+                "JSON scan stopped after %d decode attempts; the rest of the LLM "
+                "output was not examined", max_attempts,
+            )
+            return
         attempts += 1
         try:
             value, end = decoder.raw_decode(text, i)
-        except (json.JSONDecodeError, RecursionError):
-            i += 1
+        except (ValueError, RecursionError) as exc:
+            if isinstance(exc, RecursionError) and not warned_depth:
+                logger.warning(
+                    "JSON scan skipped a value nested too deeply to decode at offset %d", i,
+                )
+                warned_depth = True
+            if closers is None:
+                closers = _matching_closers(text)
+            close = closers.get(i)
+            i = close + 1 if close is not None else i + 1
             continue
         yield value
         i = end
-
-
-def _extract_json(text: object, expected: type, label: str, *, accept) -> Any:
-    first_type: Optional[str] = None
-    saw_container = False
-    for value in _iter_top_level(text):
-        if first_type is None:
-            first_type = type(value).__name__
-        if isinstance(value, expected):
-            saw_container = True
-            if accept(value):
-                return value
-    raise _no_payload_error(text, label, first_type, saw_container)
 
 
 def _no_payload_error(
@@ -384,7 +433,9 @@ class SyntheticDatasetBuilder:
                 num_cases=n,
             )
 
-        cases_raw = _extract_json_list(result.test_cases, wrapper_key="test_cases")
+        cases_raw = _extract_json_list(
+            getattr(result, "test_cases", None), wrapper_key="test_cases",
+        )
 
         examples = []
         for c in cases_raw:
@@ -523,8 +574,10 @@ class SyntheticDatasetBuilder:
             manifest=manifest, target_tool=target_tool, bucket=bucket, count=count,
             previously_generated=previously_generated, with_reminder=False,
         )
-        raw_tasks = self._usable_bucket_tasks(response.get("tasks"))
-        filtered = self._filter_trivial_tasks(raw_tasks, manifest)
+        raw_tasks = response.get("tasks")
+        filtered = self._filter_trivial_tasks(self._usable_bucket_tasks(raw_tasks), manifest)
+        # Measured against everything the reply sent, so unusable items count
+        # toward the retry the same way trivial ones do.
         if raw_tasks and len(filtered) < 0.7 * len(raw_tasks):
             # >30% dropped — retry with a reminder.
             response = self._call_lm_for_bucket(
@@ -599,8 +652,9 @@ class SyntheticDatasetBuilder:
         with dspy.context(lm=lm):
             raw = lm(prompt=prompt)
 
-        text = raw[0] if isinstance(raw, list) else raw
-        return self._parse_bucket_json(text)
+        if isinstance(raw, list):
+            raw = raw[0] if raw else None
+        return self._parse_bucket_json(raw)
 
     @staticmethod
     def _parse_bucket_json(text: str) -> dict:

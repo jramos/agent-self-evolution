@@ -259,7 +259,47 @@ class TestBucketPolicy:
             {"task": "  ", "correct_tool": "x"},
         ]
         assert SyntheticDatasetBuilder._usable_bucket_tasks(raw) == [{"task": "t", "correct_tool": "x"}]
-        assert "skipped 4" in caplog.text
+        assert [tuple(r.args) for r in caplog.records if "skipped" in r.msg] == [(4, 5)]
+
+    def test_empty_lm_reply_is_unparseable_not_a_crash(self):
+        from types import SimpleNamespace
+
+        manifest = ToolManifest.from_json_file(FIXTURES / "multiple_tools.json")
+        config = MagicMock()
+        config.get_lm.return_value = SimpleNamespace(model="m", lm_kwargs={})
+        builder = SyntheticDatasetBuilder(config=config)
+        with patch("evolution.core.dataset_builder.dspy") as mock_dspy:
+            mock_dspy.LM.return_value = MagicMock(return_value=[])
+            with pytest.raises(ValueError, match="Could not parse"):
+                builder._call_lm_for_bucket(
+                    manifest=manifest, target_tool="search_files", bucket="target_correct",
+                    count=3, previously_generated=[], with_reminder=False,
+                )
+
+    def test_list_wrapped_bucket_reply_is_found(self):
+        text = '```json\n[{"tasks": [{"task": "t", "correct_tool": "x"}]}]\n```'
+        assert SyntheticDatasetBuilder._parse_bucket_json(text) == {
+            "tasks": [{"task": "t", "correct_tool": "x"}],
+        }
+
+    def test_all_malformed_first_reply_still_triggers_the_retry(self):
+        calls = []
+
+        def reply(*a, **k):
+            calls.append(k.get("with_reminder"))
+            if len(calls) == 1:
+                return {"tasks": ["junk", {"task": 5, "correct_tool": "x"}, {"correct_tool": "x"}]}
+            return {"tasks": [{"task": "Locate the config files", "correct_tool": "search_files"}]}
+
+        manifest = ToolManifest.from_json_file(FIXTURES / "multiple_tools.json")
+        with patch.object(SyntheticDatasetBuilder, "_call_lm_for_bucket", side_effect=reply):
+            builder = SyntheticDatasetBuilder(config=MagicMock(enable_confusable_bucket=True))
+            examples = builder._call_bucket_with_filter(
+                manifest=manifest, target_tool="search_files", bucket="target_correct",
+                count=3, previously_generated=[],
+            )
+        assert calls == [False, True]
+        assert [e.task_input for e in examples] == ["Locate the config files"]
 
     def _call_bucket(self, responses):
         manifest = ToolManifest.from_json_file(FIXTURES / "multiple_tools.json")
@@ -281,9 +321,13 @@ class TestBucketPolicy:
     def test_mixed_bucket_keeps_only_usable_items(self):
         examples = self._call_bucket([{"tasks": [
             {"task": "Find all the Python files", "correct_tool": "search_files"},
+            {"task": "Locate the config files", "correct_tool": "search_files"},
+            {"task": "List the markdown docs", "correct_tool": "search_files"},
             {"task": 5, "correct_tool": "search_files"},
         ]}])
-        assert [e.task_input for e in examples] == ["Find all the Python files"]
+        assert [e.task_input for e in examples] == [
+            "Find all the Python files", "Locate the config files", "List the markdown docs",
+        ]
 
     def test_retry_reply_gets_the_same_item_policy(self):
         trivial = [{"task": f"use search_files {i}", "correct_tool": "search_files"} for i in range(4)]

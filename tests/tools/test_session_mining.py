@@ -713,6 +713,23 @@ class TestMalformedToolScorerReply:
         assert examples == []
         assert drops["low_confidence"] == 1
 
+    @pytest.mark.parametrize("confidence", ["NaN", "-Infinity", "1" * 400])
+    def test_nan_negative_infinity_and_overflow_confidence(
+        self, manifest, mock_dspy_for_filter, confidence,
+    ):
+        reply = '{"relevant": true, "correct_tool": "grep_in_terminal", "confidence": ' + confidence + "}"
+        rf = _make_filter_with_scorer(manifest, reply)
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert examples == []
+        assert drops["low_confidence"] == 1
+
+    def test_list_wrapped_reply_is_scored(self, manifest, mock_dspy_for_filter):
+        reply = '[{"relevant": true, "correct_tool": "search_files", "confidence": 0.5}]'
+        rf = _make_filter_with_scorer(manifest, reply)
+        examples, drops = rf.filter_and_score([dict(_CANDIDATE)], max_examples=10)
+        assert len(examples) == 1
+        assert drops["judge_error"] == 0
+
     def test_malformed_replies_reach_the_returned_drops(
         self, manifest, session_dir, mock_dspy_for_filter,
     ):

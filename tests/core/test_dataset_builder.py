@@ -531,13 +531,32 @@ class TestGenerateRowPolicy:
         ]
         ds = self._generate(json.dumps(rows))
         assert [e.task_input for e in ds.all_examples] == ["real task"]
-        assert "skipped 3" in caplog.text
+        assert [tuple(r.args) for r in caplog.records if "skipped" in r.msg] == [(3, 4)]
+
+    def test_all_rows_unusable_gives_empty_dataset_and_a_warning(self, caplog):
+        import logging
+
+        caplog.set_level(logging.WARNING, logger="evolution.core.dataset_builder")
+        ds = self._generate(json.dumps([{"task_input": 5, "expected_behavior": "b"}]))
+        assert ds.all_examples == []
+        assert [tuple(r.args) for r in caplog.records if "skipped" in r.msg] == [(1, 1)]
 
     def test_wrong_typed_optional_fields_default(self):
         rows = [{"task_input": "t", "expected_behavior": "b", "difficulty": 123, "category": ["x"]}]
         ds = self._generate(json.dumps(rows))
         (ex,) = ds.all_examples
         assert (ex.difficulty, ex.category) == ("medium", "general")
+
+    def test_result_without_test_cases_is_unparseable_not_a_crash(self):
+        from types import SimpleNamespace
+
+        from evolution.core.config import EvolutionConfig
+
+        builder = SyntheticDatasetBuilder(EvolutionConfig())
+        with patch("evolution.core.dataset_builder.dspy.LM"):
+            builder.generator = MagicMock(return_value=SimpleNamespace())
+            with pytest.raises(ValueError, match="Could not parse"):
+                builder.generate(artifact_text="skill", artifact_type="skill", num_cases=10)
 
     def test_wrapped_reply_is_parsed(self):
         ds = self._generate(json.dumps({"test_cases": [{"task_input": "t", "expected_behavior": "b"}]}))

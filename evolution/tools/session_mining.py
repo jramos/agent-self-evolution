@@ -283,7 +283,7 @@ class ToolRelevanceFilter:
                     0.0 if isinstance(raw_confidence, bool)
                     else float(raw_confidence or 0.0)
                 )
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 confidence = 0.0
             if not math.isfinite(confidence):
                 confidence = 0.0
@@ -326,9 +326,9 @@ class ToolRelevanceFilter:
                     invoked_tool=candidate["invoked_tool"],
                     manifest_summary=self._manifest_summary,
                 )
-            return parse_scoring_json(getattr(result, "scoring", None))
         except Exception:
             return None
+        return parse_scoring_json(getattr(result, "scoring", None))
 
     def _decide(
         self,

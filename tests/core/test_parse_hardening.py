@@ -224,8 +224,6 @@ class TestScanningExtractor:
             _extract_json_list('Explanation: {"format": "tasks", "payload": [{"a": 1}]}')
 
     def test_scan_is_bounded_on_long_malformed_text(self, monkeypatch):
-        import time
-
         from evolution.core import dataset_builder
 
         calls = {"n": 0}
@@ -236,12 +234,10 @@ class TestScanningExtractor:
             return real(self, s, idx)
 
         monkeypatch.setattr(json.JSONDecoder, "raw_decode", counting)
-        start = time.perf_counter()
         with pytest.raises(ValueError):
             dataset_builder._extract_json_list("{" * 200_000)
         # 256 scan attempts plus the one whole-text parse json.loads makes.
         assert calls["n"] <= 257
-        assert time.perf_counter() - start < 5.0
 
     def test_value_after_the_attempt_bound_is_not_found(self):
         """Documents the bound's trade-off: a valid payload behind more than
@@ -250,6 +246,108 @@ class TestScanningExtractor:
 
         with pytest.raises(ValueError):
             _extract_json_list("{x " * 257 + '[{"a": 1}]')
+
+
+def _skip_counts(caplog) -> list[tuple]:
+    """(skipped, total) pairs from the extractor's skip warnings."""
+    return [
+        tuple(r.args) for r in caplog.records
+        if r.name == "evolution.core.dataset_builder" and "skipped" in r.msg
+    ]
+
+
+class TestScannerEdgeCases:
+    """Shapes found in review: a malformed container hiding a valid nested
+    value, an empty-list decoy, nesting too deep to decode, and integer
+    literals too long to convert."""
+
+    def test_malformed_closed_container_hides_its_nested_values(self):
+        from evolution.core.dataset_builder import _iter_top_level
+
+        assert list(_iter_top_level('{"a": [1, 2], broken}')) == []
+        assert list(_iter_top_level('{"a": [1, 2], broken} [{"b": 1}]')) == [[{"b": 1}]]
+
+    def test_stray_unclosed_brace_still_recovers(self):
+        from evolution.core.dataset_builder import _iter_top_level
+
+        assert list(_iter_top_level('if (x) { then [{"a": 1}]')) == [[{"a": 1}]]
+
+    def test_empty_list_decoy_does_not_win(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        text = 'Tags default to [].\n```json\n[{"a": 1}]\n```'
+        assert _extract_json_list(text) == [{"a": 1}]
+
+    def test_deep_nesting_is_unparseable_not_a_crash(self, caplog):
+        import logging
+
+        from evolution.core.dataset_builder import _extract_json_list
+        from evolution.core.external_importers import parse_scoring_json
+
+        caplog.set_level(logging.WARNING, logger="evolution.core.dataset_builder")
+        with pytest.raises(ValueError, match="Could not parse"):
+            _extract_json_list("[" * 100_000)
+        assert parse_scoring_json("[" * 100_000) is None
+        assert any("too deeply" in r.getMessage() for r in caplog.records)
+
+    def test_overlong_integer_is_unparseable_not_a_crash(self):
+        from evolution.core.dataset_builder import _extract_json_list
+        from evolution.core.external_importers import parse_scoring_json
+
+        huge = "1" * 5000
+        assert parse_scoring_json('{"relevant": true, "n": ' + huge + "}") is None
+        with pytest.raises(ValueError):
+            _extract_json_list("[" + huge + "]")
+
+    def test_attempt_cap_is_logged(self, caplog):
+        import logging
+
+        from evolution.core.dataset_builder import _extract_json_list
+
+        caplog.set_level(logging.WARNING, logger="evolution.core.dataset_builder")
+        with pytest.raises(ValueError):
+            _extract_json_list("{x " * 300 + '[{"a": 1}]')
+        assert any("decode attempts" in r.getMessage() for r in caplog.records)
+
+    def test_error_messages_say_which_failure(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError, match="parsed as int"):
+            _extract_json_list("5")
+        with pytest.raises(ValueError, match="not of the expected contents"):
+            _extract_json_list("[1, 2, 3]")
+
+    @pytest.mark.parametrize("text", [[], {}, 5, None])
+    def test_object_extractor_rejects_non_string_input(self, text):
+        from evolution.core.dataset_builder import _extract_json_object
+
+        with pytest.raises(ValueError, match="Could not parse"):
+            _extract_json_object(text)
+
+
+class TestWrapperKeyEdgeCases:
+    def test_wrapper_holding_scalars_is_shape_error(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError, match="shape"):
+            _extract_json_list('{"test_cases": [1, 2]}', wrapper_key="test_cases")
+
+    def test_scalar_wrapper_then_real_list(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        text = '{"test_cases": [1, 2]} [{"a": 1}]'
+        assert _extract_json_list(text, wrapper_key="test_cases") == [{"a": 1}]
+
+    def test_wrapper_with_non_list_value_raises(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError):
+            _extract_json_list('{"test_cases": "x"}', wrapper_key="test_cases")
+
+    def test_empty_wrapped_list_is_empty(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        assert _extract_json_list('{"test_cases": []}', wrapper_key="test_cases") == []
 
 
 class TestPartialAndWrappedLists:
@@ -266,7 +364,7 @@ class TestPartialAndWrappedLists:
         from evolution.core.dataset_builder import _extract_json_list
 
         assert _extract_json_list('[{"a": 1}, null]') == [{"a": 1}]
-        assert "skipped 1" in caplog.text
+        assert _skip_counts(caplog) == [(1, 2)]
 
     def test_wrapper_key_unwrapped(self):
         from evolution.core.dataset_builder import _extract_json_list

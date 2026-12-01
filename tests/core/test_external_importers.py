@@ -1889,6 +1889,25 @@ class TestScoringJsonScan:
     def test_non_string_input_returns_none(self, value):
         assert parse_scoring_json(value) is None
 
+    def test_list_wrapped_reply_still_parses(self):
+        assert parse_scoring_json('Here: [{"relevant": true, "expected_behavior": "x"}]') == {
+            "relevant": True, "expected_behavior": "x",
+        }
+
+    def test_identical_repeated_answer_is_not_ambiguous(self):
+        assert parse_scoring_json('{"relevant": true} {"relevant": true}') == {"relevant": True}
+
+    def test_ambiguous_reply_is_logged(self, caplog):
+        import logging
+
+        caplog.set_level(logging.WARNING, logger="evolution.core.external_importers")
+        assert parse_scoring_json('{"relevant": true} {"relevant": false}') is None
+        assert any("ambiguous" in r.getMessage() for r in caplog.records)
+
+    def test_malformed_outer_object_hides_its_nested_flag(self):
+        text = '{"relevant": false, "note": {"relevant": true}, broken}'
+        assert parse_scoring_json(text) is None
+
 
 class TestStrictScorerReply:
     """A scorer reply that is malformed must never be admitted and must be
@@ -1975,6 +1994,20 @@ class TestStrictScorerReply:
     )
     def test_missing_or_ambiguous_relevant_counted(self, mock_dspy, reply):
         examples, printed, _ = self._run(reply)
+        assert examples == []
+        assert "3/3 failed" in printed
+
+    @pytest.mark.parametrize("value", [123, None, "MISSING"])
+    def test_rejection_ignores_the_rubric(self, mock_dspy, value):
+        fields = {"relevant": False}
+        if value != "MISSING":
+            fields["expected_behavior"] = value
+        examples, printed, _ = self._run(json.dumps(fields))
+        assert examples == []
+        assert "failed" not in printed
+
+    def test_relevant_reply_without_a_rubric_key_counted(self, mock_dspy):
+        examples, printed, _ = self._run(json.dumps({"relevant": True}))
         assert examples == []
         assert "3/3 failed" in printed
 
