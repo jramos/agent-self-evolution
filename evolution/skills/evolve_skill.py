@@ -1730,10 +1730,19 @@ def evolve(
                     baseline_path.unlink(missing_ok=True)
 
             # deployed_full is exactly what lands in evolved_skill.md or
-            # evolved_FAILED.md, including the floor on a floor deploy.
-            deletion_report = build_deletion_report(
-                skill["body"], split_frontmatter(deployed_full)[1]
-            )
+            # evolved_FAILED.md, including the floor on a floor deploy. The
+            # report is review-only, so a failure here must not cost the run
+            # its gate decision.
+            deployed_body = split_frontmatter(deployed_full)[1]
+            deletion_report: Optional[dict[str, Any]]
+            try:
+                deletion_report = build_deletion_report(skill["body"], deployed_body)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not build the deletion report (%s: %s); recording null.",
+                    type(exc).__name__, exc,
+                )
+                deletion_report = None
 
             # baseline_chars / evolved_chars / growth_pct are bound earlier
             # (before the use_cl_primary branch) so the CL-primary path can
@@ -1882,7 +1891,9 @@ def evolve(
 
             gate_path = write_gate_decision(output_dir, decision_payload)
             console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
-            missing_summary = console_summary(deletion_report)
+            missing_summary = (
+                console_summary(deletion_report) if deletion_report is not None else None
+            )
             if missing_summary is not None:
                 console.print(f"  [yellow]{missing_summary}[/yellow]")
             if val_aggregate_scores is not None:
@@ -1913,7 +1924,10 @@ def evolve(
                     (output_dir / LINEAGE_NAME).write_text(
                         json.dumps(_lineage, indent=2) + "\n", encoding="utf-8"
                     )
-                    write_dossier(output_dir, _lineage, deletion_report)
+                    write_dossier(
+                        output_dir, _lineage, deletion_report,
+                        shipped_text=deployed_body if floor_deployed else None,
+                    )
             if pr_created_block["status"] == "created":
                 console.print(
                     f"  [green]✓ PR opened: {pr_created_block['url']}[/green]"

@@ -141,6 +141,21 @@ def test_dossier_unchanged_without_a_report():
     assert render_dossier(lin, deletion_report=_missing(0)) == render_dossier(lin)
 
 
+def test_dossier_diffs_the_shipped_text_when_it_is_not_the_candidate():
+    lin = _lineage(
+        deployed_idx=1, best_idx=1, seed_text="keep.", live_baseline_text="keep.",
+        candidates=[
+            _cand(0, "keep.", None, 0.3),
+            _cand(1, "gutted", [0], 0.6, is_best=True, is_deployed=True),
+        ],
+    )
+    out = render_dossier(lin, shipped_text="keep.\n\nfloor rule.")
+    diff = out[out.index("## Deploy diff"):]
+    assert "+floor rule." in diff
+    assert "+gutted" not in diff
+    assert "candidate 1 was not deployed" in out
+
+
 def test_write_dossier_passes_the_report(tmp_path):
     path = write_dossier(tmp_path, _one_candidate_lineage(), deletion_report=_missing(2))
     assert "unit 1" in path.read_text()

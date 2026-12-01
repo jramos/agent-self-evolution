@@ -62,12 +62,18 @@ def _chain_to_root(by_idx: dict[int, dict[str, Any]], start: int) -> tuple[list[
 
 
 def render_dossier(
-    lineage: dict[str, Any], deletion_report: dict[str, Any] | None = None
+    lineage: dict[str, Any],
+    deletion_report: dict[str, Any] | None = None,
+    *,
+    shipped_text: str | None = None,
 ) -> str:
     """Render the dossier markdown from a lineage record (see lineage.py).
 
     ``deletion_report`` (from ``deletion_report.build_deletion_report``) adds
-    an uncapped list of baseline content the shipped artifact no longer has.
+    an uncapped list of baseline content the written artifact no longer has.
+    ``shipped_text`` is the artifact's body when it is not a lineage candidate
+    (the compiled floor); the deploy diff then shows it instead of the
+    selected candidate.
     """
     by_idx = _record_by_idx(lineage)
     deployed_idx = lineage["deployed_idx"]
@@ -116,6 +122,10 @@ def render_dossier(
 
     # --- The deploy diff ---
     lines.append("## Deploy diff (live baseline → deployed)")
+    if shipped_text is not None and shipped_text != deployed_text:
+        lines.append(f"The compiled floor shipped; candidate {deployed_idx} was not deployed, "
+                     "so this diff is against the floor.")
+        deployed_text = shipped_text
     lines.append("```diff")
     body = _unified_diff(live_baseline, deployed_text,
                          fromfile="live_baseline", tofile="deployed").rstrip("\n")
@@ -136,8 +146,16 @@ def render_dossier(
     return "\n".join(lines) + "\n"
 
 
-def write_dossier(output_dir, lineage: dict[str, Any], deletion_report: dict[str, Any] | None = None):
+def write_dossier(
+    output_dir,
+    lineage: dict[str, Any],
+    deletion_report: dict[str, Any] | None = None,
+    *,
+    shipped_text: str | None = None,
+):
     from pathlib import Path
     path = Path(output_dir) / "dossier.md"
-    path.write_text(render_dossier(lineage, deletion_report), encoding="utf-8")
+    path.write_text(
+        render_dossier(lineage, deletion_report, shipped_text=shipped_text), encoding="utf-8"
+    )
     return path

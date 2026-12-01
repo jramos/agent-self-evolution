@@ -11,6 +11,9 @@ when no single candidate unit retains at least half of its content words
 is a lexical test: a reworded unit can be reported, and a deleted
 near-duplicate of a surviving unit is not — hence "low lexical retention",
 never "deleted".
+
+Not recognised (read as prose): indented non-fenced code blocks, tables
+without leading pipes, setext headings over multi-line paragraphs.
 """
 
 from __future__ import annotations
@@ -39,7 +42,8 @@ _KINDS = (
     ("code", "Code"),
 )
 
-_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_COMMENT_OPEN = re.compile(r"^ {0,3}<!--")
 _ATX = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)(.*?)(?:[ \t]+#+)?[ \t]*$")
 _SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 _THEMATIC = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
@@ -105,20 +109,14 @@ def _inline_code(text: str) -> list[str]:
     return spans
 
 
-def _strip_comments(line: str, in_comment: bool) -> tuple[str, bool]:
-    kept = ""
-    rest = line
-    while True:
-        if in_comment:
-            if "-->" not in rest:
-                return kept, True
-            rest = rest.split("-->", 1)[1]
-            in_comment = False
-        if "<!--" not in rest:
-            return kept + rest, False
-        before, rest = rest.split("<!--", 1)
-        kept += before
-        in_comment = True
+def _fence_opener(line: str) -> tuple[str, int] | None:
+    match = _FENCE_OPEN.match(line)
+    if not match:
+        return None
+    run, info = match.group(1), match.group(2)
+    if run[0] == "`" and "`" in info:
+        return None
+    return run[0], len(run)
 
 
 def _parse(text: str) -> _Parsed:
@@ -130,6 +128,7 @@ def _parse(text: str) -> _Parsed:
     fence_char = ""
     fence_len = 0
     in_comment = False
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
     def flush() -> None:
         nonlocal unit, unit_kind
@@ -146,26 +145,37 @@ def _parse(text: str) -> _Parsed:
             headings.append(title)
             code.extend(_inline_code(raw))
 
-    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for index, line in enumerate(lines):
         if fence_char:
             stripped = line.strip()
             run = len(stripped) - len(stripped.lstrip(fence_char))
-            if (
-                run >= fence_len
-                and stripped == fence_char * run
-                and len(line) - len(line.lstrip(" ")) <= 3
-            ):
+            if run >= fence_len and stripped == fence_char * run:
                 fence_char, fence_len = "", 0
             elif stripped:
                 code.append(_collapse(line))
             continue
 
-        line, in_comment = _strip_comments(line, in_comment)
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        # A comment block opens only at the start of a line and only when it
+        # closes somewhere; a mid-line or never-closed "<!--" stays text, so it
+        # can't hide the rest of the document from the comparison.
+        if _COMMENT_OPEN.match(line):
+            after_opener = line.split("<!--", 1)[1]
+            if "-->" in after_opener:
+                flush()
+                continue
+            if any("-->" in later for later in lines[index + 1:]):
+                flush()
+                in_comment = True
+                continue
 
-        opener = _FENCE_OPEN.match(line)
+        opener = _fence_opener(line)
         if opener:
             flush()
-            fence_char, fence_len = opener.group(1)[0], len(opener.group(1))
+            fence_char, fence_len = opener
             continue
         if not line.strip():
             flush()
@@ -318,7 +328,8 @@ def render_section(
     if not has_missing(report):
         return []
     total_items = sum(len(report[kind]["not_found"]) for kind, _ in _KINDS)
-    reserve = len(_tail(total_items)) + 1
+    # The tail follows a closing fence and a blank line: two newlines.
+    reserve = len(_tail(total_items)) + 2
     lines = [heading, ""]
     shown = 0
     stopped = False

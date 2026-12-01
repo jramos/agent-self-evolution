@@ -770,15 +770,17 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   - **How neutrality is proven:** a flow test runs the same candidate with the real report and a stubbed
     empty one and gets identical decision, reason, failed constraints, growth and files.
 
-  Design and implementation-plan reviews reshaped it:
-  - list items and table rows became separate units, so one dropped step is caught;
-  - stopword-filtered recall replaced raw word overlap;
-  - the report target moved from "evolved on reject" to `deployed_full`;
-  - the PR-body caps add whole items so a section can't end mid-fence.
+  Properties that matter for trusting it:
+  - list items and table rows are separate units, so one dropped step is caught;
+  - prose uses stopword-filtered recall, so shared function words don't count as retention;
+  - a comment block hides content only when it starts a line and closes, so a stray `<!--` can't
+    blank the comparison;
+  - the PR-body caps add whole items, so a section never ends mid-fence;
+  - a failure to build the report is logged and recorded as `null` and never costs the gate decision.
 
-  Tools are a new open row (the hazard applies, since a tool description has no length limit); so is a
-  pre-existing gap found on the way: a floor deploy's dossier diff still shows the GEPA candidate.
-  The behavioural fix remains #202.
+  A pre-existing gap is fixed along the way: on a floor deploy, the dossier's deploy diff now shows
+  the floor that shipped instead of the GEPA candidate. Tools are a new open row (the hazard applies,
+  since a tool description has no length limit). The behavioural fix remains #202.
 
 ## Action items (open)
 
@@ -807,9 +809,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **DONE** — one bounded top-level `raw_decode` scanner behind the extractors and `parse_scoring_json`; strict `relevant` flag read first on both scorer paths; a missing or wrong-typed rubric / `correct_tool` is counted as malformed (an empty skill rubric stays an uncounted drop), optional fields default; generation skips bad items and rows with a logged count and unwraps only its own key — see review log, 2026-11-30 | ✅ |
 | #206 (follow-up) | **Memory-guidance row parser** — scan + row-schema validation | `_parse_memory_task_row` still uses a greedy brace regex, and accepts rows whose fields later fail in `Task` (e.g. `expected_tools: 123`). Half-fixing the extraction without the schema would mislead. | `evolution/core/dataset_builder.py` (`_parse_memory_task_row`, `build_memory_guidance_dataset`) | **REBUILD** | open |
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **DONE** (skill path, observability only) — `evolution/core/deletion_report.py`; `gate_decision.json` `deletion_report`, console line, `--create-pr` body, dossier; the hazard stays open pending #202 — see review log, 2026-12-01 | ✅ |
-| — (#201 follow-up) | **Deletion report on the tool path** | Tool descriptions have no length limit, and in `healthy` a shrinking tool candidate also deploys on the judge mean alone. The module is artifact-agnostic. | `evolution/tools/evolve_tool.py` (gate path), `pr_automation`, dossier call | **REBUILD (small)** | open |
-| — (found under #201) | **Floor-deploy dossier diff** | When the compiled floor deploys, `dossier.md`'s deploy diff still shows the GEPA candidate selected by index, not the floor that shipped. | `evolution/skills/evolve_skill.py` (lineage `deployed_idx`), `evolution/core/dossier.py` | **FIX (small)** | open |
-| #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **REBUILD — pilot first** | open |
+| — (#201 follow-up) | **Deletion report on the tool path** | Tool descriptions have no length limit, and in `healthy` a shrinking tool candidate also deploys on the judge mean alone. The module is artifact-agnostic. | `evolution/tools/evolve_tool.py` (gate path), `pr_automation`, dossier call | **REBUILD (small)** | open || #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **REBUILD — pilot first** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |

@@ -270,6 +270,53 @@ class TestReviewerSurfaces:
         assert sent["deletion_report"]["headings"]["not_found"] == ["Lessons"]
 
 
+class TestReportFailureDegradesGracefully:
+    def test_a_failing_report_still_writes_the_gate_decision(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        monkeypatch.chdir(tmp_path)
+        with patch(
+            "evolution.skills.evolve_skill.build_deletion_report",
+            side_effect=RuntimeError("parser bug"),
+        ), caplog.at_level("WARNING"):
+            _run_healthy(rich_skill_dir, _GUTTED_BODY)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision"] == "deploy"
+        assert payload["deletion_report"] is None
+        assert "deletion report" in caplog.text and "parser bug" in caplog.text
+
+
+class TestFloorDeployDossier:
+    def test_dossier_diff_shows_the_floor_that_shipped(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        lineage = {
+            "deployed_idx": 1, "best_idx": 1, "n_candidates": 2,
+            "seed_text": _RICH_BODY, "live_baseline_text": _RICH_BODY, "selection": {},
+            "candidates": [
+                {"idx": 0, "parents": None, "val_aggregate": 0.5, "text": _RICH_BODY},
+                {"idx": 1, "parents": [0], "val_aggregate": 0.6, "text": _GUTTED_BODY},
+            ],
+        }
+        monkeypatch.chdir(tmp_path)
+        with _patch_stack(
+            sat_report=_floor_report([1.0] * 7),
+            fake_cache=_cl_cache([True, True, True, True, True, False, False]),
+            evolved_body=_GUTTED_BODY,
+        ), _compiled_floor(), patch(
+            "evolution.skills.evolve_skill.build_lineage", return_value=lineage,
+        ):
+            _run_evolve(skill_dir=rich_skill_dir, extra_kwargs={"compile_floor": True})
+
+        assert _latest_gate_decision(tmp_path)["reason"] == "floor_fallback"
+        dossier = (_latest_run_dir(tmp_path) / "dossier.md").read_text()
+        diff = dossier[dossier.index("## Deploy diff"):]
+        assert f"+{_FLOOR_TEXT}" in diff
+        assert "-## Lessons" not in diff
+
+
 class TestConsoleLine:
     def test_printed_when_something_is_missing(
         self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

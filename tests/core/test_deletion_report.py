@@ -62,6 +62,19 @@ class TestParseFences:
         doc = _parse("````\n```\nnested\n```\n````\n")
         assert doc.code == ["```", "nested", "```"]
 
+    def test_fence_nested_under_a_list_item(self):
+        doc = _parse(
+            "1. Step one\n\n    ```bash\n    make deploy\n    ## not a heading\n    ```\n\nAfter.\n"
+        )
+        assert doc.code == ["make deploy", "## not a heading"]
+        assert doc.headings == []
+        assert doc.prose == ["Step one", "After."]
+
+    def test_backtick_opener_with_backticks_after_it_is_not_a_fence(self):
+        doc = _parse("```make check``` runs everything.\n\n## Next\n")
+        assert doc.headings == ["Next"]
+        assert doc.code == ["make check"]
+
     def test_unclosed_fence_runs_to_end(self):
         assert _parse("```\nmake all\n## still code\n").code == ["make all", "## still code"]
 
@@ -103,6 +116,22 @@ class TestParseUnits:
         doc = _parse("Before.\n\n<!-- hidden\n## also hidden\n-->\nAfter.\n")
         assert doc.headings == []
         assert doc.prose == ["Before.", "After."]
+
+    def test_mid_line_comment_opener_is_text(self):
+        doc = _parse(
+            "Mark regions with the `<!--` opener sentinel.\n\n## Lessons\n\n"
+            "Never force-push the release branch again.\n"
+        )
+        assert doc.headings == ["Lessons"]
+        assert "<!--" in doc.code
+        assert doc.prose[-1] == "Never force-push the release branch again."
+
+    def test_closed_comment_inside_a_span_is_code(self):
+        assert _parse("Wrap the region with `<!-- BEGIN -->` markers.\n").code == ["<!-- BEGIN -->"]
+
+    def test_unterminated_line_start_comment_is_text(self):
+        doc = _parse("# T\n<!-- open\n\ntext after the opener\n")
+        assert doc.prose[-1] == "text after the opener"
 
     def test_crlf_line_endings(self):
         doc = _parse("# Title\r\n\r\nBody text here.\r\n")
@@ -281,6 +310,17 @@ class TestRenderSection:
         assert len(_fence_lines(lines)) % 2 == 0
         shown = sum(1 for line in lines if line.startswith(("unit ", "cmd ")))
         assert lines[-1] == f"… {20 - shown} more not shown — the full list is in the run's gate_decision.json"
+
+    def test_section_never_exceeds_max_chars(self):
+        for cap in range(200, 2001):
+            for width in (30, 77):
+                prose = [f"{i} " + "p" * width for i in range(30)]
+                code = [f"{i} " + "c" * (width // 2) for i in range(30)]
+                lines = render_section(
+                    _report_with(prose, code=code), heading="### X",
+                    max_items=PR_MAX_ITEMS, max_item_chars=PR_MAX_ITEM_CHARS, max_chars=cap,
+                )
+                assert len("\n".join(lines)) <= cap, (cap, width)
 
     def test_uncapped_shows_everything(self):
         prose = [f"unit {i}" for i in range(25)]
