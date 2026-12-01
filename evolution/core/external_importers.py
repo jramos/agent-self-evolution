@@ -39,6 +39,7 @@ from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import (
     EvalDataset,
     EvalExample,
+    _iter_top_level,
     mined_split_group,
     split_examples,
 )
@@ -686,58 +687,29 @@ class RelevanceFilter:
         return examples
 
 
-def parse_scoring_json(text: str) -> Optional[dict]:
-    """Extract a JSON object from LLM scoring output.
+def parse_scoring_json(text: object) -> Optional[dict]:
+    """Extract the scorer's JSON object from LLM scoring output.
 
-    First tries ``json.loads`` for clean output, then falls back to a
-    balanced-brace walk. Regex extraction was rejected — ``r'\\{[^}]+\\}'``
-    breaks on nested braces (e.g. "handle {edge} cases" inside a string).
-    Returns None when no valid JSON object is found.
+    Scans the top-level JSON values in the reply, so a brace in surrounding
+    prose can't discard the real object and an object nested in another can't
+    be mistaken for it. When exactly one top-level object carries
+    ``"relevant"`` it is the reply; when several do (an echoed example plus the
+    answer, say) the reply is ambiguous and None is returned. Otherwise the
+    first top-level object is returned. Never raises; None for non-string
+    input or when no object is found.
 
     Public helper — `evolution.tools.session_mining` imports it for the
     tool-mining path's judge-response parse.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
-
-    try:
-        result = json.loads(text)
-        if isinstance(result, dict):
-            return result
-    except json.JSONDecodeError:
-        pass
-
-    start = text.find('{')
-    if start == -1:
+    objects = [value for value in _iter_top_level(text) if isinstance(value, dict)]
+    flagged = [obj for obj in objects if "relevant" in obj]
+    if len(flagged) == 1:
+        return flagged[0]
+    if flagged:
         return None
-
-    depth = 0
-    in_string = False
-    escape_next = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if escape_next:
-            escape_next = False
-            continue
-        if ch == '\\' and in_string:
-            escape_next = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[start:i + 1])
-                except json.JSONDecodeError:
-                    return None
-
-    return None
+    return objects[0] if objects else None
 
 
 def build_dataset_from_external(

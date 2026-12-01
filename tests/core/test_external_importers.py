@@ -1862,3 +1862,29 @@ class TestRelevanceFilterSplitGroup:
 
         reloaded = EvalDataset.load(output)
         assert {ex.split_group for ex in reloaded.all_examples} == set(slots)
+
+
+class TestScoringJsonScan:
+    """A scorer reply is often wrapped in prose; a brace in that prose must not
+    discard the real reply, and an echoed or nested decoy must not be read as it."""
+
+    def test_stray_brace_before_reply(self):
+        assert parse_scoring_json('see {var}: {"relevant": true}') == {"relevant": True}
+
+    def test_unbalanced_brace_before_reply(self):
+        assert parse_scoring_json('if (x) { then {"relevant": true}') == {"relevant": True}
+
+    def test_relevant_dict_preferred_over_earlier_dict(self):
+        assert parse_scoring_json('{"note": 1} {"relevant": false}') == {"relevant": False}
+
+    def test_two_relevant_dicts_are_ambiguous(self):
+        text = 'Example: {"relevant": true} Actual: {"relevant": false}'
+        assert parse_scoring_json(text) is None
+
+    def test_nested_relevant_not_picked(self):
+        text = '{"metadata": {"relevant": true}, "answer": "x"}'
+        assert parse_scoring_json(text) == {"metadata": {"relevant": True}, "answer": "x"}
+
+    @pytest.mark.parametrize("value", [[], {"x": 1}, 5])
+    def test_non_string_input_returns_none(self, value):
+        assert parse_scoring_json(value) is None

@@ -13,7 +13,7 @@ import random
 import re
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 import dspy
 
@@ -34,45 +34,85 @@ def _extract_json_list(text: str) -> list:
     later with an AttributeError when something called .get on an int — far from
     the cause.
     """
-    parsed = _extract_json(text, r"\[.*\]", list, "list")
     # Callers read each element as a mapping, so a list of scalars is just as
     # unusable as unparseable text -- it simply fails later, at a .get() far from
     # the cause.
-    if not all(isinstance(item, dict) for item in parsed):
-        raise ValueError(
-            f"LLM output is a JSON list but not of objects — wrong shape: {text[:200]}"
-        )
-    return parsed
+    return _extract_json(
+        text, list, "list",
+        accept=lambda value: all(isinstance(item, dict) for item in value),
+    )
 
 
-def _extract_json_object(text: str) -> dict:
-    """Parse a JSON object from LLM output, tolerating prose around it."""
-    return _extract_json(text, r"\{.*\}", dict, "object")
+def _extract_json_object(text: str, *, require_key: Optional[str] = None) -> dict:
+    """Parse a JSON object from LLM output, tolerating prose around it.
+
+    With ``require_key``, only an object carrying that key counts, so an
+    unrelated object earlier in the reply is passed over.
+    """
+    return _extract_json(
+        text, dict, "object",
+        accept=lambda value: require_key is None or require_key in value,
+    )
 
 
-def _extract_json(text: str, pattern: str, expected: type, label: str):
-    import re as _re
+def _iter_top_level(text: object, *, max_attempts: int = 256) -> Iterator[Any]:
+    """Yield each top-level JSON value embedded in ``text``, in order.
 
+    A value is only ever decoded from a position outside every value decoded so
+    far, so a list or object nested inside another is never yielded on its own
+    — a decoy buried in an earlier object can't be mistaken for the reply. At
+    most ``max_attempts`` decodes are tried, which keeps a long malformed reply
+    from costing a decode per character; a valid value hidden behind more
+    failed openers than that is given up on.
+    """
+    if not isinstance(text, str):
+        return
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        match = _re.search(pattern, text, _re.DOTALL)
-        if not match:
-            raise ValueError(
-                f"Could not parse a JSON {label} from LLM output: {text[:200]}"
-            ) from None
+        whole = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        pass
+    else:
+        yield whole
+        return
+    decoder = json.JSONDecoder()
+    attempts = 0
+    i = 0
+    while i < len(text) and attempts < max_attempts:
+        if text[i] not in "{[":
+            i += 1
+            continue
+        attempts += 1
         try:
-            parsed = json.loads(match.group())
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Could not parse a JSON {label} from LLM output: {text[:200]}"
-            ) from exc
-    if not isinstance(parsed, expected):
+            value, end = decoder.raw_decode(text, i)
+        except (json.JSONDecodeError, RecursionError):
+            i += 1
+            continue
+        yield value
+        i = end
+
+
+def _extract_json(text: object, expected: type, label: str, *, accept) -> Any:
+    preview = str(text)[:200]
+    first_type: Optional[str] = None
+    saw_container = False
+    for value in _iter_top_level(text):
+        if first_type is None:
+            first_type = type(value).__name__
+        if isinstance(value, expected):
+            saw_container = True
+            if accept(value):
+                return value
+    if saw_container:
         raise ValueError(
-            f"LLM output parsed as {type(parsed).__name__}, not a JSON {label} — "
-            f"wrong shape: {text[:200]}"
+            f"LLM output has a JSON {label} but not of the expected contents — "
+            f"wrong shape: {preview}"
         )
-    return parsed
+    if first_type is not None:
+        raise ValueError(
+            f"LLM output parsed as {first_type}, not a JSON {label} — "
+            f"wrong shape: {preview}"
+        )
+    raise ValueError(f"Could not parse a JSON {label} from LLM output: {preview}")
 
 
 @dataclass

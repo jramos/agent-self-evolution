@@ -177,3 +177,76 @@ class TestMiproFallbackValset:
         texts = [m.get("task_input") for m in ClaudeCodeImporter.extract_messages()]
 
         assert texts == [good], f"a corrupted line must be dropped, got {texts}"
+
+
+class TestScanningExtractor:
+    """Valid output must not be rejected because the prose around it happens to
+    contain brackets or braces — the old greedy match spanned from the first
+    opener to the last closer, so any stray bracket broke an otherwise good reply."""
+
+    def test_brackets_in_prose_before_fenced_list(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        text = 'covers [easy] and [hard] cases:\n```json\n[{"a": 1}]\n```'
+        assert _extract_json_list(text) == [{"a": 1}]
+
+    def test_leading_bracket_note(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        assert _extract_json_list('[Note] varied.\n[{"a": 1}]') == [{"a": 1}]
+
+    def test_trailing_bracket(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        assert _extract_json_list('[{"a": 1}]\n(see [1])') == [{"a": 1}]
+
+    def test_brace_in_prose_before_object(self):
+        from evolution.core.dataset_builder import _extract_json_object
+
+        assert _extract_json_object('Use {name} style:\n{"tasks": []}') == {"tasks": []}
+
+    def test_scalar_list_does_not_shadow_real_list(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        assert _extract_json_list('Example: [1, 2, 3] then [{"a": 1}]') == [{"a": 1}]
+
+    @pytest.mark.parametrize("text", [[], {}, 5, None])
+    def test_non_string_input_cannot_parse(self, text):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError, match="Could not parse"):
+            _extract_json_list(text)
+
+    def test_list_inside_noisy_object_is_not_top_level(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError):
+            _extract_json_list('Explanation: {"format": "tasks", "payload": [{"a": 1}]}')
+
+    def test_scan_is_bounded_on_long_malformed_text(self, monkeypatch):
+        import time
+
+        from evolution.core import dataset_builder
+
+        calls = {"n": 0}
+        real = json.JSONDecoder.raw_decode
+
+        def counting(self, s, idx=0):
+            calls["n"] += 1
+            return real(self, s, idx)
+
+        monkeypatch.setattr(json.JSONDecoder, "raw_decode", counting)
+        start = time.perf_counter()
+        with pytest.raises(ValueError):
+            dataset_builder._extract_json_list("{" * 200_000)
+        # 256 scan attempts plus the one whole-text parse json.loads makes.
+        assert calls["n"] <= 257
+        assert time.perf_counter() - start < 5.0
+
+    def test_value_after_the_attempt_bound_is_not_found(self):
+        """Documents the bound's trade-off: a valid payload behind more than
+        256 malformed openers is given up on rather than scanned for."""
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError):
+            _extract_json_list("{x " * 257 + '[{"a": 1}]')
