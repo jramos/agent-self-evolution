@@ -65,6 +65,7 @@ from evolution.core.quality_gate import (
 from evolution.core.run_inputs import build_run_inputs
 from evolution.core.lineage import LINEAGE_NAME, build_lineage
 from evolution.core.dossier import write_dossier
+from evolution.core.deletion_report import build_deletion_report, console_summary
 from evolution.core.search_telemetry import (
     append_search_telemetry,
     resolve_ledger_root,
@@ -105,6 +106,7 @@ from evolution.skills.skill_module import (
     load_skill,
     find_skill,
     reassemble_skill,
+    split_frontmatter,
 )
 from evolution.skills.knee_point import select_knee_point, CandidatePick
 
@@ -1727,6 +1729,21 @@ def evolve(
                     evolved_path.unlink(missing_ok=True)
                     baseline_path.unlink(missing_ok=True)
 
+            # deployed_full is exactly what lands in evolved_skill.md or
+            # evolved_FAILED.md, including the floor on a floor deploy. The
+            # report is review-only, so a failure here must not cost the run
+            # its gate decision.
+            deployed_body = split_frontmatter(deployed_full)[1]
+            deletion_report: Optional[dict[str, Any]]
+            try:
+                deletion_report = build_deletion_report(skill["body"], deployed_body)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not build the deletion report (%s: %s); recording null.",
+                    type(exc).__name__, exc,
+                )
+                deletion_report = None
+
             # baseline_chars / evolved_chars / growth_pct are bound earlier
             # (before the use_cl_primary branch) so the CL-primary path can
             # use them in its abort payloads. Don't recompute here.
@@ -1756,6 +1773,7 @@ def evolve(
                 "required_improvement": required_improvement,
                 "baseline_chars": baseline_chars,
                 "evolved_chars": evolved_chars,
+                "deletion_report": deletion_report,
                 "absolute_char_ceiling": config.max_absolute_chars,
                 "effective_absolute_char_ceiling": effective_absolute_char_ceiling(
                     config.max_absolute_chars, baseline_chars,
@@ -1873,6 +1891,11 @@ def evolve(
 
             gate_path = write_gate_decision(output_dir, decision_payload)
             console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
+            missing_summary = (
+                console_summary(deletion_report) if deletion_report is not None else None
+            )
+            if missing_summary is not None:
+                console.print(f"  [yellow]{missing_summary}[/yellow]")
             if val_aggregate_scores is not None:
                 append_search_telemetry(
                     resolve_ledger_root(output_dir),
@@ -1901,7 +1924,10 @@ def evolve(
                     (output_dir / LINEAGE_NAME).write_text(
                         json.dumps(_lineage, indent=2) + "\n", encoding="utf-8"
                     )
-                    write_dossier(output_dir, _lineage)
+                    write_dossier(
+                        output_dir, _lineage, deletion_report,
+                        shipped_text=deployed_body if floor_deployed else None,
+                    )
             if pr_created_block["status"] == "created":
                 console.print(
                     f"  [green]✓ PR opened: {pr_created_block['url']}[/green]"

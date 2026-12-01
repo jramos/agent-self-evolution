@@ -15,6 +15,8 @@ from __future__ import annotations
 import difflib
 from typing import Any, Optional
 
+from evolution.core.deletion_report import render_section
+
 
 def _unified_diff(before: str, after: str, *, fromfile: str, tofile: str) -> str:
     # splitlines() (no keepends) + lineterm="" so each emitted row is its own
@@ -59,8 +61,20 @@ def _chain_to_root(by_idx: dict[int, dict[str, Any]], start: int) -> tuple[list[
     return path, merges
 
 
-def render_dossier(lineage: dict[str, Any]) -> str:
-    """Render the dossier markdown from a lineage record (see lineage.py)."""
+def render_dossier(
+    lineage: dict[str, Any],
+    deletion_report: dict[str, Any] | None = None,
+    *,
+    shipped_text: str | None = None,
+) -> str:
+    """Render the dossier markdown from a lineage record (see lineage.py).
+
+    ``deletion_report`` (from ``deletion_report.build_deletion_report``) adds
+    an uncapped list of baseline content the written artifact no longer has.
+    ``shipped_text`` is the artifact's body when it is not a lineage candidate
+    (the compiled floor); the deploy diff then shows it instead of the
+    selected candidate.
+    """
     by_idx = _record_by_idx(lineage)
     deployed_idx = lineage["deployed_idx"]
     best_idx = lineage["best_idx"]
@@ -108,19 +122,40 @@ def render_dossier(lineage: dict[str, Any]) -> str:
 
     # --- The deploy diff ---
     lines.append("## Deploy diff (live baseline → deployed)")
+    if shipped_text is not None and shipped_text != deployed_text:
+        lines.append(f"The compiled floor shipped; candidate {deployed_idx} was not deployed, "
+                     "so this diff is against the floor.")
+        deployed_text = shipped_text
     lines.append("```diff")
     body = _unified_diff(live_baseline, deployed_text,
                          fromfile="live_baseline", tofile="deployed").rstrip("\n")
     lines.append(body if body else "(no textual change)")
     lines.append("```")
     lines.append("")
+    if deletion_report is not None:
+        section = render_section(deletion_report, heading="## Content not found in the candidate")
+        if section:
+            lines += section + [
+                "",
+                "_A lexical comparison against the live baseline body; it does not "
+                "affect the decision._",
+                "",
+            ]
     lines.append("_Shows what changed and how the candidate was selected. It does "
                  "not claim which individual change caused which behavior._")
     return "\n".join(lines) + "\n"
 
 
-def write_dossier(output_dir, lineage: dict[str, Any]):
+def write_dossier(
+    output_dir,
+    lineage: dict[str, Any],
+    deletion_report: dict[str, Any] | None = None,
+    *,
+    shipped_text: str | None = None,
+):
     from pathlib import Path
     path = Path(output_dir) / "dossier.md"
-    path.write_text(render_dossier(lineage), encoding="utf-8")
+    path.write_text(
+        render_dossier(lineage, deletion_report, shipped_text=shipped_text), encoding="utf-8"
+    )
     return path

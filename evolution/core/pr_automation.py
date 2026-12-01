@@ -22,6 +22,14 @@ from typing import Any, Literal, Optional
 
 from rich.console import Console
 
+from evolution.core.deletion_report import (
+    PR_MAX_CHARS,
+    PR_MAX_ITEM_CHARS,
+    PR_MAX_ITEMS,
+    has_missing,
+    render_section,
+)
+
 _STDERR_TAIL_BYTES = 1024
 _GIT_TIMEOUT_SECONDS = 60
 _GH_TIMEOUT_SECONDS = 120
@@ -188,6 +196,22 @@ def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> s
     cost_summary = gate_decision.get("cost_summary")
     if isinstance(cost_summary, dict) and "total_usd" in cost_summary:
         lines += ["### Cost", f"- total: `${cost_summary['total_usd']:.4f}`", ""]
+
+    deletion_report = gate_decision.get("deletion_report")
+    if isinstance(deletion_report, dict) and has_missing(deletion_report):
+        lines += render_section(
+            deletion_report,
+            heading="### Content not found in the candidate",
+            max_items=PR_MAX_ITEMS,
+            max_item_chars=PR_MAX_ITEM_CHARS,
+            max_chars=PR_MAX_CHARS,
+        )
+        lines += [
+            "",
+            "_A lexical comparison of the baseline and candidate bodies; it does not "
+            "affect the decision. Review these against the diff._",
+            "",
+        ]
 
     lines += [
         "---",

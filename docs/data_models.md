@@ -538,6 +538,29 @@ Which `BudgetAwareProposer` prompt template generated the candidates: `compressi
 
 Per-example win/loss decomposition computed from `baseline_per_example` and `evolved_per_example`. The deploy/reject logic does not consume this block — it's pure information for users who want to see the distribution behind the aggregate mean (e.g., "60% wins / 40% losses" vs. "100% small wins" can have the same mean lift but very different operational risk).
 
+### `deletion_report` block (skill path)
+
+What the live baseline body contains that the artifact this run wrote does not. That artifact is `evolved_skill.md` on deploy, or `evolved_FAILED.md` on reject; it is the compiled floor when the floor deployed, or when a floor deploy failed the benchmark hook. Like `win_loss`, the deploy/reject logic never reads it. It exists because a shrinking candidate needs no improvement to deploy, so in the `healthy` band the judge's holdout mean is its only deploy evidence.
+
+```json
+"deletion_report": {
+  "headings": {"baseline_total": 4, "not_found": ["Lessons"]},
+  "prose":    {"baseline_total": 12, "not_found": ["Never force-push the release branch; ..."]},
+  "code":     {"baseline_total": 5, "not_found": ["make check"]}
+}
+```
+
+- Bodies are compared, not full files; frontmatter is carried over unchanged.
+- `baseline_total` counts unique baseline units of that kind. `not_found` lists them in baseline order.
+- **Headings** are ATX or setext headings, matched on normalised text.
+- **Code** is each inline span and each non-empty fenced-block line, matched exactly after whitespace is collapsed. A changed flag therefore lists the old command.
+- **Prose** units are paragraphs, each list item, each table row, and blockquotes. A unit is listed when no single candidate unit keeps at least half of its content words, i.e. ASCII words of three or more characters that aren't common function words. A unit with fewer than three content words is matched on normalised text (case and whitespace) instead, as is non-Latin prose, which has no content words. This is a lexical test: a reworded unit can be listed, and a deleted near-duplicate of a surviving unit is not.
+- A comment block (`<!-- … -->` starting a line and closed later) is skipped. A mid-line or never-closed `<!--` is ordinary text. Fences may be indented, e.g. under a list item.
+- **Not recognised:** indented (non-fenced) code blocks, tables without leading pipes, and setext headings over multi-line paragraphs. These are read as prose.
+- The block is present on every growth-quality-gate outcome, including closed-loop-primary rejects on the main path. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, the `cl_eval_failed` and `cl_eval_incomplete` aborts, and the cost-ceiling abort.
+- It is `null` if the report could not be built. That failure is logged and never affects the decision.
+- It's an additive key, so `schema_version` stays `"5"`.
+
 ### `run_inputs` block
 
 Records the inputs to the run so a third party with the artifact alone can reproduce the result: seed, iterations, model versions (optimizer/reflection/eval), dataset size + holdout ratio, the resolved `--quality-gate` preset name, and the eval source.

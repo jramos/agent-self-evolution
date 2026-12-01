@@ -109,3 +109,53 @@ def test_write_dossier(tmp_path):
     path = write_dossier(tmp_path, lin)
     assert path == tmp_path / "dossier.md"
     assert "Evolution dossier" in path.read_text()
+
+
+def _missing(n: int) -> dict:
+    return {
+        "headings": {"baseline_total": 1, "not_found": []},
+        "prose": {"baseline_total": n, "not_found": [f"unit {i}" for i in range(n)]},
+        "code": {"baseline_total": 0, "not_found": []},
+    }
+
+
+def _one_candidate_lineage():
+    return _lineage(
+        deployed_idx=0, best_idx=0, seed_text="x", live_baseline_text="x",
+        candidates=[_cand(0, "x", None, 0.5, is_best=True, is_deployed=True)],
+    )
+
+
+def test_dossier_lists_missing_content_uncapped():
+    out = render_dossier(_one_candidate_lineage(), deletion_report=_missing(25))
+    assert "## Content not found in the candidate" in out
+    assert sum(1 for line in out.splitlines() if line.startswith("unit ")) == 25
+    assert out.index("## Content not found") < out.index("_Shows what changed")
+    low = out.lower()
+    assert "attribut" not in low and "evidence" not in low
+
+
+def test_dossier_unchanged_without_a_report():
+    lin = _one_candidate_lineage()
+    assert render_dossier(lin, deletion_report=None) == render_dossier(lin)
+    assert render_dossier(lin, deletion_report=_missing(0)) == render_dossier(lin)
+
+
+def test_dossier_diffs_the_shipped_text_when_it_is_not_the_candidate():
+    lin = _lineage(
+        deployed_idx=1, best_idx=1, seed_text="keep.", live_baseline_text="keep.",
+        candidates=[
+            _cand(0, "keep.", None, 0.3),
+            _cand(1, "gutted", [0], 0.6, is_best=True, is_deployed=True),
+        ],
+    )
+    out = render_dossier(lin, shipped_text="keep.\n\nfloor rule.")
+    diff = out[out.index("## Deploy diff"):]
+    assert "+floor rule." in diff
+    assert "+gutted" not in diff
+    assert "candidate 1 was not deployed" in out
+
+
+def test_write_dossier_passes_the_report(tmp_path):
+    path = write_dossier(tmp_path, _one_candidate_lineage(), deletion_report=_missing(2))
+    assert "unit 1" in path.read_text()
