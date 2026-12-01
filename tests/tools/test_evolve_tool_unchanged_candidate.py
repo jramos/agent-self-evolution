@@ -149,6 +149,31 @@ class TestUnchangedToolDescription:
         tripwire.assert_not_called()
         assert source_file.read_bytes() == before
 
+    def test_fallback_optimizer_without_detailed_results(self, temp_manifest, tmp_path):  # noqa: F811
+        """The MIPROv2-style path has no val scores: the reject must still be
+        recorded, with no ledger row rather than a crash on None."""
+
+        class _NoDetailsGEPA:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, student, *, trainset, valset):
+                module = MagicMock(spec=["description_text"])
+                module.description_text = _BASELINE
+                return module
+
+        run_dir = tmp_path / "run"
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(),
+            evolved_description=_BASELINE,
+        ), patch("evolution.tools.evolve_tool.dspy.GEPA", new=_NoDetailsGEPA):
+            _run_evolve(manifest_path=temp_manifest, output_dir=run_dir)
+
+        payload = _gate(run_dir)
+        assert payload["reason"] == "unchanged_candidate"
+        assert payload["val_aggregate_scores"] is None
+        assert not (resolve_ledger_root(run_dir) / LEDGER_NAME).exists()
+
     def test_changed_description_still_reaches_the_gate(self, temp_manifest, tmp_path):  # noqa: F811
         run_dir = tmp_path / "run"
         holdout_eval = _run_healthy(temp_manifest, run_dir, "Find  things.")

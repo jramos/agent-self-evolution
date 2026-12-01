@@ -165,6 +165,9 @@ class TestTextUnchanged:
             ("Find things.", "  Find things.\n", True),
             ("Find things.", "Find  things.", False),
             ("", "   ", True),
+            ("Find things.\n", "Find things.", True),
+            ("\n Find things.\n", "  Find things.  ", True),
+            ("Find things.", "find things.", False),
         ],
     )
     def test_only_edge_whitespace_counts_as_unchanged(self, baseline, evolved, expected):

@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
+from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
 from evolution.prompts.evolve_prompt_section import evolve_prompt_section
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.prompts.prompt_module import _render_instructions
@@ -163,6 +164,41 @@ class TestUnchangedPromptSectionWithoutFloor:
         if create_pr_flag:
             assert "deferred" in gate["pr_created"]["reason"]
 
+    def test_early_reject_records_ledger_row_and_diagnostics(self, tmp_path):
+        _, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [])
+        out = tmp_path / "out"
+        rows = [
+            json.loads(line)
+            for line in (resolve_ledger_root(out) / LEDGER_NAME).read_text().splitlines()
+        ]
+        assert rows[-1]["decision"] == "reject"
+        assert rows[-1]["artifact_type"] == "prompt_section"
+        assert gate["sentinel_failures"] == 0
+        assert "val_signal_warning" not in gate
+
+    def test_fallback_optimizer_without_detailed_results(self, tmp_path):
+        repo = _fake_repo(tmp_path)
+        suite = _suite(tmp_path)
+        out = tmp_path / "out"
+
+        class _NoDetailsGEPA:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, student, *, trainset, valset):
+                return SimpleNamespace(section_text=_BASELINE)
+
+        with _stubs(_SECTION, _BASELINE, []), patch(f"{_MOD}.dspy.GEPA", new=_NoDetailsGEPA):
+            result = evolve_prompt_section(
+                section_name=_SECTION, hermes_repo=repo, tasks_path=suite,
+                output_dir=out, skip_saturation_check=True, iterations=1,
+            )
+        gate = _gate(out)
+        assert result["reason"] == "unchanged_candidate"
+        assert gate["val_aggregate_scores"] is None
+        assert not (resolve_ledger_root(out) / LEDGER_NAME).exists()
+        assert _FakeValidator.calls == []
+
     def test_override_baseline_returned_unchanged_is_rejected(self, tmp_path):
         weak = tmp_path / "weak.txt"
         weak.write_text("Remember things.")
@@ -175,11 +211,17 @@ class TestUnchangedPromptSectionWithoutFloor:
 
 
 class TestUnchangedPromptSectionWithFloor:
-    def test_floor_still_deploys_when_section_is_unchanged(self, tmp_path):
+    def test_floor_still_deploys_when_section_is_unchanged(self, tmp_path, capsys):
         result, gate, builder, _ = _run_hermes(
             tmp_path, _BASELINE, [_report("pass", wins=1), _report("pass")],
             floor_text="FLOOR", apply=True,
         )
+        # The floor probe runs first (baseline+floor), then the deploy gate
+        # scores the unchanged section — order matters for the scripted reports.
+        assert _FakeValidator.calls == [_BASELINE + "\n\n" + "FLOOR", _BASELINE]
+        out = " ".join(capsys.readouterr().out.split())
+        assert "unchanged" in out
+        assert "failed the gate" not in out
         assert gate["decision"] == "deploy"
         assert gate["reason"] == "floor_fallback"
         assert gate["deployed_artifact"] == "compiled_floor"
@@ -187,11 +229,15 @@ class TestUnchangedPromptSectionWithFloor:
         deployed = HermesPromptSource(builder.parent.parent).read(_SECTION)
         assert deployed == _BASELINE + "\n\n" + "FLOOR"
 
-    def test_unchanged_section_cannot_ship_on_a_noisy_win(self, tmp_path):
+    def test_unchanged_section_cannot_ship_on_a_noisy_win(self, tmp_path, capsys):
         result, gate, builder, before = _run_hermes(
             tmp_path, _BASELINE, [_report("regression", losses=1), _report("pass", wins=1)],
             floor_text="FLOOR", apply=True,
         )
+        assert _FakeValidator.calls == [_BASELINE + "\n\n" + "FLOOR", _BASELINE]
+        out = " ".join(capsys.readouterr().out.split())
+        assert "unchanged" in out
+        assert "REJECTED by closed-loop gate (pass)" not in out
         assert result == {"decision": "reject", "reason": "unchanged_candidate"}
         assert (gate["decision"], gate["reason"]) == ("reject", "unchanged_candidate")
         assert builder.read_bytes() == before

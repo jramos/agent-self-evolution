@@ -122,8 +122,8 @@ def text_unchanged(baseline: str, evolved: str) -> bool:
 
     The deployed bytes may still differ — a description or prompt constant
     with a trailing newline is a distinct string — but an edit that touches
-    nothing else carries no signal, so such a candidate is declined rather
-    than scored and shipped as a change.
+    nothing else carries no signal, so such a candidate is never deployed as
+    a change.
     """
     return evolved.strip() == baseline.strip()
 

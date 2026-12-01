@@ -717,9 +717,9 @@ def evolve_prompt_section(
                     "n_tasks": len(holdout_tasks),
                 }
 
-        # An unchanged section can only tie the baseline, so the deploy gate has
-        # nothing to measure. With no compiled floor to deploy instead, reject
-        # before spending a closed-loop run on it.
+        # An unchanged section is the baseline, so any difference the deploy gate
+        # measured would be noise. With no usable floor to deploy instead (not
+        # requested, or compiled empty), reject before spending a closed-loop run.
         if candidate_unchanged and floor_probe is None:
             console.print(
                 "[yellow]✗ Optimizer returned the baseline section unchanged — "
@@ -736,7 +736,9 @@ def evolve_prompt_section(
                 "cost": COST_LEDGER.summary(),
                 "run_inputs": run_inputs,
                 "pr_created": _prompt_pr_block(create_pr_flag),
+                "sentinel_failures": proposer.sentinel_failures,
                 "val_aggregate_scores": val_aggregate_scores,
+                **({"val_signal_warning": val_warning} if val_warning is not None else {}),
                 **section_payload,
             })
             if val_aggregate_scores is not None:
@@ -929,16 +931,27 @@ def evolve_prompt_section(
         )
 
     if not deploy:
-        console.print(
-            f"[red]✗ Evolved section REJECTED by closed-loop gate "
-            f"({report.decision}) — not deploying[/red]"
-        )
+        if candidate_unchanged:
+            console.print(
+                "[red]✗ Evolved section is unchanged from the baseline and the "
+                "compiled floor did not clear the gate — not deploying[/red]"
+            )
+        else:
+            console.print(
+                f"[red]✗ Evolved section REJECTED by closed-loop gate "
+                f"({report.decision}) — not deploying[/red]"
+            )
         print_skipped_output_notices(reason, apply_in_place=apply)
         return {"decision": "reject", "reason": reason}
 
     if floor_deployed:
+        lead = (
+            "Evolved section is unchanged from the baseline"
+            if candidate_unchanged
+            else "Evolved section failed the gate"
+        )
         console.print(
-            f"[green]✓ Evolved section failed the gate, but the compiled FLOOR "
+            f"[green]✓ {lead}, but the compiled FLOOR "
             f"cleared it (baseline {floor_probe.baseline.pass_rate:.2f} → "
             f"floor {floor_probe.evolved.pass_rate:.2f}, "
             f"{floor_probe.delta.n_wins}W/{floor_probe.delta.n_losses}L) — "

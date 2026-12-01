@@ -225,3 +225,28 @@ class TestUnchangedCandidateRecordKeeping:
         assert "--apply skipped: gate rejected (decision: reject, reason: unchanged_candidate)" in err
         assert "--patch skipped: gate rejected (decision: reject, reason: unchanged_candidate)" in err
         assert _latest_gate_decision(tmp_path)["pr_created"]["status"] == "disabled"
+
+    def test_ordinary_gate_reject_still_tells_patch_and_apply_callers(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    ):
+        """The shared notice helper must keep both lines on the normal reject
+        path too, not only on the unchanged-candidate early return."""
+        monkeypatch.chdir(tmp_path)
+        with _patch_stack(
+            sat_report=_healthy_report(),
+            fake_cache=MagicMock(),
+            evolved_body="Do  X.",
+        ), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(0.0, [0.0] * 10),
+        ):
+            _run_evolve(
+                skill_dir=skill_dir,
+                extra_kwargs={"apply_in_place": True, "emit_patch": True},
+            )
+
+        assert _latest_gate_decision(tmp_path)["reason"] == "growth_quality_gate"
+        err = capsys.readouterr().err
+        assert "--apply skipped: gate rejected (decision: reject, reason: growth_quality_gate)" in err
+        assert "--patch skipped: gate rejected (decision: reject, reason: growth_quality_gate)" in err
