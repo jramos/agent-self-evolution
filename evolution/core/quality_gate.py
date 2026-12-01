@@ -10,6 +10,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -113,6 +114,23 @@ def _check_cl_primary_gate(
 
 
 FloorFallbackChoice = Literal["evolved", "floor", "reject"]
+
+
+def print_skipped_output_notices(
+    reason: str, *, apply_in_place: bool, emit_patch: bool = False,
+) -> None:
+    """Tell ``--apply`` / ``--patch`` callers on stderr why nothing was written,
+    so a script reading the patch from stdout isn't left with silent emptiness."""
+    if apply_in_place:
+        print(
+            f"--apply skipped: gate rejected (decision: reject, reason: {reason})",
+            file=sys.stderr,
+        )
+    if emit_patch:
+        print(
+            f"--patch skipped: gate rejected (decision: reject, reason: {reason})",
+            file=sys.stderr,
+        )
 
 
 def resolve_floor_fallback(

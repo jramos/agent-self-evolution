@@ -71,6 +71,7 @@ from evolution.core.quality_gate import (
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
     append_cl_decision_fields,
+    print_skipped_output_notices,
     resolve_proposer_mode,
     run_benchmark_hook,
     write_cost_ceiling_abort,
@@ -1306,16 +1307,9 @@ def evolve(
                 failed_path.write_text(json.dumps(_manifest_to_dict(evolved_manifest), indent=2) + "\n")
                 console.print(f"  Saved failed variant to {failed_path}")
                 reject_reason = decision_payload.get("reason", "growth_quality_gate")
-                if apply:
-                    print(
-                        f"--apply skipped: gate rejected (decision: reject, reason: {reject_reason})",
-                        file=sys.stderr,
-                    )
-                if patch:
-                    print(
-                        f"--patch skipped: gate rejected (decision: reject, reason: {reject_reason})",
-                        file=sys.stderr,
-                    )
+                print_skipped_output_notices(
+                    reject_reason, apply_in_place=apply, emit_patch=patch,
+                )
                 return {"decision": "reject", "reason": reject_reason}
 
             table = Table(title="Tool Description Evolution Results")
