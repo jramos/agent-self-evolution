@@ -25,13 +25,13 @@ The optimization engine. DSPy 3.2.0 is the floor; in practice the lock pins it a
 | `dspy.Evaluate` | Holdout scoring with `num_threads=4`. |
 | `dspy.utils.callback.BaseCallback` | Subclassed by `LMTimingCallback`. **Internal-ish API.** |
 
-**Why pinned to `<3.3`:** `BaseCallback` lives at `dspy.utils.callback.BaseCallback` and is not in `dspy.__all__`. A 3.3 minor bump could move or rename it. Same for the `DspyAdapter` / `propose_new_texts` interaction in `gepa/api.py:317-321` that forces our use of `instruction_proposer` instead of `reflection_prompt_template`.
+**Why pinned to `<3.3`:** `BaseCallback` lives at `dspy.utils.callback.BaseCallback` and is not in `dspy.__all__`. A 3.3 minor bump could move or rename it. Same for the `DspyAdapter` / `propose_new_texts` interaction in `gepa/api.py:317-321` that forces our use of `instruction_proposer` instead of `reflection_prompt_template`. The larger risk is a silent behavior change the mocked suite doesn't catch; see [Updating dspy and gepa](#updating-dspy-and-gepa).
 
 ### `gepa @ git+https://github.com/gepa-ai/gepa.git@5e24ee5c8e1857a62a1ba19731de9da45ffb6f1b`
 
-GEPA itself is pinned to an exact git SHA — the merge commit for the upstream `acceptance_criterion` API. The framework's `--gepa-acceptance` flag forwards `acceptance_criterion="improvement_or_equal"` to `dspy.GEPA(..., gepa_kwargs={...})`; the latest released `gepa==0.1.1` on PyPI predates that merge and doesn't accept the kwarg.
+GEPA itself is pinned to an exact git SHA — the merge commit for the upstream `acceptance_criterion` API. The framework's `--gepa-acceptance` flag forwards `acceptance_criterion="improvement_or_equal"` to `dspy.GEPA(..., gepa_kwargs={...})`; `gepa==0.1.1`, the PyPI release current when the pin was adopted, predates that merge and doesn't accept the kwarg.
 
-**Why a git pin instead of a version range:** the version that ships with the merged API (`0.1.2`) hadn't been published at the time the framework adopted it. When `0.1.2` (or newer) lands on PyPI, swap the dep to `gepa>=0.1.2,<0.2` and drop the `[tool.uv]` override below.
+**Why a git pin instead of a version range:** no release carried the merged API when the framework adopted it. One has since shipped (`0.1.4` carries it), but DSPy 3.2 hard-pins `gepa[dspy]==0.0.27`, so a PyPI range would still need the override below. The pin and the override retire together with the dspy bump; see [Updating dspy and gepa](#updating-dspy-and-gepa).
 
 **`[tool.uv] override-dependencies`:** DSPy 3.2.0 hard-pins `gepa[dspy]==0.0.27` as a transitive constraint. Without the override, `uv sync` would resolve to that pre-`acceptance_criterion` build and the `improvement-or-equal` default would error at GEPA construction time. The override block forces every resolver path — direct dep, transitive via `dspy[optuna]`, transitive via anything else — onto the same git SHA:
 
@@ -43,6 +43,23 @@ override-dependencies = [
 ```
 
 This is uv-specific (PEP 735 doesn't standardize overrides). Users installing with pip pick up the direct git dep but not the override — if they also install `dspy[optuna]`, pip's resolver will report a conflict. `uv sync` is the supported install path.
+
+### Updating dspy and gepa
+
+Dependabot's version updates never propose either bump. `.github/dependabot.yml` ignores dspy from 3.3 onward, pre-releases included, so in-pin 3.2.x patch releases still arrive, and it ignores every gepa version. The dspy rule is a `versions` range rather than `update-types` because only an explicit range also holds for security updates. The bare gepa rule may not: GitHub's docs say a bare rule blocks security updates too, while dependabot-core's code says it doesn't. Each rule covers only its own package; the packages they depend on can still be updated within their existing constraints.
+
+The rules exist because a dspy bump can pass the non-slow test suite while breaking paths the mocked tests don't exercise. Probing 3.4.1 and 3.5.0 found:
+
+- **3.4:** the default `engine="auto"` routes OpenAI, OpenRouter and Anthropic calls past litellm. At every `dspy.LM(...)` site that passes neither `request_timeout` nor `num_retries`, the litellm callbacks behind `CostLedger`, the `--max-cost-usd` kill switch and the auth abort stop firing. The suite stays green.
+- **3.5:** seven tests fail. In addition, `LM.forward` and `aforward` are gone, so the Codex and Nous OAuth-refresh subclasses (`evolution/core/codex_lm.py`, `nous_lm.py`) become dead code while calls still succeed. The default adapter moves from `ChatAdapter` to `XMLAdapter`, so judge and proposer scores aren't comparable across the bump. And `openai/*` models with a custom `api_base` go to `/v1/responses`.
+
+gepa moves with dspy. dspy 3.3.1 through 3.4.1 pin `gepa[dspy]==0.1.4`, and 3.5.0 requires `gepa>=0.1.4,<0.2`. With the override still in place, `uv lock` resolves dspy 3.5 against the old gepa SHA despite dspy's `gepa>=0.1.4,<0.2` requirement. A migration should:
+
+1. Pass `engine="litellm"` in `instantiate_lm` (`evolution/core/hermes_provider.py`) and in the Codex and Nous `lm_factory` constructions, which return before its `dspy.LM(...)` call; route the direct `dspy.LM(` constructions through it, and add a test that the litellm callback fires.
+2. On 3.5, port or retire the OAuth-refresh subclasses, set `model_type="chat"` where a custom `api_base` is used, and decide the adapter, re-baselining judge and proposer scores if it changes.
+3. Replace the gepa git pin with the PyPI release dspy requires and delete the `[tool.uv]` override, in the same commit.
+4. Move the Dependabot `ignore` floor with the pin; `tests/test_repo_config.py` fails if they disagree.
+5. Run a live smoke with `--max-cost-usd` set and confirm the spend is metered.
 
 ### `litellm>=1.82.0,<2.0`
 

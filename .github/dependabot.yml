@@ -10,6 +10,15 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
+    # A dspy bump can pass CI while silently breaking cost metering and auth, so
+    # version updates leave dspy and gepa alone: see "Updating dspy and gepa" in
+    # docs/dependencies.md for how far these rules reach.
+    ignore:
+      # Name matching strips extras, so this also covers dspy[optuna]. The range is
+      # the complement of the <3.3 pin; in-pin 3.2.x patch releases still arrive.
+      - dependency-name: "dspy"
+        versions: [">=3.3.dev0"]
+      - dependency-name: "gepa"
   # GitHub Actions pinned in .github/workflows/ (actions/checkout, astral-sh/setup-uv).
   - package-ecosystem: "github-actions"
     directory: "/"
