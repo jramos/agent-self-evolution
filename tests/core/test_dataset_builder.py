@@ -504,3 +504,41 @@ class TestSplitGroupCounts:
 
     def test_no_warning_when_ungrouped(self):
         assert holdout_group_warning(EvalDataset(holdout=_rows(3)), 10) is None
+
+
+class TestGenerateRowPolicy:
+    """Rows the generator can't use are skipped and counted, not admitted with
+    a non-string field and not allowed to abort the whole generation."""
+
+    @staticmethod
+    def _generate(test_cases: str) -> EvalDataset:
+        from evolution.core.config import EvolutionConfig
+
+        builder = SyntheticDatasetBuilder(EvolutionConfig())
+        with patch("evolution.core.dataset_builder.dspy.LM"):
+            builder.generator = MagicMock(return_value=MagicMock(test_cases=test_cases))
+            return builder.generate(artifact_text="skill", artifact_type="skill", num_cases=10)
+
+    def test_unusable_rows_skipped_with_count(self, caplog):
+        import logging
+
+        caplog.set_level(logging.WARNING, logger="evolution.core.dataset_builder")
+        rows = [
+            {"task_input": 5, "expected_behavior": "b"},
+            {"task_input": "a", "expected_behavior": {"k": 1}},
+            {"task_input": "   ", "expected_behavior": "b"},
+            {"task_input": "real task", "expected_behavior": "real rubric"},
+        ]
+        ds = self._generate(json.dumps(rows))
+        assert [e.task_input for e in ds.all_examples] == ["real task"]
+        assert "skipped 3" in caplog.text
+
+    def test_wrong_typed_optional_fields_default(self):
+        rows = [{"task_input": "t", "expected_behavior": "b", "difficulty": 123, "category": ["x"]}]
+        ds = self._generate(json.dumps(rows))
+        (ex,) = ds.all_examples
+        assert (ex.difficulty, ex.category) == ("medium", "general")
+
+    def test_wrapped_reply_is_parsed(self):
+        ds = self._generate(json.dumps({"test_cases": [{"task_input": "t", "expected_behavior": "b"}]}))
+        assert [e.task_input for e in ds.all_examples] == ["t"]

@@ -250,3 +250,50 @@ class TestScanningExtractor:
 
         with pytest.raises(ValueError):
             _extract_json_list("{x " * 257 + '[{"a": 1}]')
+
+
+class TestPartialAndWrappedLists:
+    """One bad item, or a wrapper object, must not throw away an otherwise
+    usable generation — that call is the run's single expensive one."""
+
+    @pytest.fixture(autouse=True)
+    def _warnings(self, caplog):
+        import logging
+
+        caplog.set_level(logging.WARNING, logger="evolution.core.dataset_builder")
+
+    def test_null_item_skipped_with_count(self, caplog):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        assert _extract_json_list('[{"a": 1}, null]') == [{"a": 1}]
+        assert "skipped 1" in caplog.text
+
+    def test_wrapper_key_unwrapped(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        assert _extract_json_list(
+            '{"test_cases": [{"a": 1}]}', wrapper_key="test_cases",
+        ) == [{"a": 1}]
+
+    def test_wrapper_ignored_without_key(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError):
+            _extract_json_list('{"test_cases": [{"a": 1}]}')
+
+    def test_wrapped_list_inside_noisy_prose(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        text = 'see [1]:\n```json\n{"test_cases": [{"a": 1}]}\n```'
+        assert _extract_json_list(text, wrapper_key="test_cases") == [{"a": 1}]
+
+    def test_scalar_list_still_shape_error(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        with pytest.raises(ValueError, match="shape"):
+            _extract_json_list("[1, 2, 3]")
+
+    def test_empty_list_unchanged(self):
+        from evolution.core.dataset_builder import _extract_json_list
+
+        assert _extract_json_list("[]") == []

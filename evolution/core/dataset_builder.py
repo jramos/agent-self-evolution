@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _extract_json_list(text: str) -> list:
+def _extract_json_list(text: str, *, wrapper_key: Optional[str] = None) -> list:
     """Parse a JSON array from LLM output, tolerating prose around it.
 
     Both failures it raises for used to escape differently: a bracketed but
@@ -34,13 +34,30 @@ def _extract_json_list(text: str) -> list:
     later with an AttributeError when something called .get on an int — far from
     the cause.
     """
-    # Callers read each element as a mapping, so a list of scalars is just as
-    # unusable as unparseable text -- it simply fails later, at a .get() far from
-    # the cause.
-    return _extract_json(
-        text, list, "list",
-        accept=lambda value: all(isinstance(item, dict) for item in value),
-    )
+    first_type: Optional[str] = None
+    saw_list = False
+    for value in _iter_top_level(text):
+        if first_type is None:
+            first_type = type(value).__name__
+        items = value
+        if wrapper_key is not None and isinstance(value, dict):
+            items = value.get(wrapper_key)
+        if not isinstance(items, list):
+            continue
+        saw_list = True
+        # Callers read each element as a mapping, so a list with no objects at
+        # all is as unusable as unparseable text; a stray non-object among
+        # usable ones is dropped and counted rather than costing the whole reply.
+        objects = [item for item in items if isinstance(item, dict)]
+        if items and not objects:
+            continue
+        if len(objects) < len(items):
+            logger.warning(
+                "LLM output list: skipped %d non-object item(s) of %d",
+                len(items) - len(objects), len(items),
+            )
+        return objects
+    raise _no_payload_error(text, "list", first_type, saw_list)
 
 
 def _extract_json_object(text: str, *, require_key: Optional[str] = None) -> dict:
@@ -92,7 +109,6 @@ def _iter_top_level(text: object, *, max_attempts: int = 256) -> Iterator[Any]:
 
 
 def _extract_json(text: object, expected: type, label: str, *, accept) -> Any:
-    preview = str(text)[:200]
     first_type: Optional[str] = None
     saw_container = False
     for value in _iter_top_level(text):
@@ -102,17 +118,28 @@ def _extract_json(text: object, expected: type, label: str, *, accept) -> Any:
             saw_container = True
             if accept(value):
                 return value
+    raise _no_payload_error(text, label, first_type, saw_container)
+
+
+def _no_payload_error(
+    text: object, label: str, first_type: Optional[str], saw_container: bool,
+) -> ValueError:
+    preview = str(text)[:200]
     if saw_container:
-        raise ValueError(
+        return ValueError(
             f"LLM output has a JSON {label} but not of the expected contents — "
             f"wrong shape: {preview}"
         )
     if first_type is not None:
-        raise ValueError(
+        return ValueError(
             f"LLM output parsed as {first_type}, not a JSON {label} — "
             f"wrong shape: {preview}"
         )
-    raise ValueError(f"Could not parse a JSON {label} from LLM output: {preview}")
+    return ValueError(f"Could not parse a JSON {label} from LLM output: {preview}")
+
+
+def _nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 @dataclass
@@ -357,19 +384,27 @@ class SyntheticDatasetBuilder:
                 num_cases=n,
             )
 
-        cases_raw = _extract_json_list(result.test_cases)
+        cases_raw = _extract_json_list(result.test_cases, wrapper_key="test_cases")
 
-        examples = [
-            EvalExample(
-                task_input=c.get("task_input", ""),
-                expected_behavior=c.get("expected_behavior", ""),
-                difficulty=c.get("difficulty", "medium"),
-                category=c.get("category", "general"),
+        examples = []
+        for c in cases_raw:
+            task_input, expected = c.get("task_input"), c.get("expected_behavior")
+            if not _nonempty_str(task_input) or not _nonempty_str(expected):
+                continue
+            difficulty, category = c.get("difficulty"), c.get("category")
+            examples.append(EvalExample(
+                task_input=task_input,
+                expected_behavior=expected,
+                difficulty=difficulty if _nonempty_str(difficulty) else "medium",
+                category=category if _nonempty_str(category) else "general",
                 source="synthetic",
+            ))
+        if len(examples) < len(cases_raw):
+            logger.warning(
+                "Synthetic generation: skipped %d row(s) without a usable "
+                "task_input/expected_behavior, of %d",
+                len(cases_raw) - len(examples), len(cases_raw),
             )
-            for c in cases_raw
-            if c.get("task_input") and c.get("expected_behavior")
-        ]
 
         return split_examples(
             examples,
@@ -488,7 +523,7 @@ class SyntheticDatasetBuilder:
             manifest=manifest, target_tool=target_tool, bucket=bucket, count=count,
             previously_generated=previously_generated, with_reminder=False,
         )
-        raw_tasks = response.get("tasks", [])
+        raw_tasks = self._usable_bucket_tasks(response.get("tasks"))
         filtered = self._filter_trivial_tasks(raw_tasks, manifest)
         if raw_tasks and len(filtered) < 0.7 * len(raw_tasks):
             # >30% dropped — retry with a reminder.
@@ -496,7 +531,9 @@ class SyntheticDatasetBuilder:
                 manifest=manifest, target_tool=target_tool, bucket=bucket, count=count,
                 previously_generated=previously_generated, with_reminder=True,
             )
-            filtered = self._filter_trivial_tasks(response.get("tasks", []), manifest)
+            filtered = self._filter_trivial_tasks(
+                self._usable_bucket_tasks(response.get("tasks")), manifest,
+            )
 
         return [
             EvalExample(
@@ -567,8 +604,34 @@ class SyntheticDatasetBuilder:
 
     @staticmethod
     def _parse_bucket_json(text: str) -> dict:
-        """Parse a JSON object from a bucket LM response, tolerating prose around it."""
-        return _extract_json_object(text)
+        """Parse the bucket reply object — the one carrying ``"tasks"`` — from an
+        LM response, tolerating prose and unrelated objects around it."""
+        return _extract_json_object(text, require_key="tasks")
+
+    @staticmethod
+    def _usable_bucket_tasks(raw: object) -> list[dict]:
+        """The bucket reply's tasks that can become examples.
+
+        A ``tasks`` value that isn't a list raises our shape error rather than a
+        TypeError deep in the filter; items that aren't objects with non-empty
+        string ``task`` and ``correct_tool`` are dropped and counted.
+        """
+        if not isinstance(raw, list):
+            raise ValueError(
+                f'Bucket reply\'s "tasks" is {type(raw).__name__}, not a list — wrong shape'
+            )
+        usable = [
+            item for item in raw
+            if isinstance(item, dict)
+            and _nonempty_str(item.get("task"))
+            and _nonempty_str(item.get("correct_tool"))
+        ]
+        if len(usable) < len(raw):
+            logger.warning(
+                "Bucket reply: skipped %d unusable task(s) of %d",
+                len(raw) - len(usable), len(raw),
+            )
+        return usable
 
     @staticmethod
     def _filter_trivial_tasks(
