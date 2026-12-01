@@ -197,6 +197,21 @@ def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> s
     if isinstance(cost_summary, dict) and "total_usd" in cost_summary:
         lines += ["### Cost", f"- total: `${cost_summary['total_usd']:.4f}`", ""]
 
+    guard = gate_decision.get("regression_guard")
+    if isinstance(guard, dict) and guard.get("ran"):
+        def _ids(key: str) -> str:
+            return ", ".join(f"`{tid}`" for tid in guard.get(key, [])) or "none"
+
+        lines += [
+            "### Closed-loop regression guard",
+            f"- {len(guard.get('guards', []))} guard task(s), {guard.get('reps')} reps each: "
+            "the baseline passed every rep",
+            f"- lost on every rep (vetoing): {_ids('vetoing')}",
+            f"- partial drops (reported only): {_ids('partial_drops')}",
+            f"- inconclusive (an abstained rep): {_ids('inconclusive')}",
+            "",
+        ]
+
     deletion_report = gate_decision.get("deletion_report")
     if isinstance(deletion_report, dict) and has_missing(deletion_report):
         lines += render_section(

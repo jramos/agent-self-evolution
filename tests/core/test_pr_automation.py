@@ -323,3 +323,23 @@ class TestPRBodyDeletionReport:
         plain = _format_pr_body(_BASE_DECISION, _METRICS)
         empty = {k: {"baseline_total": 1, "not_found": []} for k in ("headings", "prose", "code")}
         assert _format_pr_body({**_BASE_DECISION, "deletion_report": empty}, _METRICS) == plain
+
+
+class TestPRBodyRegressionGuard:
+    _BLOCK = {
+        "ran": True, "reps": 3, "guards": ["t1", "t2", "t3"], "vetoing": ["t3"],
+        "partial_drops": ["t2"], "inconclusive": ["t4"], "per_task": {},
+        "suite_sha256": "abc", "cost_usd": 2.0,
+    }
+
+    def test_section_lists_every_category(self):
+        body = _format_pr_body({**_BASE_DECISION, "regression_guard": self._BLOCK}, _METRICS)
+        section = body[body.index("### Closed-loop regression guard"):body.index("\n---\nGenerated")]
+        assert "3 guard task(s), 3 reps each" in section
+        assert "`t3`" in section and "`t2`" in section and "`t4`" in section
+
+    def test_body_unchanged_without_a_run(self):
+        plain = _format_pr_body(_BASE_DECISION, _METRICS)
+        assert _format_pr_body(
+            {**_BASE_DECISION, "regression_guard": {"ran": False, "reps": 3}}, _METRICS
+        ) == plain
