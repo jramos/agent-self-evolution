@@ -781,6 +781,33 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   A pre-existing gap is fixed along the way: on a floor deploy, the dossier's deploy diff now shows
   the floor that shipped instead of the GEPA candidate. Tools are a new open row (the hazard applies,
   since a tool description has no length limit). The behavioural fix remains #202.
+- **2026-12-01** — #202 (behavioural guard against load-bearing deletions) **core done, opt-in; pilot
+  pending**. The triage line said "lesion-labelled guards, pilot before building". The owner chose to
+  build the protective core first and pilot it through the shipped flag. The reasoning:
+  - a task the baseline reliably passes and the candidate reliably fails is a regression whatever
+    passage caused it;
+  - lesion labels only narrow which tasks to re-run (cost) and attribute a guard to a passage
+    (diagnosis);
+  - the one lesion experiment on a skill (codebase-summary, Sonnet) already showed the 1.00 → 0.00
+    separation with zero A/A flip.
+
+  `--closed-loop-regression-guard` re-runs the whole suite at `--regression-guard-reps` (default 3)
+  on the baseline body and the body that would ship (the floor when it ships). It works as follows:
+  - it rejects with `regression_guard` when the candidate fails every rep of a task the baseline
+    passes every rep;
+  - partial drops are reported, and an abstained rep makes a task inconclusive;
+  - it runs in every band, because the closed-loop gate's net-gain rule can hide one lost task behind
+    a win;
+  - it only runs on a candidate that would deploy;
+  - it uses a dedicated validator, because the compile-floor cache is holdout-scoped and its split
+    suites share the parent sha.
+
+  `TaskResult` now keeps `n_passed`/`n_scored`, because the old rate-only result couldn't tell 1/2
+  scored from 2/4. Exploration also found that the skill closed-loop installer delivers the body
+  without frontmatter. Claude Code then falls back to the directory name and first line, so skill
+  closed-loop runs measure a degraded trigger. That gets its own row, to be fixed before the pilot.
+  This entry also repairs two action rows that a row deletion in the previous entry's PR had fused
+  onto one line.
 
 ## Action items (open)
 
@@ -809,7 +836,12 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **DONE** — one bounded top-level `raw_decode` scanner behind the extractors and `parse_scoring_json`; strict `relevant` flag read first on both scorer paths; a missing or wrong-typed rubric / `correct_tool` is counted as malformed (an empty skill rubric stays an uncounted drop), optional fields default; generation skips bad items and rows with a logged count and unwraps only its own key — see review log, 2026-11-30 | ✅ |
 | #206 (follow-up) | **Memory-guidance row parser** — scan + row-schema validation | `_parse_memory_task_row` still uses a greedy brace regex, and accepts rows whose fields later fail in `Task` (e.g. `expected_tools: 123`). Half-fixing the extraction without the schema would mislead. | `evolution/core/dataset_builder.py` (`_parse_memory_task_row`, `build_memory_guidance_dataset`) | **REBUILD** | open |
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **DONE** (skill path, observability only) — `evolution/core/deletion_report.py`; `gate_decision.json` `deletion_report`, console line, `--create-pr` body, dossier; the hazard stays open pending #202 — see review log, 2026-12-01 | ✅ |
-| — (#201 follow-up) | **Deletion report on the tool path** | Tool descriptions have no length limit, and in `healthy` a shrinking tool candidate also deploys on the judge mean alone. The module is artifact-agnostic. | `evolution/tools/evolve_tool.py` (gate path), `pr_automation`, dossier call | **REBUILD (small)** | open || #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **REBUILD — pilot first** | open |
+| — (#201 follow-up) | **Deletion report on the tool path** | Tool descriptions have no length limit, and in `healthy` a shrinking tool candidate also deploys on the judge mean alone. The module is artifact-agnostic. | `evolution/tools/evolve_tool.py` (gate path), `pr_automation`, dossier call | **REBUILD (small)** | open |
+| #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **DONE** (core, opt-in, skill path) — `--closed-loop-regression-guard`: unanimity veto over the full suite at R reps, every band; lesion labelling deferred to the pilot — see review log, 2026-12-01 | ✅ |
+| — (#202 follow-up) | **Regression-guard pilot** | The guard is built but unmeasured: what does a legitimate compression cost in false vetoes, and does a gutted candidate get caught, on a real skill and agent? Run through the shipped flag on the saved codebase-summary assets: intact A/A, a gutted candidate, a legitimate compression (~$30, owner-approved spend). Do the frontmatter fix below first. | `--closed-loop-regression-guard`, main checkout `spikes/codebase_summary_coupling/` | **PILOT (owner-approved spend)** | open |
+| — (#202 follow-up) | **Skill closed-loop installs the body without frontmatter** | `SkillFileInstaller.install` writes the candidate *body* as SKILL.md, so Claude Code falls back to the directory name and the body's first line as the description; skill closed-loop runs measure a degraded trigger, not production behaviour (Hermes untested). Same for baseline and candidate, so gates stay internally consistent. Changes every skill closed-loop run, so it lands on its own. | `evolution/validation/artifact_installer.py` (`SkillFileInstaller`), `evolution/skills/evolve_skill.py` (cache + guard bodies) | **FIX (before the pilot)** | open |
+| — (#202 follow-up) | **Lesion labelling for guards** | Restrict the guard to the tasks that depend on the passages a candidate changed (cost) and say which passage each guards (diagnosis): a `suite_discrimination` skill arm with per-rep retention and a passage → task sidecar. Build only if the pilot shows whole-suite re-runs cost too much. | `evolution/validation/suite_discrimination.py`, `evolution/validation/task.py` | **REBUILD (gated on the pilot)** | open |
+| — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **REBUILD (small)** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
