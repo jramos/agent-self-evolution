@@ -55,6 +55,7 @@ from evolution.core.quality_gate import (
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
     append_cl_decision_fields,
+    print_skipped_output_notices,
     resolve_floor_fallback,
     resolve_proposer_mode,
     run_benchmark_hook,
@@ -539,23 +540,6 @@ def _emit_patch(baseline_text: str, evolved_text: str, path: Path) -> str:
         tofile=f"b/{label}",
     )
     return "".join(diff_lines)
-
-
-def _print_skipped_output_notices(
-    reason: str, *, apply_in_place: bool, emit_patch: bool,
-) -> None:
-    """Tell ``--apply`` / ``--patch`` callers on stderr why nothing was written,
-    so a script reading the patch from stdout isn't left with silent emptiness."""
-    if apply_in_place:
-        print(
-            f"--apply skipped: gate rejected (decision: reject, reason: {reason})",
-            file=sys.stderr,
-        )
-    if emit_patch:
-        print(
-            f"--patch skipped: gate rejected (decision: reject, reason: {reason})",
-            file=sys.stderr,
-        )
 
 
 def _is_unchanged_candidate(
@@ -1362,7 +1346,7 @@ def evolve(
                         best_idx=best_candidate_idx,
                         decision="reject",
                     )
-                _print_skipped_output_notices(
+                print_skipped_output_notices(
                     "unchanged_candidate",
                     apply_in_place=apply_in_place,
                     emit_patch=emit_patch,
@@ -1942,7 +1926,7 @@ def evolve(
                 # True until the benchmark flipped it), else the evolved candidate.
                 failed_path.write_text(deployed_full)
                 console.print(f"  Saved failed variant to {failed_path}")
-                _print_skipped_output_notices(
+                print_skipped_output_notices(
                     decision_payload.get("reason", "growth_quality_gate"),
                     apply_in_place=apply_in_place,
                     emit_patch=emit_patch,

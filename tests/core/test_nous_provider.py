@@ -56,7 +56,7 @@ def _write_nous_pool(
     *,
     access_token: str = "oauth-tok",
     refresh_token: str | None = "refresh-tok",
-    oauth_expires_at: str | None = "2026-12-01T00:00:00+00:00",
+    oauth_expires_at: str | None = "2099-12-01T00:00:00+00:00",
     agent_key: str | None = None,
     agent_key_expires_at: str | None = None,
     inference_base_url: str | None = None,
@@ -104,7 +104,7 @@ class TestNousResolutionWithOAuth:
         _write_nous_pool(
             hermes_home,
             agent_key="fresh-key",
-            agent_key_expires_at="2026-12-01T00:00:00+00:00",
+            agent_key_expires_at="2099-12-01T00:00:00+00:00",
         )
         lm = resolve_default_lm(role="optimizer", hermes_home=hermes_home)
         assert isinstance(lm, ResolvedLM)
@@ -127,7 +127,7 @@ class TestNousResolutionWithOAuth:
             access_token="real-oauth-tok",
             refresh_token="real-refresh-tok",
             agent_key="initial-agent-key",
-            agent_key_expires_at="2026-12-01T00:00:00+00:00",
+            agent_key_expires_at="2099-12-01T00:00:00+00:00",
         )
         resolved = resolve_default_lm(role="optimizer", hermes_home=hermes_home)
         nous_lm = resolved.lm_factory()
@@ -148,7 +148,7 @@ class TestNousResolutionWithOAuth:
         _write_nous_pool(
             hermes_home,
             agent_key="fresh-key",
-            agent_key_expires_at="2026-12-01T00:00:00+00:00",
+            agent_key_expires_at="2099-12-01T00:00:00+00:00",
             inference_base_url="https://custom-nous.example.com/v1",
         )
         resolved = resolve_default_lm(role="optimizer", hermes_home=hermes_home)

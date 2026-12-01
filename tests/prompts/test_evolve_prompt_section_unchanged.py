@@ -1,0 +1,269 @@
+"""A prompt section the optimizer returned unchanged must never deploy, and
+must not spend a deploy-gate run when no compiled floor could win instead.
+
+The closed-loop gate is no-regression: an identical section ties 0/0 and
+passes as deployable, and one noisy flip can even record it as an
+improvement. These tests drive the real ``evolve_prompt_section`` with the
+real Hermes/Claude sources; only the optimizer, LM setup, judge and the
+closed-loop validator are stubbed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
+from unittest.mock import patch
+
+import pytest
+
+from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
+from evolution.prompts.evolve_prompt_section import evolve_prompt_section
+from evolution.prompts.hermes_prompt_source import HermesPromptSource
+from evolution.prompts.prompt_module import _render_instructions
+from tests.prompts.test_evolve_prompt_section import _fake_repo, _suite
+
+_SECTION = "MEMORY_GUIDANCE"
+_BASELINE = "Save durable facts about the user."
+_MOD = "evolution.prompts.evolve_prompt_section"
+
+
+def _report(decision: str, *, wins: int = 0, losses: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        decision=decision,
+        decision_reasons=[],
+        baseline=SimpleNamespace(pass_rate=0.5),
+        evolved=SimpleNamespace(pass_rate=0.5),
+        delta=SimpleNamespace(n_wins=wins, n_losses=losses, n_ties=0),
+    )
+
+
+class _FakeValidator:
+    """Records every closed-loop run and returns scripted reports in order."""
+
+    calls: list[str] = []
+    reports: list[SimpleNamespace] = []
+
+    def __init__(self, **kwargs):
+        pass
+
+    def validate(self, inputs):
+        _FakeValidator.calls.append(Path(inputs.evolved_artifact).read_text())
+        return _FakeValidator.reports.pop(0)
+
+
+def _fake_gepa(section: str, evolved: str):
+    class _GEPA:
+        def __init__(self, **kwargs):
+            pass
+
+        def compile(self, student, *, trainset, valset):
+            return SimpleNamespace(detailed_results=SimpleNamespace(
+                candidates=[{"passthrough.predict": _render_instructions(section, evolved)}],
+                val_aggregate_scores=[1.0],
+                best_idx=0,
+            ))
+
+    return _GEPA
+
+
+@contextlib.contextmanager
+def _stubs(section: str, evolved: str, reports: list, floor_text: Optional[str] = None):
+    _FakeValidator.calls = []
+    _FakeValidator.reports = list(reports)
+    with contextlib.ExitStack() as stack:
+        for name in (
+            "register_litellm_failure_callback", "register_litellm_cost_callback",
+            "instantiate_lm", "resolve_default_lm", "SaveCallJudge",
+        ):
+            stack.enter_context(patch(f"{_MOD}.{name}"))
+        stack.enter_context(patch(f"{_MOD}.dspy.configure"))
+        stack.enter_context(patch(f"{_MOD}.dspy.GEPA", new=_fake_gepa(section, evolved)))
+        stack.enter_context(patch(f"{_MOD}.ClosedLoopValidator", new=_FakeValidator))
+        if floor_text is not None:
+            stack.enter_context(patch(
+                "evolution.validation.suite_compiler.compile_suite_floor",
+                return_value=floor_text,
+            ))
+            stack.enter_context(patch(
+                "evolution.validation.suite_compiler.assert_no_holdout_leakage",
+            ))
+        yield
+
+
+def _gate(out: Path) -> dict:
+    return json.loads((out / "gate_decision.json").read_text())
+
+
+def _run_hermes(tmp_path: Path, evolved: str, reports: list, **kwargs):
+    repo = _fake_repo(tmp_path)
+    suite = _suite(tmp_path)
+    out = tmp_path / "out"
+    builder = repo / "agent" / "prompt_builder.py"
+    before = builder.read_bytes()
+    floor_text = kwargs.pop("floor_text", None)
+    with _stubs(_SECTION, evolved, reports, floor_text=floor_text):
+        result = evolve_prompt_section(
+            section_name=_SECTION, hermes_repo=repo, tasks_path=suite,
+            output_dir=out, skip_saturation_check=True, iterations=1,
+            compile_floor=floor_text is not None, **kwargs,
+        )
+    return result, _gate(out), builder, before
+
+
+class TestUnchangedPromptSectionWithoutFloor:
+    def test_no_floor_rejects_before_the_gate(self, tmp_path, capsys):
+        result, gate, builder, before = _run_hermes(tmp_path, _BASELINE, [], apply=True)
+
+        assert result == {"decision": "reject", "reason": "unchanged_candidate"}
+        assert gate["decision"] == "reject"
+        assert gate["reason"] == "unchanged_candidate"
+        assert gate["decision_signal"] == "closed_loop"
+        assert gate["val_aggregate_scores"] == [1.0]
+        assert _FakeValidator.calls == []
+        assert builder.read_bytes() == before
+        assert (
+            "--apply skipped: gate rejected (decision: reject, reason: unchanged_candidate)"
+            in capsys.readouterr().err
+        )
+
+    def test_hermes_whitespace_only_is_unchanged(self, tmp_path):
+        _, gate, _, _ = _run_hermes(tmp_path, _BASELINE + "\n", [])
+        assert gate["reason"] == "unchanged_candidate"
+        assert _FakeValidator.calls == []
+
+    def test_claude_region_whitespace_only_is_unchanged(self, tmp_path):
+        claude_md = tmp_path / "CLAUDE.md"
+        claude_md.write_text("# Project\n<!-- evolve:CONV start -->\nUse uv.\n<!-- evolve:CONV end -->\n")
+        before = claude_md.read_bytes()
+        suite = tmp_path / "s.jsonl"
+        suite.write_text(
+            '{"task_id":"a","expected_action":"convention","required_cmd_substr":["bin/check"],'
+            '"forbidden_cmd_substr":["pytest"],"user_message":"run tests","fixture_setup":{}}\n'
+            '{"task_id":"b","expected_action":"convention","required_cmd_substr":["bin/run"],'
+            '"forbidden_cmd_substr":["python app.py"],"user_message":"run app","fixture_setup":{}}\n'
+        )
+        out = tmp_path / "out"
+        with _stubs("CONV", "\nUse uv.\n", []):
+            result = evolve_prompt_section(
+                section_name="CONV", hermes_repo=None, tasks_path=suite, target="claude",
+                claude_md=claude_md, output_dir=out, skip_saturation_check=True,
+                iterations=1, apply=True,
+            )
+        assert result["reason"] == "unchanged_candidate"
+        assert _FakeValidator.calls == []
+        assert claude_md.read_bytes() == before
+
+    @pytest.mark.parametrize("create_pr_flag, status", [(False, "disabled"), (True, "skipped")])
+    def test_pr_block_semantics_survive_the_early_reject(self, tmp_path, create_pr_flag, status):
+        _, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [], create_pr_flag=create_pr_flag)
+        assert gate["reason"] == "unchanged_candidate"
+        assert gate["pr_created"]["status"] == status
+        if create_pr_flag:
+            assert "deferred" in gate["pr_created"]["reason"]
+
+    def test_early_reject_records_ledger_row_and_diagnostics(self, tmp_path):
+        _, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [])
+        out = tmp_path / "out"
+        rows = [
+            json.loads(line)
+            for line in (resolve_ledger_root(out) / LEDGER_NAME).read_text().splitlines()
+        ]
+        assert rows[-1]["decision"] == "reject"
+        assert rows[-1]["artifact_type"] == "prompt_section"
+        assert gate["sentinel_failures"] == 0
+        assert "val_signal_warning" not in gate
+
+    def test_fallback_optimizer_without_detailed_results(self, tmp_path):
+        repo = _fake_repo(tmp_path)
+        suite = _suite(tmp_path)
+        out = tmp_path / "out"
+
+        class _NoDetailsGEPA:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, student, *, trainset, valset):
+                return SimpleNamespace(section_text=_BASELINE)
+
+        with _stubs(_SECTION, _BASELINE, []), patch(f"{_MOD}.dspy.GEPA", new=_NoDetailsGEPA):
+            result = evolve_prompt_section(
+                section_name=_SECTION, hermes_repo=repo, tasks_path=suite,
+                output_dir=out, skip_saturation_check=True, iterations=1,
+            )
+        gate = _gate(out)
+        assert result["reason"] == "unchanged_candidate"
+        assert gate["val_aggregate_scores"] is None
+        assert not (resolve_ledger_root(out) / LEDGER_NAME).exists()
+        assert _FakeValidator.calls == []
+
+    def test_override_baseline_returned_unchanged_is_rejected(self, tmp_path):
+        weak = tmp_path / "weak.txt"
+        weak.write_text("Remember things.")
+        _, gate, builder, before = _run_hermes(
+            tmp_path, "Remember things.", [], apply=True, baseline_override_file=weak,
+        )
+        assert gate["reason"] == "unchanged_candidate"
+        assert _FakeValidator.calls == []
+        assert builder.read_bytes() == before
+
+
+class TestUnchangedPromptSectionWithFloor:
+    def test_floor_still_deploys_when_section_is_unchanged(self, tmp_path, capsys):
+        result, gate, builder, _ = _run_hermes(
+            tmp_path, _BASELINE, [_report("pass", wins=1), _report("pass")],
+            floor_text="FLOOR", apply=True,
+        )
+        # The floor probe runs first (baseline+floor), then the deploy gate
+        # scores the unchanged section — order matters for the scripted reports.
+        assert _FakeValidator.calls == [_BASELINE + "\n\n" + "FLOOR", _BASELINE]
+        out = " ".join(capsys.readouterr().out.split())
+        assert "unchanged" in out
+        assert "failed the gate" not in out
+        assert gate["decision"] == "deploy"
+        assert gate["reason"] == "floor_fallback"
+        assert gate["deployed_artifact"] == "compiled_floor"
+        assert result["deployed_artifact"] == "compiled_floor"
+        deployed = HermesPromptSource(builder.parent.parent).read(_SECTION)
+        assert deployed == _BASELINE + "\n\n" + "FLOOR"
+
+    def test_unchanged_section_cannot_ship_on_a_noisy_win(self, tmp_path, capsys):
+        result, gate, builder, before = _run_hermes(
+            tmp_path, _BASELINE, [_report("regression", losses=1), _report("pass", wins=1)],
+            floor_text="FLOOR", apply=True,
+        )
+        assert _FakeValidator.calls == [_BASELINE + "\n\n" + "FLOOR", _BASELINE]
+        out = " ".join(capsys.readouterr().out.split())
+        assert "unchanged" in out
+        assert "REJECTED by closed-loop gate (pass)" not in out
+        assert result == {"decision": "reject", "reason": "unchanged_candidate"}
+        assert (gate["decision"], gate["reason"]) == ("reject", "unchanged_candidate")
+        assert builder.read_bytes() == before
+
+    def test_empty_floor_rejects_before_the_gate(self, tmp_path):
+        _, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [], floor_text="")
+        assert gate["reason"] == "unchanged_candidate"
+        assert _FakeValidator.calls == []
+
+
+class TestChangedPromptSection:
+    def test_changed_section_still_reaches_the_gate(self, tmp_path):
+        changed = "Save durable facts about the user, always."
+        result, gate, _, _ = _run_hermes(tmp_path, changed, [_report("pass", wins=1)])
+        assert _FakeValidator.calls == [changed]
+        assert gate["decision"] == "deploy"
+        assert result["decision"] == "deploy"
+
+    def test_existing_gate_reject_prints_apply_notice(self, tmp_path, capsys):
+        changed = "Save durable facts about the user, always."
+        result, gate, _, _ = _run_hermes(
+            tmp_path, changed, [_report("regression", losses=1)], apply=True,
+        )
+        assert result == {"decision": "reject", "reason": "closed_loop_gate"}
+        assert gate["reason"] == "closed_loop_gate"
+        assert (
+            "--apply skipped: gate rejected (decision: reject, reason: closed_loop_gate)"
+            in capsys.readouterr().err
+        )

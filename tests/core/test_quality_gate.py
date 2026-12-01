@@ -8,6 +8,8 @@ still covered by tests/skills/test_evolve_skill_validation_flow.py.
 import json
 from pathlib import Path
 
+import pytest
+
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.quality_gate import (
@@ -153,3 +155,60 @@ class TestBackCompatAliases:
         assert evolve_skill._QUALITY_GATE_PRESETS is QUALITY_GATE_PRESETS
         assert evolve_skill._resolve_proposer_mode is resolve_proposer_mode
         assert evolve_skill._write_gate_decision is write_gate_decision
+
+
+class TestTextUnchanged:
+    @pytest.mark.parametrize(
+        "baseline, evolved, expected",
+        [
+            ("Find things.", "Find things.", True),
+            ("Find things.", "  Find things.\n", True),
+            ("Find things.", "Find  things.", False),
+            ("", "   ", True),
+            ("Find things.\n", "Find things.", True),
+            ("\n Find things.\n", "  Find things.  ", True),
+            ("Find things.", "find things.", False),
+        ],
+    )
+    def test_only_edge_whitespace_counts_as_unchanged(self, baseline, evolved, expected):
+        from evolution.core.quality_gate import text_unchanged
+
+        assert text_unchanged(baseline, evolved) is expected
+
+
+class TestPrintSkippedOutputNotices:
+    """Callers piping --patch output need to learn on stderr why nothing came."""
+
+    def test_both_flags(self, capsys):
+        from evolution.core.quality_gate import print_skipped_output_notices
+
+        print_skipped_output_notices("x", apply_in_place=True, emit_patch=True)
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert out.err == (
+            "--apply skipped: gate rejected (decision: reject, reason: x)\n"
+            "--patch skipped: gate rejected (decision: reject, reason: x)\n"
+        )
+
+    def test_apply_only(self, capsys):
+        from evolution.core.quality_gate import print_skipped_output_notices
+
+        print_skipped_output_notices("x", apply_in_place=True)
+        assert capsys.readouterr().err == (
+            "--apply skipped: gate rejected (decision: reject, reason: x)\n"
+        )
+
+    def test_patch_only(self, capsys):
+        from evolution.core.quality_gate import print_skipped_output_notices
+
+        print_skipped_output_notices("x", apply_in_place=False, emit_patch=True)
+        assert capsys.readouterr().err == (
+            "--patch skipped: gate rejected (decision: reject, reason: x)\n"
+        )
+
+    def test_neither_flag_prints_nothing(self, capsys):
+        from evolution.core.quality_gate import print_skipped_output_notices
+
+        print_skipped_output_notices("x", apply_in_place=False)
+        out = capsys.readouterr()
+        assert out.out == "" and out.err == ""

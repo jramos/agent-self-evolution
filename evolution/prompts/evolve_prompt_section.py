@@ -43,7 +43,12 @@ from evolution.core.lm_timing_callback import (
     register_litellm_failure_callback,
 )
 from evolution.core.pr_automation import disabled_pr_block
-from evolution.core.quality_gate import resolve_floor_fallback, write_gate_decision
+from evolution.core.quality_gate import (
+    print_skipped_output_notices,
+    resolve_floor_fallback,
+    text_unchanged,
+    write_gate_decision,
+)
 from evolution.core.run_inputs import build_run_inputs
 from evolution.core.lineage import LINEAGE_NAME, build_lineage
 from evolution.core.dossier import write_dossier
@@ -163,6 +168,25 @@ def val_signal_warning(
         ),
         "task_ids": sorted(rates.keys()),
         "rates": dict(rates),
+    }
+
+
+def _prompt_pr_block(create_pr_flag: bool) -> dict[str, Any]:
+    """The ``pr_created`` block for a prompt-section run.
+
+    PR automation for prompt sections is deferred: create_pr copies a full
+    evolved file over origin/<base>'s prompt_builder.py, but our local checkout
+    carries the (unmerged) override-hook commit, which would pollute the PR
+    diff with unrelated changes. Until a section-scoped PR path lands,
+    --create-pr is recorded as skipped; use --apply + a manual PR.
+    """
+    if not create_pr_flag:
+        return disabled_pr_block()
+    return {
+        "status": "skipped",
+        "reason": "prompt-section PR automation deferred (would pollute diff "
+                  "with the local override-hook commit); use --apply + manual PR",
+        "url": None,
     }
 
 
@@ -631,6 +655,7 @@ def evolve_prompt_section(
             )
         else:
             evolved_text = optimized.section_text
+        candidate_unchanged = text_unchanged(baseline_text, evolved_text)
 
         # --- Constraint-floor probe (opt-in) ---
         # Behaviorally score baseline vs baseline + a zero-LM compiled floor on
@@ -692,6 +717,42 @@ def evolve_prompt_section(
                     "n_tasks": len(holdout_tasks),
                 }
 
+        # An unchanged section is the baseline, so any difference the deploy gate
+        # measured would be noise. With no usable floor to deploy instead (not
+        # requested, or compiled empty), reject before spending a closed-loop run.
+        if candidate_unchanged and floor_probe is None:
+            console.print(
+                "[yellow]✗ Optimizer returned the baseline section unchanged — "
+                "nothing to deploy[/yellow]"
+            )
+            write_gate_decision(output_dir, {
+                "schema_version": _GATE_SCHEMA_VERSION,
+                "decision": "reject",
+                "reason": "unchanged_candidate",
+                "decision_signal": "closed_loop",
+                "baseline_chars": baseline_chars,
+                "evolved_chars": len(evolved_text),
+                "elapsed_seconds": elapsed,
+                "cost": COST_LEDGER.summary(),
+                "run_inputs": run_inputs,
+                "pr_created": _prompt_pr_block(create_pr_flag),
+                "sentinel_failures": proposer.sentinel_failures,
+                "val_aggregate_scores": val_aggregate_scores,
+                **({"val_signal_warning": val_warning} if val_warning is not None else {}),
+                **section_payload,
+            })
+            if val_aggregate_scores is not None:
+                append_search_telemetry(
+                    resolve_ledger_root(output_dir),
+                    artifact=section_name,
+                    artifact_type="prompt_section",
+                    val_scores=val_aggregate_scores,
+                    best_idx=best_candidate_idx,
+                    decision="reject",
+                )
+            print_skipped_output_notices("unchanged_candidate", apply_in_place=apply)
+            return {"decision": "reject", "reason": "unchanged_candidate"}
+
         # --- Deploy gate: closed-loop baseline vs evolved on the holdout suite ---
         console.print(
             f"\n[bold]Deploy gate[/bold]: closed-loop on "
@@ -740,7 +801,9 @@ def evolve_prompt_section(
                     "floor probe scored a different task set than the deploy gate"
                 )
             floor_clears = floor_probe.decision == "pass"
-        evolved_deployable = report.decision == "pass"
+        # An unchanged section never ships itself, even on a noisy win; only a
+        # clearing floor can deploy in its place.
+        evolved_deployable = report.decision == "pass" and not candidate_unchanged
         evolved_improved = evolved_deployable and report.delta.n_wins > 0
         choice = resolve_floor_fallback(
             evolved_improved=evolved_improved,
@@ -767,21 +830,17 @@ def evolve_prompt_section(
         })
         return {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
 
-    # PR automation for prompt sections is deferred: create_pr copies a full
-    # evolved file over origin/<base>'s prompt_builder.py, but our local
-    # checkout carries the (unmerged) override-hook commit, which would
-    # pollute the PR diff with unrelated changes. Until a section-scoped PR
-    # path lands, --create-pr is recorded as skipped; use --apply + a manual PR.
-    pr_block = disabled_pr_block()
-    if create_pr_flag:
-        pr_block = {
-            "status": "skipped",
-            "reason": "prompt-section PR automation deferred (would pollute diff "
-                      "with the local override-hook commit); use --apply + manual PR",
-            "url": None,
-        }
+    pr_block = _prompt_pr_block(create_pr_flag)
 
     floor_deployed = choice == "floor"
+    if floor_deployed:
+        reason = "floor_fallback"
+    elif deploy:
+        reason = "passed"
+    elif candidate_unchanged:
+        reason = "unchanged_candidate"
+    else:
+        reason = "closed_loop_gate"
     floor_fallback_block = None
     if floor_deployed:
         floor_fallback_block = {
@@ -800,10 +859,7 @@ def evolve_prompt_section(
     decision_payload = {
         "schema_version": _GATE_SCHEMA_VERSION,
         "decision": "deploy" if deploy else "reject",
-        "reason": (
-            "floor_fallback" if floor_deployed
-            else ("passed" if deploy else "closed_loop_gate")
-        ),
+        "reason": reason,
         "decision_signal": "closed_loop",
         "baseline_chars": baseline_chars,
         "evolved_chars": len(evolved_text),
@@ -875,15 +931,27 @@ def evolve_prompt_section(
         )
 
     if not deploy:
-        console.print(
-            f"[red]✗ Evolved section REJECTED by closed-loop gate "
-            f"({report.decision}) — not deploying[/red]"
-        )
-        return {"decision": "reject", "reason": "closed_loop_gate"}
+        if candidate_unchanged:
+            console.print(
+                "[red]✗ Evolved section is unchanged from the baseline and the "
+                "compiled floor did not clear the gate — not deploying[/red]"
+            )
+        else:
+            console.print(
+                f"[red]✗ Evolved section REJECTED by closed-loop gate "
+                f"({report.decision}) — not deploying[/red]"
+            )
+        print_skipped_output_notices(reason, apply_in_place=apply)
+        return {"decision": "reject", "reason": reason}
 
     if floor_deployed:
+        lead = (
+            "Evolved section is unchanged from the baseline"
+            if candidate_unchanged
+            else "Evolved section failed the gate"
+        )
         console.print(
-            f"[green]✓ Evolved section failed the gate, but the compiled FLOOR "
+            f"[green]✓ {lead}, but the compiled FLOOR "
             f"cleared it (baseline {floor_probe.baseline.pass_rate:.2f} → "
             f"floor {floor_probe.evolved.pass_rate:.2f}, "
             f"{floor_probe.delta.n_wins}W/{floor_probe.delta.n_losses}L) — "
