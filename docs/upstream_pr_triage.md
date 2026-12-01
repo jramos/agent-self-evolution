@@ -689,6 +689,43 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   candidates; the tool `weak_signal` reject of a changed candidate is still labelled
   `growth_quality_gate` when it was the `cl_primary_gate` that failed.
 
+- **2026-12-01** — #206 + #205 (scorer and generation JSON) **fixed**. Reproduced first: the strings
+  `"false"`, `"no"` and `"0"` were truthy, so the skill and tool relevance filters admitted the very
+  messages their scorer had rejected; the scorer parser tried only the first `{`, so a brace in
+  surrounding prose discarded a valid reply; on the tool path a non-string `correct_tool` hit an
+  unguarded `.strip()` and a non-string reply was parsed outside the scorer's exception boundary —
+  either one aborted the whole mining run; the skill error rate divided by every candidate even
+  after an early stop. On the generation side, a greedy first-opener-to-last-closer regex rejected
+  valid output whenever the prose held a bracket, a `test_cases` wrapper and a single `null` item
+  each failed the whole list, and tool buckets crashed on `"tasks": null` and on items missing
+  `task` — each after the run's single expensive generation call.
+  One scanner, `_iter_top_level`, now yields the top-level JSON values in a reply via
+  `raw_decode`, resuming past each decoded value so a nested decoy is never mistaken for the
+  payload, and capped at 256 decode attempts so a long malformed reply stays cheap (uncapped, a
+  200 000-brace reply took 11 s; a valid payload behind more failed openers than the cap is given
+  up on, a documented trade-off). The list and object extractors keep their "Could not parse" and
+  "shape" errors but scan past a container of the wrong contents. `parse_scoring_json` returns the
+  one top-level object carrying `"relevant"`, `None` when several do, and `None` for non-string
+  input. The `relevant` flag is read strictly — a boolean or the strings `"true"`/`"false"`, with
+  anything else, including a missing key, counted as malformed — and before any other field, so a
+  bare `{"relevant": false}` stays a legitimate rejection. Required fields must be non-empty strings
+  (malformed replies are counted as `errors` / `judge_error`; an empty rubric string stays an
+  uncounted drop, as before); wrong-typed optional fields fall back to their defaults, as garbage
+  confidence already did. Generation skips non-object items and unusable rows with a logged count,
+  still raising "shape" when a non-empty list has nothing usable; the generator unwraps only its own
+  `test_cases` key and tool buckets take only the object carrying `"tasks"`, on the retry reply too.
+  No new drop key and no new dependency.
+  82 tests, every one of the eight defects red before its fix. Mutation-checked: scanning inside
+  decoded values, dropping the ambiguity rule, removing the attempt cap, reading the flag by
+  truthiness on either path, dropping the rubric or `correct_tool` type checks, the old error-rate
+  denominator, rejecting the whole list, removing the wrapper unwrap, dropping the `"tasks"` key
+  requirement and skipping validation on the retry reply each fail at least one test. No existing
+  test line changed; full non-slow suite green (2037 passed), ruff clean.
+  Residuals: the memory-guidance row parser (new open row — it needs row-schema validation, not
+  just the scanner); the single-tool bucket branch returning an empty bucket without the
+  combined-empty error; no retry when the one generation call can't be parsed; and the pre-existing
+  import of `evolution.tools` inside core's `_filter_trivial_tasks`.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -713,7 +750,8 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #184 (+ #147, #209) | **Reject a skill candidate identical to the baseline** before any gate scores it | An unchanged body has zero growth, so the synthetic gate reduces to `mean >= 0` / non-inferiority, which a zero delta passes; the behavioral gate decides only in `weak_signal`. Reproduced: verbatim, whitespace-padded and frontmatter-mimicking copies each recorded `deploy`. Reverses the 2026-07-06 #147 skip. | `evolution/skills/evolve_skill.py` (post-GEPA, before `validate_static`) | **DONE** — `_is_unchanged_candidate` compares the reassembled deploy file with the baseline put through the same reassembly; a match writes `reason: unchanged_candidate` and returns before static checks, holdout scoring and any closed-loop run when no compiled floor exists; with a floor, the unchanged candidate is vetoed at the fallback decision instead so the floor can still deploy — see review log, 2026-11-30 | ✅ |
 | #184 (follow-up) | **Same check for the tools and prompt-section evolvers** | Neither compares the candidate to the baseline; the prompt gate's `decide()` passes on `n_losses == 0`, so an identical section likely deploys after a full closed-loop run. The prompt path needs a decision about the `--compile-floor` fallback when the evolved text is unchanged. | `evolution/tools/evolve_tool.py`, `evolution/prompts/evolve_prompt_section.py` (`evolved_text`) | **DONE** — `quality_gate.text_unchanged` (edge-whitespace equality); the tool path returns early after its static checks; the prompt path returns early when no floor exists and otherwise vetoes the section at the floor fallback; shared `--apply`/`--patch` notices — see review log, 2026-11-30 | ✅ |
 | #211 | **Group-aware split for mined data** — whole sessions go to one split | Mined turns from one conversation land in train and holdout (simulated: 8/12 sessions straddled the boundary); inflates holdout and narrows the bootstrap interval. Both skill and tool mining paths. | `evolution/core/dataset_builder.py` (`EvalExample`, `split_examples`), `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — `split_group` set by both miners via `mined_split_group`; `split_examples` assigns whole groups by cumulative rows (ungrouped splits proved unchanged); `dataset.split_groups` + a few-sessions warning; residuals (a)–(f) recorded — see review log, 2026-11-30 | ✅ |
-| #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **REBUILD** | open |
+| #206 (+ #205) | **Relevance-scoring and test-case JSON hardening** | String `"false"` admitted as relevant; a stray `{` discards valid JSON; non-string `correct_tool` crashes tool mining; greedy `[…]` match, `test_cases` wrapper and one `null` item each abort synthetic generation after its expensive call. | `evolution/core/external_importers.py` (`parse_scoring_json`, `_validate_eval_example`), `evolution/tools/session_mining.py`, `evolution/core/dataset_builder.py` (`_extract_json`) | **DONE** — one bounded top-level `raw_decode` scanner behind the extractors and `parse_scoring_json`; strict `relevant` flag read first on both scorer paths; required fields must be non-empty strings (malformed → counted), optional fields default; generation skips bad items and rows with a logged count and unwraps only its own key — see review log, 2026-12-01 | ✅ |
+| #206 (follow-up) | **Memory-guidance row parser** — scan + row-schema validation | `_parse_memory_task_row` still uses a greedy brace regex, and accepts rows whose fields later fail in `Task` (e.g. `expected_tools: 123`). Half-fixing the extraction without the schema would mislead. | `evolution/core/dataset_builder.py` (`_parse_memory_task_row`, `build_memory_guidance_dataset`) | **REBUILD** | open |
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **REBUILD (diagnostic only)** | open |
 | #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **REBUILD — pilot first** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
