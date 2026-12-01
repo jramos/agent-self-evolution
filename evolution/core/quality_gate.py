@@ -116,6 +116,18 @@ def _check_cl_primary_gate(
 FloorFallbackChoice = Literal["evolved", "floor", "reject"]
 
 
+def text_unchanged(baseline: str, evolved: str) -> bool:
+    """Whether a candidate differs from the baseline only by leading or
+    trailing whitespace.
+
+    The deployed bytes may still differ — a description or prompt constant
+    with a trailing newline is a distinct string — but an edit that touches
+    nothing else carries no signal, so such a candidate is declined rather
+    than scored and shipped as a change.
+    """
+    return evolved.strip() == baseline.strip()
+
+
 def print_skipped_output_notices(
     reason: str, *, apply_in_place: bool, emit_patch: bool = False,
 ) -> None:

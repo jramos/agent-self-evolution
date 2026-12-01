@@ -8,6 +8,8 @@ still covered by tests/skills/test_evolve_skill_validation_flow.py.
 import json
 from pathlib import Path
 
+import pytest
+
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.quality_gate import (
@@ -153,6 +155,22 @@ class TestBackCompatAliases:
         assert evolve_skill._QUALITY_GATE_PRESETS is QUALITY_GATE_PRESETS
         assert evolve_skill._resolve_proposer_mode is resolve_proposer_mode
         assert evolve_skill._write_gate_decision is write_gate_decision
+
+
+class TestTextUnchanged:
+    @pytest.mark.parametrize(
+        "baseline, evolved, expected",
+        [
+            ("Find things.", "Find things.", True),
+            ("Find things.", "  Find things.\n", True),
+            ("Find things.", "Find  things.", False),
+            ("", "   ", True),
+        ],
+    )
+    def test_only_edge_whitespace_counts_as_unchanged(self, baseline, evolved, expected):
+        from evolution.core.quality_gate import text_unchanged
+
+        assert text_unchanged(baseline, evolved) is expected
 
 
 class TestPrintSkippedOutputNotices:

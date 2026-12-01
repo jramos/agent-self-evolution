@@ -74,6 +74,7 @@ from evolution.core.quality_gate import (
     print_skipped_output_notices,
     resolve_proposer_mode,
     run_benchmark_hook,
+    text_unchanged,
     write_cost_ceiling_abort,
     write_gate_decision,
 )
@@ -898,6 +899,39 @@ def evolve(
                 })
                 console.print(f"  Saved failed variant to {failed_path}")
                 return {"decision": "reject", "reason": "static_constraint_failure"}
+
+            if text_unchanged(baseline_description, evolved_description):
+                console.print(
+                    "[yellow]✗ Optimizer returned the baseline description unchanged — "
+                    "nothing to deploy[/yellow]"
+                )
+                write_gate_decision(output_dir, {
+                    "schema_version": "5",
+                    "decision": "reject",
+                    "reason": "unchanged_candidate",
+                    "decision_signal": "synthetic",
+                    "baseline_chars": len(baseline_description),
+                    "evolved_chars": len(evolved_description),
+                    "val_aggregate_scores": val_aggregate_scores,
+                    "knee_point": knee_payload,
+                    "dataset": _dataset_payload(dataset, dropped_tools=manifest.dropped_tools, sessiondb_drops=sessiondb_drops),
+                    "run_inputs": run_inputs,
+                    "pr_created": disabled_pr_block(),
+                    **tool_payload_fields,
+                })
+                if val_aggregate_scores is not None:
+                    append_search_telemetry(
+                        resolve_ledger_root(output_dir),
+                        artifact=tool_name,
+                        artifact_type="tool",
+                        val_scores=val_aggregate_scores,
+                        best_idx=best_candidate_idx,
+                        decision="reject",
+                    )
+                print_skipped_output_notices(
+                    "unchanged_candidate", apply_in_place=apply, emit_patch=patch,
+                )
+                return {"decision": "reject", "reason": "unchanged_candidate"}
 
             console.print(
                 f"\n[bold]Evaluating on holdout set ({len(dataset.holdout)} examples)[/bold]"
