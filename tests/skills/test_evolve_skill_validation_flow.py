@@ -34,6 +34,7 @@ from evolution.skills.evolve_skill import (
     main as evolve_skill_cli,
 )
 from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDatasetBuilder
+from evolution.core.deletion_report import build_deletion_report
 from evolution.skills.knee_point import CandidatePick
 
 
@@ -279,6 +280,18 @@ class TestGrowthGateDecisionSchema:
         groups = loaded["dataset"]["split_groups"]
         assert set(groups) == {"train", "val", "holdout"}
         assert all(isinstance(v, int) for v in groups.values())
+
+    def test_deletion_report_shape(self, tmp_path: Path):
+        report = build_deletion_report("## Steps\n\n- Run `make check`.\n", "")
+        payload = {"schema_version": "5", "decision": "deploy", "deletion_report": report}
+        loaded = json.loads(_write_gate_decision(tmp_path, payload).read_text())
+        assert loaded["schema_version"] == "5"
+        block = loaded["deletion_report"]
+        assert set(block) == {"headings", "prose", "code"}
+        for kind in block.values():
+            assert set(kind) == {"baseline_total", "not_found"}
+            assert isinstance(kind["baseline_total"], int)
+            assert all(isinstance(item, str) for item in kind["not_found"])
 
 
 class TestRunInputsBlock:

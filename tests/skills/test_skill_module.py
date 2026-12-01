@@ -1,6 +1,13 @@
 """Tests for skill module loading and parsing."""
 
-from evolution.skills.skill_module import SkillModule, load_skill, reassemble_skill
+import pytest
+
+from evolution.skills.skill_module import (
+    SkillModule,
+    load_skill,
+    reassemble_skill,
+    split_frontmatter,
+)
 
 
 SAMPLE_SKILL = """---
@@ -59,6 +66,24 @@ class TestLoadSkill:
         skill = load_skill(skill_file)
 
         assert skill["path"] == skill_file
+
+
+class TestSplitFrontmatter:
+    @pytest.mark.parametrize(
+        "raw",
+        [SAMPLE_SKILL, "# No frontmatter\n\nBody.\n", "---\nonly one marker\n", "  ---\nx: 1\n---\nBody\n"],
+        ids=["with_frontmatter", "without", "single_marker", "leading_space"],
+    )
+    def test_matches_load_skill(self, tmp_path, raw):
+        skill_file = tmp_path / "SKILL.md"
+        skill_file.write_text(raw)
+        skill = load_skill(skill_file)
+        assert split_frontmatter(raw) == (skill["frontmatter"], skill["body"])
+
+    def test_inverts_reassemble_skill(self):
+        frontmatter = "name: demo\ndescription: d"
+        body = "## Steps\n\n1. Do it.\n"
+        assert split_frontmatter(reassemble_skill(frontmatter, body)) == (frontmatter, body.strip())
 
 
 class TestReassembleSkill:

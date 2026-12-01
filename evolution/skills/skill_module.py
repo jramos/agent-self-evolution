@@ -14,6 +14,18 @@ import dspy
 logger = logging.getLogger(__name__)
 
 
+def split_frontmatter(raw: str) -> tuple[str, str]:
+    """Split a SKILL.md text into ``(frontmatter, body)``, both stripped.
+
+    Text without a leading ``---`` block is all body.
+    """
+    if raw.strip().startswith("---"):
+        parts = raw.split("---", 2)
+        if len(parts) >= 3:
+            return parts[1].strip(), parts[2].strip()
+    return "", raw
+
+
 def load_skill(skill_path: Path) -> dict:
     """Load a skill file and parse its frontmatter + body.
 
@@ -28,14 +40,7 @@ def load_skill(skill_path: Path) -> dict:
         }
     """
     raw = skill_path.read_text()
-
-    frontmatter = ""
-    body = raw
-    if raw.strip().startswith("---"):
-        parts = raw.split("---", 2)
-        if len(parts) >= 3:
-            frontmatter = parts[1].strip()
-            body = parts[2].strip()
+    frontmatter, body = split_frontmatter(raw)
 
     name = ""
     description = ""
