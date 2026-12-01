@@ -31,6 +31,7 @@ Tests monkeypatch the session directory via
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -44,6 +45,7 @@ from evolution.core.dataset_builder import (
     split_examples,
 )
 from evolution.core.external_importers import (
+    _relevance_flag,
     contains_secret,
     iter_hermes_sessions,
     parse_scoring_json,
@@ -259,17 +261,31 @@ class ToolRelevanceFilter:
 
         for cand in budget:
             scoring = self._score_one(cand, lm)
-            if scoring is None:
+            relevant = None if scoring is None else _relevance_flag(scoring.get("relevant"))
+            if relevant is None:
                 band_drops["judge_error"] += 1
                 continue
-            if not scoring.get("relevant", False):
+            if not relevant:
                 band_drops["judge_irrelevant"] += 1
                 continue
 
-            correct_tool = (scoring.get("correct_tool") or "").strip()
+            # Checked only after the flag, so a bare {"relevant": false} stays a
+            # legitimate rejection; a claimed relevance with no usable tool name
+            # is a malformed reply.
+            correct_tool = scoring.get("correct_tool")
+            if not isinstance(correct_tool, str) or not correct_tool.strip():
+                band_drops["judge_error"] += 1
+                continue
+            correct_tool = correct_tool.strip()
+            raw_confidence = scoring.get("confidence", 0.0)
             try:
-                confidence = float(scoring.get("confidence", 0.0) or 0.0)
+                confidence = (
+                    0.0 if isinstance(raw_confidence, bool)
+                    else float(raw_confidence or 0.0)
+                )
             except (TypeError, ValueError):
+                confidence = 0.0
+            if not math.isfinite(confidence):
                 confidence = 0.0
 
             invoked = cand["invoked_tool"]
@@ -310,9 +326,9 @@ class ToolRelevanceFilter:
                     invoked_tool=candidate["invoked_tool"],
                     manifest_summary=self._manifest_summary,
                 )
+            return parse_scoring_json(getattr(result, "scoring", None))
         except Exception:
             return None
-        return parse_scoring_json(result.scoring)
 
     def _decide(
         self,
