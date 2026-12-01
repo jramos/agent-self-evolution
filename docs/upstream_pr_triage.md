@@ -738,6 +738,22 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   are all unusable, or the single-tool branch, returning an empty bucket without the combined-empty
   error; no retry when the one generation call can't be parsed; and the pre-existing import of
   `evolution.tools` inside core's `_filter_trivial_tasks`.
+- **2026-11-30** — DSPy pin (keep dspy and gepa bumps out of Dependabot) **done**. Dependabot's
+  `uv` ecosystem supports `versioning-strategy`, and its default widens or raises an upper bound,
+  so it could open the green-CI 3.4/3.5 PR the probe warned about; none had been opened yet. The
+  `uv` entry now ignores dspy `>=3.3.dev0` (the exact complement of `<3.3`, covering the `3.3.0b1`
+  pre-release; in-pin 3.2.x patches still arrive) and every gepa update. A first draft scoped the
+  dspy rule with `update-types`; review showed dependabot-core skips `update-types` for
+  security-only updates, so a security PR could still cross the pin, while an explicit `versions`
+  range holds on both paths. Checked via the API on this date: Dependabot alerts and automated
+  security updates are both disabled on the fork, so no security PR can open today either way.
+  PyPI shows dspy 3.2.x pins `gepa[dspy]==0.0.27`, 3.3.1–3.4.1 pin `==0.1.4` and 3.5.0 requires
+  `gepa>=0.1.4,<0.2`, so the gepa override retires with the dspy bump, not before; the stale "swap
+  gepa to PyPI when 0.1.2 ships" statements in `docs/dependencies.md` and `pyproject.toml` were
+  corrected. `docs/dependencies.md` now records the breakages and a migration checklist, and
+  `tests/test_repo_config.py` pins both rules and checks the ignored floor against the upper bound
+  of every dspy requirement in `pyproject.toml` (11 mutations behave as expected). The migration
+  itself is a new open row.
 
 ## Action items (open)
 
@@ -768,7 +784,8 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **REBUILD (diagnostic only)** | open |
 | #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **REBUILD — pilot first** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
-| — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **REBUILD (tiny now; migration later)** | open |
+| — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot ignores dspy from 3.3 and every gepa update; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
+| — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
 | #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **REBUILD** — dedup before the split | open |
 | #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **INVESTIGATE** — a gate-semantics change; needs group ids past the split | open |
 
