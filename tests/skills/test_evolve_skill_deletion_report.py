@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from evolution.core.deletion_report import build_deletion_report
+from evolution.core.pr_automation import PRResult
 from evolution.skills.skill_module import split_frontmatter
 from tests.skills.test_evolve_skill_cl_aware_gate import (
     _SKILL_FRONTMATTER,
@@ -222,6 +223,51 @@ class TestEarlyReturnsCarryNoReport:
         if reason is not None:
             assert payload["reason"] == reason
         assert "deletion_report" not in payload
+
+
+class TestReviewerSurfaces:
+    def test_dossier_carries_the_section(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        # The harness's fake GEPA details have no parents, so build_lineage
+        # would return None and no dossier would be written.
+        lineage = {
+            "deployed_idx": 1, "best_idx": 1, "n_candidates": 2,
+            "seed_text": _RICH_BODY, "live_baseline_text": _RICH_BODY, "selection": {},
+            "candidates": [
+                {"idx": 0, "parents": None, "val_aggregate": 0.5, "text": _RICH_BODY},
+                {"idx": 1, "parents": [0], "val_aggregate": 0.6, "text": _GUTTED_BODY},
+            ],
+        }
+        monkeypatch.chdir(tmp_path)
+        with patch("evolution.skills.evolve_skill.build_lineage", return_value=lineage):
+            _run_healthy(rich_skill_dir, _GUTTED_BODY)
+
+        dossier = (_latest_run_dir(tmp_path) / "dossier.md").read_text()
+        assert "## Content not found in the candidate" in dossier
+        assert "make deploy" in dossier
+
+    def test_pr_automation_receives_the_report(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        with patch(
+            "evolution.skills.evolve_skill.create_pr",
+            return_value=PRResult(status="skipped", reason="test"),
+        ) as create_pr:
+            with _patch_stack(
+                sat_report=_healthy_report(),
+                fake_cache=MagicMock(),
+                evolved_body=_GUTTED_BODY,
+                holdout_evolved_mean=0.5,
+            ), patch(
+                "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+                return_value=(0.5, [0.5] * 10),
+            ):
+                _run_evolve(skill_dir=rich_skill_dir, extra_kwargs={"create_pr_flag": True})
+
+        sent = create_pr.call_args.kwargs["gate_decision"]
+        assert sent["deletion_report"]["headings"]["not_found"] == ["Lessons"]
 
 
 class TestConsoleLine:

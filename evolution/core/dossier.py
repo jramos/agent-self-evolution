@@ -15,6 +15,8 @@ from __future__ import annotations
 import difflib
 from typing import Any, Optional
 
+from evolution.core.deletion_report import render_section
+
 
 def _unified_diff(before: str, after: str, *, fromfile: str, tofile: str) -> str:
     # splitlines() (no keepends) + lineterm="" so each emitted row is its own
@@ -59,8 +61,14 @@ def _chain_to_root(by_idx: dict[int, dict[str, Any]], start: int) -> tuple[list[
     return path, merges
 
 
-def render_dossier(lineage: dict[str, Any]) -> str:
-    """Render the dossier markdown from a lineage record (see lineage.py)."""
+def render_dossier(
+    lineage: dict[str, Any], deletion_report: dict[str, Any] | None = None
+) -> str:
+    """Render the dossier markdown from a lineage record (see lineage.py).
+
+    ``deletion_report`` (from ``deletion_report.build_deletion_report``) adds
+    an uncapped list of baseline content the shipped artifact no longer has.
+    """
     by_idx = _record_by_idx(lineage)
     deployed_idx = lineage["deployed_idx"]
     best_idx = lineage["best_idx"]
@@ -114,13 +122,22 @@ def render_dossier(lineage: dict[str, Any]) -> str:
     lines.append(body if body else "(no textual change)")
     lines.append("```")
     lines.append("")
+    if deletion_report is not None:
+        section = render_section(deletion_report, heading="## Content not found in the candidate")
+        if section:
+            lines += section + [
+                "",
+                "_A lexical comparison against the live baseline body; it does not "
+                "affect the decision._",
+                "",
+            ]
     lines.append("_Shows what changed and how the candidate was selected. It does "
                  "not claim which individual change caused which behavior._")
     return "\n".join(lines) + "\n"
 
 
-def write_dossier(output_dir, lineage: dict[str, Any]):
+def write_dossier(output_dir, lineage: dict[str, Any], deletion_report: dict[str, Any] | None = None):
     from pathlib import Path
     path = Path(output_dir) / "dossier.md"
-    path.write_text(render_dossier(lineage), encoding="utf-8")
+    path.write_text(render_dossier(lineage, deletion_report), encoding="utf-8")
     return path
