@@ -49,8 +49,8 @@ ArtifactWriter = Callable[[str, Path], None]
 
 The cache calls this with ``(baseline_or_candidate_text, target_path)``
 before each validator run. The default writes a single-tool MCP manifest
-JSON (the tool-side shape); skill-side passes a writer that drops raw
-text directly into the path.
+JSON (the tool-side shape); the skill evolver passes a writer that
+installs the whole SKILL.md (frontmatter plus the candidate body).
 """
 
 logger = logging.getLogger(__name__)
@@ -386,9 +386,9 @@ def _make_default_tool_writer(tool_name: str) -> ArtifactWriter:
 
 
 def write_text_artifact(candidate_text: str, path: Path) -> None:
-    """``artifact_writer`` for skill-side closed-loop: drop raw text into the path.
+    """``artifact_writer`` that drops text into the path unchanged.
 
-    The skill installer reads the whole file as the candidate SKILL.md
-    body, so no envelope is needed.
+    For callers whose text is already the complete artifact (e.g. a whole
+    SKILL.md); no envelope is added.
     """
     path.write_text(candidate_text)

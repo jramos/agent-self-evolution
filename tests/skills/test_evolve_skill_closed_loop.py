@@ -142,6 +142,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=None,
             saturation_threshold=0.95,
             min_iters=3,
@@ -156,15 +157,18 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="baseline body text",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
             window_size=8,
         )
         assert cache is not None
-        # Baseline written as raw text via write_text_artifact (no JSON envelope).
+        # Baseline written as the whole SKILL.md deploy would write (no JSON envelope).
+        from evolution.skills.skill_module import reassemble_skill
+
         baseline_text = cache._baseline_path.read_text()
-        assert baseline_text == "baseline body text"
+        assert baseline_text == reassemble_skill("name: systematic_debugging", "baseline body text")
         # Suffix is .md for skill artifacts (not the default .json).
         assert cache._baseline_path.suffix == ".md"
 
@@ -179,6 +183,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -197,6 +202,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -213,6 +219,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -227,6 +234,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -240,6 +248,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -255,6 +264,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -271,6 +281,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -290,6 +301,7 @@ class TestMaybeBuildClosedLoopCacheSkill:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -343,6 +355,7 @@ class TestShouldUseClPrimary:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -357,6 +370,7 @@ class TestShouldUseClPrimary:
             skill_name="systematic_debugging",
             skill_path=fake_skill_path,
             baseline_skill_body="body",
+            frontmatter="name: systematic_debugging",
             suite_path=_SUITE_FIXTURE,
             saturation_threshold=0.95,
             min_iters=3,
@@ -369,3 +383,135 @@ class TestShouldUseClPrimary:
         assert target.is_file()
         # The user's original SKILL.md is untouched.
         assert "Weak baseline" in fake_skill_path.read_text()
+
+
+_FM = "name: systematic_debugging"
+
+
+class _RecordingRunner:
+    """Reads the staged SKILL.md while each task runs — after validate()
+    returns, the validator has already restored the staged copy."""
+
+    def __init__(self, *args, **kwargs):
+        self.seen: list[str] = []
+
+    def run(self, ctx):
+        from evolution.validation.agent_runner import AgentRunResult
+
+        staged = Path(ctx.skills_src) / "systematic_debugging" / "SKILL.md"
+        self.seen.append(staged.read_text())
+        return AgentRunResult(tool_calls_seq=["x"], final_text_tail="", duration_seconds=0.0)
+
+
+@pytest.fixture
+def one_task_suite(tmp_path) -> Path:
+    import json
+
+    path = tmp_path / "one_task.jsonl"
+    path.write_text(json.dumps({"task_id": "t1", "user_message": "go", "expected_tools": ["x"]}) + "\n")
+    return path
+
+
+def _cache_with_recorder(skill_path: Path, suite: Path, frontmatter: str = _FM, **kwargs):
+    runner = _RecordingRunner()
+    with patch("evolution.validation.hermes_runner.HermesAgentRunner", return_value=runner):
+        cache = _maybe_build_closed_loop_cache_skill(
+            skill_name="systematic_debugging",
+            skill_path=skill_path,
+            baseline_skill_body="baseline body text",
+            frontmatter=frontmatter,
+            suite_path=suite,
+            saturation_threshold=0.95,
+            min_iters=3,
+            window_size=8,
+            **kwargs,
+        )
+    return cache, runner
+
+
+class TestWholeFileDelivery:
+    def test_force_run_installs_whole_files_for_both_arms(self, fake_skill_path, one_task_suite):
+        from evolution.skills.skill_module import reassemble_skill
+
+        cache, runner = _cache_with_recorder(fake_skill_path, one_task_suite)
+        cache.force_run("candidate body")
+        assert runner.seen == [
+            reassemble_skill(_FM, "baseline body text"),
+            reassemble_skill(_FM, "candidate body"),
+        ]
+
+    def test_get_or_run_installs_whole_files(self, fake_skill_path, one_task_suite):
+        from evolution.skills.skill_module import reassemble_skill
+
+        cache, runner = _cache_with_recorder(fake_skill_path, one_task_suite, gate_mode="always")
+        assert cache.get_or_run("candidate body") is not None
+        assert runner.seen[-1] == reassemble_skill(_FM, "candidate body")
+
+    def test_a_mimicked_frontmatter_installs_as_deploy_would_write_it(self, fake_skill_path, one_task_suite):
+        from evolution.skills.skill_module import reassemble_skill
+
+        cache, runner = _cache_with_recorder(fake_skill_path, one_task_suite)
+        mimic = "---\nname: fake\n---\n\nreal body"
+        cache.force_run(mimic)
+        assert runner.seen[-1] == reassemble_skill(_FM, mimic)
+        assert runner.seen[-1].count("---\n") == 2
+
+    def test_the_floor_probe_text_carries_the_frontmatter(self, fake_skill_path, one_task_suite):
+        from evolution.skills.skill_module import reassemble_skill
+
+        cache, runner = _cache_with_recorder(fake_skill_path, one_task_suite)
+        floor = "baseline body text\n\nAlways do X."
+        cache.force_run(floor)
+        assert runner.seen[-1] == reassemble_skill(_FM, floor)
+
+    def test_the_staged_copy_is_restored_after_the_run(self, fake_skill_path, one_task_suite):
+        cache, _ = _cache_with_recorder(fake_skill_path, one_task_suite)
+        target = cache._validator.installer.target_path
+        staged_before = target.read_bytes()
+        cache.force_run("candidate body")
+        assert target.read_bytes() == staged_before
+
+    def test_the_cache_key_is_still_the_body(self, fake_skill_path, one_task_suite):
+        cache, _ = _cache_with_recorder(fake_skill_path, one_task_suite)
+        cache.force_run("candidate body")
+        assert cache.is_cached("candidate body")
+
+    def test_the_run_snapshot_wins_over_a_later_edit_of_the_file(self, fake_skill_path, one_task_suite):
+        cache, runner = _cache_with_recorder(fake_skill_path, one_task_suite)
+        fake_skill_path.write_text("---\nname: edited\n---\n\nnew body\n")
+        cache.force_run("candidate body")
+        assert runner.seen[-1].startswith(f"---\n{_FM}\n---\n")
+
+    def test_a_source_without_frontmatter_installs_as_deploy_would(self, fake_skill_path, one_task_suite):
+        from evolution.skills.skill_module import reassemble_skill
+
+        cache, runner = _cache_with_recorder(fake_skill_path, one_task_suite, frontmatter="")
+        cache.force_run("candidate body")
+        assert runner.seen[-1] == reassemble_skill("", "candidate body")
+
+    def test_frontmatter_is_required(self, fake_skill_path):
+        with pytest.raises(TypeError):
+            _maybe_build_closed_loop_cache_skill(  # type: ignore[call-arg]
+                skill_name="systematic_debugging", skill_path=fake_skill_path,
+                baseline_skill_body="b", suite_path=None,
+                saturation_threshold=0.95, min_iters=3, window_size=8,
+            )
+
+    def test_the_claude_plugin_staging_keeps_the_frontmatter(self, fake_skill_path, tmp_path):
+        from evolution.skills.evolve_skill import _skill_artifact_writer
+        from evolution.validation.artifact_installer import SkillFileInstaller
+        from evolution.validation.claude_runner import ClaudeCodeAgentRunner
+
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        installer = SkillFileInstaller(
+            skill_source_path=fake_skill_path, skill_name="systematic_debugging", workdir=workdir,
+        )
+        artifact = tmp_path / "candidate.md"
+        _skill_artifact_writer(_FM)("candidate body", artifact)
+        installer.install(artifact)
+        home = tmp_path / "home"
+        home.mkdir()
+        plugin = ClaudeCodeAgentRunner(require_sandbox=False)._stage_skill_plugin(home, installer.skills_src)
+        staged = (plugin / "skills" / "systematic_debugging" / "SKILL.md").read_text()
+        assert staged.startswith(f"---\n{_FM}\n---\n")

@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import click
 import dspy
@@ -680,11 +680,26 @@ def _run_regression_guard(
     }
 
 
+def _skill_artifact_writer(frontmatter: str) -> Callable[[str, Path], None]:
+    """A cache ``artifact_writer`` that installs the whole SKILL.md.
+
+    The cache keys and GEPA candidates stay as bodies; the staged file gets
+    the run's frontmatter back, exactly as deploy writes it, so the agent
+    discovers and triggers the skill by its real name and description.
+    """
+
+    def write(text: str, path: Path) -> None:
+        path.write_text(reassemble_skill(frontmatter, text))
+
+    return write
+
+
 def _maybe_build_closed_loop_cache_skill(
     *,
     skill_name: str,
     skill_path: Path,
     baseline_skill_body: str,
+    frontmatter: str,
     suite_path: Optional[Path],
     saturation_threshold: float,
     min_iters: int,
@@ -717,10 +732,7 @@ def _maybe_build_closed_loop_cache_skill(
         return None
     import tempfile
 
-    from evolution.core.closed_loop_feedback import (
-        ClosedLoopFeedbackCache,
-        write_text_artifact,
-    )
+    from evolution.core.closed_loop_feedback import ClosedLoopFeedbackCache
     from evolution.validation.task import TaskSuite
 
     validator = _build_closed_loop_validator_skill(
@@ -743,7 +755,7 @@ def _maybe_build_closed_loop_cache_skill(
         min_iters=min_iters,
         window_size=window_size,
         gate_mode=gate_mode,
-        artifact_writer=write_text_artifact,
+        artifact_writer=_skill_artifact_writer(frontmatter),
         artifact_suffix=".md",
     )
 
@@ -1151,6 +1163,7 @@ def evolve(
                 skill_name=skill_name,
                 skill_path=skill_path,
                 baseline_skill_body=skill["body"],
+                frontmatter=skill["frontmatter"],
                 suite_path=closed_loop_suite_path,
                 saturation_threshold=closed_loop_saturation_threshold,
                 min_iters=closed_loop_min_iters,
@@ -1174,6 +1187,7 @@ def evolve(
                     skill_name=skill_name,
                     skill_path=skill_path,
                     baseline_skill_body=skill["body"],
+                    frontmatter=skill["frontmatter"],
                     suite_path=closed_loop_suite_path,
                     saturation_threshold=closed_loop_saturation_threshold,
                     min_iters=closed_loop_min_iters,
@@ -1562,10 +1576,9 @@ def evolve(
                 # the search-phase draw that selected this winner (winner's curse).
                 evolved_cl_was_cached = closed_loop_cache.is_cached(evolved_body)
                 try:
-                    # force_run takes the BODY (no YAML frontmatter); the cache
-                    # key was set up with skill["body"] during preflight, so we
-                    # must match that to avoid silently double-spending on the
-                    # evolved eval.
+                    # Bodies are the cache key (the preflight keyed the baseline
+                    # by skill["body"]), so pass the body to avoid double-spending;
+                    # the cache's writer installs it as the whole SKILL.md.
                     evolved_cl_report = closed_loop_cache.force_run(evolved_body)
                 except Exception as exc:  # ValidatorError or downstream
                     cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before

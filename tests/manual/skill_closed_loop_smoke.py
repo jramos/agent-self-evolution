@@ -166,6 +166,7 @@ def main() -> int:
         skill_name=SKILL_NAME,
         skill_path=FAKE_SKILL_PATH,
         baseline_skill_body=skill["body"],
+        frontmatter=skill["frontmatter"],
         suite_path=suite_path,
         saturation_threshold=0.95,
         min_iters=1,
