@@ -725,8 +725,9 @@ def _maybe_build_closed_loop_cache_skill(
         sandboxed Claude Code `claude -p` with the candidate skill delivered as
         a plugin). Only the runner is backend-specific; the installer, validator,
         and feedback cache are shared.
-      - ClosedLoopFeedbackCache wired with write_text_artifact (skill bodies
-        are raw text, not MCP manifests) and .md suffix
+      - ClosedLoopFeedbackCache wired with _skill_artifact_writer(frontmatter),
+        which installs reassemble_skill(frontmatter, body) (bodies stay the
+        cache key), and .md suffix
     """
     if suite_path is None:
         return None
@@ -866,6 +867,9 @@ def evolve(
             "regression_guard requires closed_loop_suite_path: the guard re-runs "
             "that suite's tasks on the candidate."
         )
+    # Skill closed-loop installs are whole SKILL.md files; recorded so these runs
+    # can be told apart from earlier body-only ones.
+    closed_loop_artifact_format = "whole_file" if closed_loop_suite_path is not None else None
 
     preset = QUALITY_GATE_PRESETS[quality_gate]
     if quality_gate == "off":
@@ -1274,6 +1278,7 @@ def evolve(
                             record_saturation_telemetry(
                                 output_dir, sat_report, artifact=skill_name,
                                 artifact_type="skill", proceeded=False,
+                                closed_loop_artifact_format=closed_loop_artifact_format,
                                 abort_reason="non_interactive_deny",
                             )
                             sys.exit(3)
@@ -1282,6 +1287,7 @@ def evolve(
                             record_saturation_telemetry(
                                 output_dir, sat_report, artifact=skill_name,
                                 artifact_type="skill", proceeded=False,
+                                closed_loop_artifact_format=closed_loop_artifact_format,
                                 abort_reason="user_decline",
                             )
                             sys.exit(0)
@@ -1302,6 +1308,7 @@ def evolve(
                 record_saturation_telemetry(
                     output_dir, sat_report, artifact=skill_name,
                     artifact_type="skill", proceeded=True,
+                    closed_loop_artifact_format=closed_loop_artifact_format,
                 )
 
             console.print(f"\n[bold cyan]Running GEPA optimization (budget={gepa_budget})...[/bold cyan]\n")
@@ -1436,7 +1443,7 @@ def evolve(
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
-                        closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
+                        closed_loop_artifact_format=closed_loop_artifact_format,
                     ),
                     "pr_created": disabled_pr_block(),
                 })
@@ -1490,7 +1497,7 @@ def evolve(
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
-                        closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
+                        closed_loop_artifact_format=closed_loop_artifact_format,
                     ),
                 })
                 console.print(f"  Saved failed variant to {failed_path}")
@@ -1534,7 +1541,7 @@ def evolve(
                 gepa_acceptance=config.gepa_acceptance,
                 create_pr=create_pr_flag,
                 regression_guard_reps=regression_guard_reps if regression_guard else None,
-                closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
+                closed_loop_artifact_format=closed_loop_artifact_format,
             )
 
             use_cl_primary = _should_use_cl_primary(
@@ -2267,7 +2274,7 @@ def evolve(
                     gepa_acceptance=config.gepa_acceptance,
                     create_pr=create_pr_flag,
                     regression_guard_reps=regression_guard_reps if regression_guard else None,
-                    closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
+                    closed_loop_artifact_format=closed_loop_artifact_format,
                 ),
                 schema_version="5",
             )

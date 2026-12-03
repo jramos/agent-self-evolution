@@ -808,15 +808,17 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   closed-loop runs measure a degraded trigger. That gets its own row, to be fixed before the pilot.
   This entry also repairs two action rows that a row deletion in the previous entry's PR had fused
   onto one line.
-- **2026-12-03** — skill closed-loop installs (the #202 follow-up) **fixed**. Every skill
-  closed-loop path passed the skill *body* to the cache's writer, and the installer copied it over the
+- **2026-12-03** — skill closed-loop installs (the #202 follow-up) **fixed**. Every cache-backed
+  skill closed-loop path passed the skill *body* to the cache's writer (the regression guard already
+  wrote whole files), and the installer copied it over the
   staged SKILL.md, so the agent saw a skill with no frontmatter. Claude Code then named it after its
   directory and took its description from the first body line. Affected: the saturation band, GEPA's
   behavioural signal, the closed-loop deploy gate and the compiled-floor probe; all measured a degraded
   trigger. The cache now gets a writer that installs `reassemble_skill(frontmatter, text)`, the deploy
   form, with the frontmatter `load_skill` parsed once. It is a required builder argument and never
   re-read from disk. Bodies stay the cache key, so GEPA, caching and reflection are unchanged.
-  `run_inputs.closed_loop_artifact_format: "whole_file"` marks runs after the fix; skill closed-loop
+  `closed_loop_artifact_format: "whole_file"` marks runs after the fix, in `run_inputs` and on the
+  saturation-ledger row (which aborted pre-flights write without any decision file); skill closed-loop
   numbers without it are not directly comparable. A ~$3 before/after canary was skipped by owner
   decision: the fix aligns measurement with what ships whatever it would show, and the pilot exercises
   whole files. A pre-existing parser quirk (a quoted `---` in YAML) gets its own row.

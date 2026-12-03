@@ -473,6 +473,117 @@ class TestArtifactFormatProvenance:
         assert "closed_loop_artifact_format" not in payload["run_inputs"]
 
 
+class TestEvolveWiresTheRunFrontmatter:
+    """The harness fakes the cache builder, so assert what evolve() passes it:
+    a wrong frontmatter here would install the wrong file on every arm."""
+
+    _FRONTMATTER = "name: demo-skill\ndescription: a test skill"
+
+    def _recorder(self, cache):
+        calls: list[dict] = []
+
+        def build(**kwargs):
+            calls.append(kwargs)
+            return cache if kwargs.get("suite_path") is not None else None
+
+        return calls, build
+
+    def test_the_cache_gets_the_run_frontmatter(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _healthy_report,
+            _patch_stack,
+            _run_evolve,
+        )
+
+        skills_root = tmp_path / "skills"
+        (skills_root / "demo-skill").mkdir(parents=True)
+        (skills_root / "demo-skill" / "SKILL.md").write_text(
+            f"---\n{self._FRONTMATTER}\n---\n\nDo X.\n"
+        )
+        monkeypatch.chdir(tmp_path)
+        calls, build = self._recorder(MagicMock())
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body="Do X well.",
+            holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(0.5, [0.5] * 10),
+        ), patch(
+            "evolution.skills.evolve_skill._maybe_build_closed_loop_cache_skill", side_effect=build,
+        ):
+            _run_evolve(skill_dir=skills_root)
+
+        assert calls and all(c["frontmatter"] == self._FRONTMATTER for c in calls)
+        assert all(c["baseline_skill_body"] == "Do X." for c in calls)
+
+    def test_both_compile_floor_caches_share_the_snapshot(self, tmp_path, monkeypatch):
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _fake_validation_report,
+            _patch_stack,
+            _run_evolve,
+        )
+        from tests.skills.test_evolve_skill_unchanged_candidate import (
+            _compiled_floor,
+            _floor_report,
+        )
+        from unittest.mock import MagicMock
+
+        skills_root = tmp_path / "skills"
+        (skills_root / "demo-skill").mkdir(parents=True)
+        (skills_root / "demo-skill" / "SKILL.md").write_text(
+            f"---\n{self._FRONTMATTER}\n---\n\nDo X.\n"
+        )
+        monkeypatch.chdir(tmp_path)
+        cache = MagicMock()
+        cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True] * 5 + [False] * 2,
+            evolved_pass=[True] * 5 + [False] * 2,
+        )
+        calls, build = self._recorder(cache)
+        with _patch_stack(
+            sat_report=_floor_report([1.0] * 7), fake_cache=cache, evolved_body="Do X well.",
+        ), _compiled_floor(), patch(
+            "evolution.skills.evolve_skill._maybe_build_closed_loop_cache_skill", side_effect=build,
+        ):
+            _run_evolve(skill_dir=skills_root, extra_kwargs={"compile_floor": True})
+
+        assert len(calls) == 2
+        assert all(c["frontmatter"] == self._FRONTMATTER for c in calls)
+
+
+class TestSaturationLedgerFormat:
+    def test_skill_runs_with_a_suite_mark_the_ledger_row(self, tmp_path, monkeypatch):
+        import json
+        from unittest.mock import MagicMock
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _healthy_report,
+            _patch_stack,
+            _run_evolve,
+        )
+
+        skills_root = tmp_path / "skills"
+        (skills_root / "demo-skill").mkdir(parents=True)
+        (skills_root / "demo-skill" / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
+        )
+        monkeypatch.chdir(tmp_path)
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body="Do X well.",
+            holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(0.5, [0.5] * 10),
+        ):
+            _run_evolve(skill_dir=skills_root)
+
+        rows = [json.loads(line) for line in
+                (tmp_path / "output" / "saturation_ledger.jsonl").read_text().splitlines()]
+        assert rows[-1]["closed_loop_artifact_format"] == "whole_file"
+
+
 class TestWholeFileDelivery:
     def test_force_run_installs_whole_files_for_both_arms(self, fake_skill_path, one_task_suite):
         from evolution.skills.skill_module import reassemble_skill

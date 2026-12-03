@@ -576,7 +576,7 @@ Present only when the flag is set, on every growth-quality-gate outcome. It is `
 
 ### `run_inputs.closed_loop_artifact_format` (skill path)
 
-`"whole_file"` on every written decision of a skill run given `--closed-loop-during-evolution`. It means the closed-loop validator installed `reassemble_skill(frontmatter, body)`, the same file deploy writes, for every baseline, candidate and floor probe. Runs without the field predate that change. They installed the body alone, so Claude Code fell back to the directory name and first body line as the skill's description, and their saturation bands, closed-loop pass rates and gate verdicts are not directly comparable with `"whole_file"` runs. The field is absent on runs without a suite and on the tool path.
+`"whole_file"` on every written decision of a skill run given `--closed-loop-during-evolution`. It means the closed-loop validator installed `reassemble_skill(frontmatter, body)`, the same file deploy writes, for every baseline, candidate and floor probe. Runs without the field predate that change. They installed the body alone, so Claude Code fell back to the directory name and first body line as the skill's description, and their saturation bands, closed-loop pass rates and gate verdicts are not directly comparable with `"whole_file"` runs. The field is absent on runs without a suite and on the tool path. The saturation ledger (`saturation_ledger.jsonl`) carries the same `closed_loop_artifact_format` on each skill row. Rows for aborted pre-flights have no `gate_decision.json` to join to, so the ledger marks them itself. Tool rows record `null`.
 
 ### `deletion_report` block (skill path)
 
