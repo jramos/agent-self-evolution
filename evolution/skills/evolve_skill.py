@@ -1436,6 +1436,7 @@ def evolve(
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
+                        closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
                     ),
                     "pr_created": disabled_pr_block(),
                 })
@@ -1489,6 +1490,7 @@ def evolve(
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
+                        closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
                     ),
                 })
                 console.print(f"  Saved failed variant to {failed_path}")
@@ -1532,6 +1534,7 @@ def evolve(
                 gepa_acceptance=config.gepa_acceptance,
                 create_pr=create_pr_flag,
                 regression_guard_reps=regression_guard_reps if regression_guard else None,
+                closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
             )
 
             use_cl_primary = _should_use_cl_primary(
@@ -2264,6 +2267,7 @@ def evolve(
                     gepa_acceptance=config.gepa_acceptance,
                     create_pr=create_pr_flag,
                     regression_guard_reps=regression_guard_reps if regression_guard else None,
+                    closed_loop_artifact_format="whole_file" if closed_loop_suite_path is not None else None,
                 ),
                 schema_version="5",
             )

@@ -429,6 +429,50 @@ def _cache_with_recorder(skill_path: Path, suite: Path, frontmatter: str = _FM, 
     return cache, runner
 
 
+class TestArtifactFormatProvenance:
+    """run_inputs marks skill runs whose closed-loop installs are whole files,
+    so they can be told apart from earlier body-only runs."""
+
+    def _run(self, tmp_path, monkeypatch, evolved_body, suite):
+        from unittest.mock import MagicMock
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _healthy_report,
+            _latest_gate_decision,
+            _patch_stack,
+            _run_evolve,
+        )
+
+        skills_root = tmp_path / "skills"
+        (skills_root / "demo-skill").mkdir(parents=True)
+        (skills_root / "demo-skill" / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
+        )
+        monkeypatch.chdir(tmp_path)
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body=evolved_body,
+            holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(0.5, [0.5] * 10),
+        ):
+            _run_evolve(skill_dir=skills_root, extra_kwargs={"closed_loop_suite_path": suite})
+        return _latest_gate_decision(tmp_path)
+
+    def test_recorded_on_the_main_path(self, tmp_path, monkeypatch):
+        payload = self._run(tmp_path, monkeypatch, "Do X carefully.", Path("/fake/suite.jsonl"))
+        assert payload["run_inputs"]["closed_loop_artifact_format"] == "whole_file"
+
+    def test_recorded_on_an_early_reject(self, tmp_path, monkeypatch):
+        payload = self._run(tmp_path, monkeypatch, "Do X.", Path("/fake/suite.jsonl"))
+        assert payload["reason"] == "unchanged_candidate"
+        assert payload["run_inputs"]["closed_loop_artifact_format"] == "whole_file"
+
+    def test_absent_without_a_suite(self, tmp_path, monkeypatch):
+        payload = self._run(tmp_path, monkeypatch, "Do X carefully.", None)
+        assert "closed_loop_artifact_format" not in payload["run_inputs"]
+
+
 class TestWholeFileDelivery:
     def test_force_run_installs_whole_files_for_both_arms(self, fake_skill_path, one_task_suite):
         from evolution.skills.skill_module import reassemble_skill

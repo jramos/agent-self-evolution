@@ -119,3 +119,20 @@ class TestBuildRunInputs:
         )
         assert "enable_confusable_bucket" in result
         assert result["enable_confusable_bucket"] is True
+
+
+class TestClosedLoopArtifactFormat:
+    def _build(self, **kwargs):
+        return build_run_inputs(
+            config=_fake_config(), iterations=1, optimizer_model="m",
+            quality_gate_preset="default", eval_source="synthetic",
+            gepa_acceptance="improvement_or_equal", create_pr=False, **kwargs,
+        )
+
+    def test_recorded_when_given(self):
+        assert self._build(closed_loop_artifact_format="whole_file")[
+            "closed_loop_artifact_format"
+        ] == "whole_file"
+
+    def test_absent_by_default(self):
+        assert "closed_loop_artifact_format" not in self._build()

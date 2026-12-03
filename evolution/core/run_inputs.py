@@ -24,6 +24,7 @@ def build_run_inputs(
     fitness_profile: Optional[str] = None,
     enable_confusable_bucket: Optional[bool] = None,
     regression_guard_reps: Optional[int] = None,
+    closed_loop_artifact_format: Optional[str] = None,
 ) -> dict[str, Any]:
     run_inputs: dict[str, Any] = {
         "seed": config.seed,
@@ -50,4 +51,6 @@ def build_run_inputs(
     if regression_guard_reps is not None:
         run_inputs["regression_guard"] = True
         run_inputs["regression_guard_reps"] = regression_guard_reps
+    if closed_loop_artifact_format is not None:
+        run_inputs["closed_loop_artifact_format"] = closed_loop_artifact_format
     return run_inputs
