@@ -574,6 +574,10 @@ Present only when the flag is set, on every growth-quality-gate outcome. It is `
 - The candidate is the body of what would ship, so it is the compiled floor when the floor deploys.
 - `run_inputs` gains `regression_guard: true` and `regression_guard_reps` on every outcome while the flag is set.
 
+### `run_inputs.closed_loop_artifact_format` (skill path)
+
+`"whole_file"` on every written decision of a skill run given `--closed-loop-during-evolution`. It means the closed-loop validator installed `reassemble_skill(frontmatter, body)`, the same file deploy writes, for every baseline, candidate and floor probe. Runs without the field predate that change. They installed the body alone, so Claude Code fell back to the directory name and first body line as the skill's description, and their saturation bands, closed-loop pass rates and gate verdicts are not directly comparable with `"whole_file"` runs. The field is absent on runs without a suite and on the tool path.
+
 ### `deletion_report` block (skill path)
 
 What the live baseline body contains that the artifact this run wrote does not. That artifact is `evolved_skill.md` on deploy, or `evolved_FAILED.md` on reject; it is the compiled floor when the floor deployed, or when a floor deploy was rejected afterwards (by the regression guard or the benchmark hook). Like `win_loss`, the deploy/reject logic never reads it. It exists because a shrinking candidate needs no improvement to deploy, so in the `healthy` band the judge's holdout mean is its only deploy evidence.
