@@ -35,6 +35,7 @@ from evolution.skills.evolve_skill import (
 )
 from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDatasetBuilder
 from evolution.core.deletion_report import build_deletion_report
+from evolution.core.regression_guard import evaluate_regression_guard
 from evolution.skills.knee_point import CandidatePick
 
 
@@ -292,6 +293,26 @@ class TestGrowthGateDecisionSchema:
             assert set(kind) == {"baseline_total", "not_found"}
             assert isinstance(kind["baseline_total"], int)
             assert all(isinstance(item, str) for item in kind["not_found"])
+
+    def test_regression_guard_shape(self, tmp_path: Path):
+        block = {
+            "ran": True,
+            **evaluate_regression_guard({"t1": (3, 3)}, {"t1": (0, 3)}, reps=3),
+            "suite_sha256": "abc",
+            "cost_usd": 1.5,
+            "artifact": "evolved",
+        }
+        payload = {"schema_version": "5", "decision": "reject", "reason": "regression_guard",
+                   "regression_guard": block}
+        loaded = json.loads(_write_gate_decision(tmp_path, payload).read_text())
+        assert loaded["schema_version"] == "5"
+        assert set(loaded["regression_guard"]) == {
+            "ran", "reps", "guards", "vetoing", "partial_drops", "inconclusive",
+            "per_task", "suite_sha256", "cost_usd", "artifact",
+        }
+        assert loaded["regression_guard"]["per_task"]["t1"] == {
+            "baseline": [3, 3], "candidate": [0, 3],
+        }
 
 
 class TestRunInputsBlock:

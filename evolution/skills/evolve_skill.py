@@ -66,6 +66,7 @@ from evolution.core.run_inputs import build_run_inputs
 from evolution.core.lineage import LINEAGE_NAME, build_lineage
 from evolution.core.dossier import write_dossier
 from evolution.core.deletion_report import build_deletion_report, console_summary
+from evolution.core.regression_guard import evaluate_regression_guard
 from evolution.core.search_telemetry import (
     append_search_telemetry,
     resolve_ledger_root,
@@ -583,6 +584,102 @@ def _should_use_cl_primary(
     )
 
 
+def _build_closed_loop_validator_skill(
+    *,
+    skill_name: str,
+    skill_path: Path,
+    workdir: Path,
+    agent_backend: str,
+    agent_model: Optional[str],
+    agent_timeout_seconds: Optional[int],
+    reps: int = 1,
+):
+    """A ClosedLoopValidator whose installer stages the skill under ``workdir``.
+
+    Only the runner is backend-specific: Hermes ``hermes -z``, or a sandboxed
+    Claude Code ``claude -p`` with the candidate skill delivered as a plugin.
+    """
+    from evolution.validation.artifact_installer import SkillFileInstaller
+    from evolution.validation.validator import ClosedLoopValidator
+
+    installer = SkillFileInstaller(
+        skill_source_path=skill_path,
+        skill_name=skill_name,
+        workdir=workdir,
+    )
+    if agent_backend == "claude":
+        from evolution.validation.claude_runner import ClaudeCodeAgentRunner
+
+        # ClaudeCodeAgentRunner defaults model="sonnet"; only override when the
+        # caller set one (passing None would clobber the default).
+        claude_kwargs: dict = {}
+        if agent_model:
+            claude_kwargs["model"] = agent_model
+        if agent_timeout_seconds is not None:
+            claude_kwargs["timeout_seconds"] = agent_timeout_seconds
+        runner = ClaudeCodeAgentRunner(**claude_kwargs)
+    else:
+        from evolution.validation.hermes_runner import HermesAgentRunner
+
+        runner_kwargs: dict = {"model": agent_model}
+        if agent_timeout_seconds is not None:
+            runner_kwargs["timeout_seconds"] = agent_timeout_seconds
+        runner = HermesAgentRunner(**runner_kwargs)
+    return ClosedLoopValidator(installer=installer, runner=runner, reps=reps)
+
+
+def _run_regression_guard(
+    *,
+    validator,
+    suite_path: Path,
+    skill_name: str,
+    baseline_text: str,
+    candidate_text: str,
+    reps: int,
+) -> dict[str, Any]:
+    """Run the baseline and candidate SKILL.md files over the full suite and
+    return the guard block (``ran``, the unanimity-rule fields, ``suite_sha256``).
+
+    Both texts are whole files with frontmatter, exactly as they would ship, so
+    the agent discovers and triggers the skill the way it would in production.
+    The suite is read from disk, never the compile-floor holdout split, so
+    every task can act as a guard.
+    """
+    import tempfile
+
+    from evolution.core.closed_loop_feedback import write_text_artifact
+    from evolution.validation.task import TaskSuite
+    from evolution.validation.validator import ValidationInputs
+
+    suite = TaskSuite.from_jsonl(suite_path)
+    with tempfile.TemporaryDirectory(prefix="regression_guard_") as tmp:
+        baseline_path = Path(tmp) / "baseline.md"
+        candidate_path = Path(tmp) / "candidate.md"
+        write_text_artifact(baseline_text, baseline_path)
+        write_text_artifact(candidate_text, candidate_path)
+        report = validator.validate(ValidationInputs(
+            tool_name=skill_name,
+            suite=suite,
+            baseline_artifact=baseline_path,
+            evolved_artifact=candidate_path,
+        ))
+
+    def counts(phase) -> dict[str, tuple[int, int]]:
+        missing = [t.task_id for t in phase.tasks if t.n_passed is None or t.n_scored is None]
+        if missing:
+            raise ValueError(
+                f"regression guard needs per-task rep counts; the validator returned "
+                f"none for {', '.join(missing)}"
+            )
+        return {t.task_id: (t.n_passed, t.n_scored) for t in phase.tasks}
+
+    return {
+        "ran": True,
+        **evaluate_regression_guard(counts(report.baseline), counts(report.evolved), reps=reps),
+        "suite_sha256": suite.sha256,
+    }
+
+
 def _maybe_build_closed_loop_cache_skill(
     *,
     skill_name: str,
@@ -624,35 +721,16 @@ def _maybe_build_closed_loop_cache_skill(
         ClosedLoopFeedbackCache,
         write_text_artifact,
     )
-    from evolution.validation.artifact_installer import SkillFileInstaller
     from evolution.validation.task import TaskSuite
-    from evolution.validation.validator import ClosedLoopValidator
 
-    workdir = Path(tempfile.mkdtemp(prefix="cl_skill_workdir_"))
-    installer = SkillFileInstaller(
-        skill_source_path=skill_path,
+    validator = _build_closed_loop_validator_skill(
         skill_name=skill_name,
-        workdir=workdir,
+        skill_path=skill_path,
+        workdir=Path(tempfile.mkdtemp(prefix="cl_skill_workdir_")),
+        agent_backend=agent_backend,
+        agent_model=agent_model,
+        agent_timeout_seconds=agent_timeout_seconds,
     )
-    if agent_backend == "claude":
-        from evolution.validation.claude_runner import ClaudeCodeAgentRunner
-
-        # ClaudeCodeAgentRunner defaults model="sonnet"; only override when the
-        # caller set one (passing None would clobber the default).
-        claude_kwargs: dict = {}
-        if agent_model:
-            claude_kwargs["model"] = agent_model
-        if agent_timeout_seconds is not None:
-            claude_kwargs["timeout_seconds"] = agent_timeout_seconds
-        runner = ClaudeCodeAgentRunner(**claude_kwargs)
-    else:
-        from evolution.validation.hermes_runner import HermesAgentRunner
-
-        runner_kwargs: dict = {"model": agent_model}
-        if agent_timeout_seconds is not None:
-            runner_kwargs["timeout_seconds"] = agent_timeout_seconds
-        runner = HermesAgentRunner(**runner_kwargs)
-    validator = ClosedLoopValidator(installer=installer, runner=runner)
     # suite_override (the --compile-floor holdout split) scopes baseline/evolved/
     # floor scoring to the same held-out tasks; default reads the whole suite.
     suite = suite_override if suite_override is not None else TaskSuite.from_jsonl(suite_path)
@@ -767,8 +845,15 @@ def evolve(
     pr_draft: bool = False,
     pr_allow_dirty: bool = False,
     output_dir: Optional[Path] = None,
+    regression_guard: bool = False,
+    regression_guard_reps: int = 3,
 ):
     """Main evolution function — orchestrates the full optimization loop."""
+    if regression_guard and closed_loop_suite_path is None:
+        raise ValueError(
+            "regression_guard requires closed_loop_suite_path: the guard re-runs "
+            "that suite's tasks on the candidate."
+        )
 
     preset = QUALITY_GATE_PRESETS[quality_gate]
     if quality_gate == "off":
@@ -1336,6 +1421,7 @@ def evolve(
                         eval_source=eval_source,
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
+                        regression_guard_reps=regression_guard_reps if regression_guard else None,
                     ),
                     "pr_created": disabled_pr_block(),
                 })
@@ -1388,6 +1474,7 @@ def evolve(
                         eval_source=eval_source,
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
+                        regression_guard_reps=regression_guard_reps if regression_guard else None,
                     ),
                 })
                 console.print(f"  Saved failed variant to {failed_path}")
@@ -1430,6 +1517,7 @@ def evolve(
                 eval_source=eval_source,
                 gepa_acceptance=config.gepa_acceptance,
                 create_pr=create_pr_flag,
+                regression_guard_reps=regression_guard_reps if regression_guard else None,
             )
 
             use_cl_primary = _should_use_cl_primary(
@@ -1705,6 +1793,93 @@ def evolve(
                     "the compiled floor cleared it — deploying baseline + floor"
                 )
 
+            # Runs in every band, CL-primary included: that gate checks a net
+            # pass-count gain, which can hide one lost task behind another win.
+            regression_guard_block: Optional[dict[str, Any]] = None
+            regression_guard_veto = False
+            if regression_guard:
+                regression_guard_block = {"ran": False, "reps": regression_guard_reps}
+                if growth_pass:
+                    import tempfile
+
+                    guard_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                    guarded_artifact = "compiled_floor" if floor_deployed else "evolved"
+                    try:
+                        with tempfile.TemporaryDirectory(prefix="cl_guard_workdir_") as guard_workdir:
+                            guard_validator = _build_closed_loop_validator_skill(
+                                skill_name=skill_name,
+                                skill_path=skill_path,
+                                workdir=Path(guard_workdir),
+                                agent_backend=closed_loop_agent_backend,
+                                agent_model=closed_loop_agent_model,
+                                agent_timeout_seconds=closed_loop_task_timeout_seconds,
+                                reps=regression_guard_reps,
+                            )
+                            regression_guard_block = _run_regression_guard(
+                                validator=guard_validator,
+                                suite_path=closed_loop_suite_path,
+                                skill_name=skill_name,
+                                baseline_text=skill["raw"],
+                                candidate_text=deployed_full,
+                                reps=regression_guard_reps,
+                            )
+                    except Exception as exc:
+                        # Never deploy without a verdict; record why there is none.
+                        console.print(
+                            f"[red]✗ regression_guard failed: {exc}[/red] — writing aborted decision"
+                        )
+                        failed_path = output_dir / "evolved_FAILED.md"
+                        failed_path.write_text(deployed_full)
+                        console.print(f"  Saved failed variant to {failed_path}")
+                        write_gate_decision(output_dir, {
+                            "schema_version": "5",
+                            "decision": "aborted",
+                            "reason": "regression_guard_failed",
+                            "decision_signal": "closed_loop" if use_cl_primary else "synthetic",
+                            "regression_guard_exception": f"{type(exc).__name__}: {exc}",
+                            "regression_guard": {
+                                "ran": False,
+                                "reps": regression_guard_reps,
+                                "artifact": guarded_artifact,
+                                "cost_usd": COST_LEDGER.summary().get("total_usd", 0.0)
+                                - guard_cost_before,
+                            },
+                            "baseline_chars": baseline_chars,
+                            "evolved_chars": evolved_chars,
+                            "growth_pct": growth_pct,
+                            "knee_point": knee_payload,
+                            "dataset": _dataset_payload(dataset),
+                            "run_inputs": run_inputs,
+                        })
+                        return
+                    regression_guard_block["artifact"] = guarded_artifact
+                    regression_guard_block["cost_usd"] = (
+                        COST_LEDGER.summary().get("total_usd", 0.0) - guard_cost_before
+                    )
+                    vetoing = regression_guard_block["vetoing"]
+                    guards = regression_guard_block["guards"]
+                    inconclusive = regression_guard_block["inconclusive"]
+                    if vetoing:
+                        regression_guard_veto = True
+                        growth_pass = False
+                        console.print(
+                            f"  [red]✗ regression_guard[/red]: the candidate failed every "
+                            f"rep of {len(vetoing)} task(s) the baseline passes every rep: "
+                            f"{', '.join(vetoing)}"
+                        )
+                    elif not guards:
+                        console.print(
+                            f"  [yellow]⚠ regression_guard: no task passed every baseline rep "
+                            f"({len(inconclusive)} inconclusive) — the guard did not test this "
+                            f"candidate[/yellow]"
+                        )
+                    else:
+                        note = f"; {len(inconclusive)} inconclusive" if inconclusive else ""
+                        console.print(
+                            f"  [green]✓ regression_guard[/green]: {len(guards)} guard task(s) "
+                            f"held ({regression_guard_reps} reps){note}"
+                        )
+
             # Write artifacts before the hook so it can reference them via
             # $EVOLVED_PATH / $BASELINE_PATH. On benchmark failure the deploy
             # path's identical write becomes a no-op overwrite of the reject
@@ -1755,6 +1930,8 @@ def evolve(
             decision_rule_used = resolve_decision_rule(config, growth_pct)
             if growth_pass:
                 decision_reason = "floor_fallback" if floor_deployed else "passed"
+            elif regression_guard_veto:
+                decision_reason = "regression_guard"
             elif benchmark_block is not None and not benchmark_block["passed"]:
                 decision_reason = "benchmark_failed"
             elif candidate_unchanged:
@@ -1774,6 +1951,11 @@ def evolve(
                 "baseline_chars": baseline_chars,
                 "evolved_chars": evolved_chars,
                 "deletion_report": deletion_report,
+                **(
+                    {"regression_guard": regression_guard_block}
+                    if regression_guard_block is not None
+                    else {}
+                ),
                 "absolute_char_ceiling": config.max_absolute_chars,
                 "effective_absolute_char_ceiling": effective_absolute_char_ceiling(
                     config.max_absolute_chars, baseline_chars,
@@ -1940,7 +2122,7 @@ def evolve(
 
             if not growth_pass:
                 console.print("[red]✗ Evolved skill REJECTED by quality gate — not deploying[/red]")
-                if use_cl_primary:
+                if use_cl_primary and not regression_guard_veto:
                     console.print(
                         f"[yellow]⚠ Evolution rejected: "
                         f"CL gain {decision_payload['cl_tasks_gained']} < "
@@ -2068,6 +2250,7 @@ def evolve(
                     eval_source=eval_source,
                     gepa_acceptance=config.gepa_acceptance,
                     create_pr=create_pr_flag,
+                    regression_guard_reps=regression_guard_reps if regression_guard else None,
                 ),
                 schema_version="5",
             )
@@ -2533,6 +2716,27 @@ def evolve(
          "window). Requires --closed-loop-during-evolution.",
 )
 @click.option(
+    "--closed-loop-regression-guard",
+    "regression_guard",
+    is_flag=True,
+    default=False,
+    help="Before deploying, re-run the closed-loop suite on the baseline and the "
+         "candidate and reject a candidate that fails every rep of a task the "
+         "baseline passes every rep. Applies in every saturation band, including "
+         "when the closed-loop gate decides. Costs 2 x tasks x reps agent runs per "
+         "deploy candidate (a rejected candidate costs nothing extra). Requires "
+         "--closed-loop-during-evolution.",
+)
+@click.option(
+    "--regression-guard-reps",
+    "regression_guard_reps",
+    default=3,
+    type=click.IntRange(min=1),
+    help="Reps per task for --closed-loop-regression-guard (default 3). A guard "
+         "needs the baseline to pass every rep; a veto needs the candidate to "
+         "fail every rep.",
+)
+@click.option(
     "--closed-loop-task-timeout-seconds",
     "closed_loop_task_timeout_seconds",
     default=None,
@@ -2575,12 +2779,19 @@ def main(skill, iterations, eval_source, dataset_path, output_dir, optimizer_mod
          closed_loop_agent_backend,
          closed_loop_gate_primary,
          closed_loop_task_timeout_seconds,
-         noise_aware_gate):
+         noise_aware_gate,
+         regression_guard,
+         regression_guard_reps):
     """Evolve an agent skill using DSPy + GEPA optimization."""
     if closed_loop_gate_primary and not closed_loop_suite_path:
         raise click.UsageError(
             "--closed-loop-gate-primary requires --closed-loop-during-evolution "
             "(the behavioral suite that becomes the deploy gate)."
+        )
+    if regression_guard and not closed_loop_suite_path:
+        raise click.UsageError(
+            "--closed-loop-regression-guard requires --closed-loop-during-evolution "
+            "(the suite whose tasks the guard re-runs on the candidate)."
         )
     try:
         evolve(
@@ -2634,6 +2845,8 @@ def main(skill, iterations, eval_source, dataset_path, output_dir, optimizer_mod
             closed_loop_agent_backend=closed_loop_agent_backend,
             closed_loop_gate_primary=closed_loop_gate_primary,
             closed_loop_task_timeout_seconds=closed_loop_task_timeout_seconds,
+            regression_guard=regression_guard,
+            regression_guard_reps=regression_guard_reps,
             noise_aware_gate=noise_aware_gate,
             create_pr_flag=create_pr_flag,
             pr_base_branch=pr_base_branch,

@@ -254,7 +254,12 @@ class TaskResult:
     duration_seconds: float
     model_name: Optional[str] = None
     error: Optional[str] = None
+    pass_rate: Optional[float] = None
+    n_passed: Optional[int] = None
+    n_scored: Optional[int] = None
 ```
+
+`pass_rate` is `n_passed / n_scored` over the validator's reps. Abstained reps are excluded, so the abstained count is the validator's `reps − n_scored`. `abstained` is true only when every rep abstained. The counts are `None` on a result that didn't come from the validator's rep loop.
 
 `tool_calls_seq` is the ordered list of tool names invoked during the agent's response. The behavioral-example metric in `_score_behavioral_example` reads `passed` directly to produce a binary score; `tool_calls_seq` lands in `render_feedback_block` for the reflection LM.
 
@@ -538,9 +543,40 @@ Which `BudgetAwareProposer` prompt template generated the candidates: `compressi
 
 Per-example win/loss decomposition computed from `baseline_per_example` and `evolved_per_example`. The deploy/reject logic does not consume this block — it's pure information for users who want to see the distribution behind the aggregate mean (e.g., "60% wins / 40% losses" vs. "100% small wins" can have the same mean lift but very different operational risk).
 
+### `regression_guard` block (skill path, `--closed-loop-regression-guard`)
+
+Present only when the flag is set, on every growth-quality-gate outcome. It is `{"ran": false, "reps": 3}` when the candidate was already rejected, because the guard only spends on a candidate that would deploy. Otherwise:
+
+```json
+"regression_guard": {
+  "ran": true,
+  "reps": 3,
+  "guards": ["t1", "t2"],
+  "vetoing": ["t1"],
+  "partial_drops": [],
+  "inconclusive": ["t3"],
+  "per_task": {"t1": {"baseline": [3, 3], "candidate": [0, 3]}},
+  "suite_sha256": "…",
+  "cost_usd": 1.74,
+  "artifact": "evolved"
+}
+```
+
+- `per_task` holds `[passed, scored]` rep counts for each arm; abstained reps are `reps − scored`.
+- A **guard** is a task the baseline passed on all `reps` scored reps.
+- A guard is **vetoing** when the candidate failed all `reps` scored reps. Any vetoing task rejects the run with `reason: "regression_guard"`. That reason takes precedence over `benchmark_failed`, because a vetoed candidate never reaches the benchmark hook. It also takes precedence over `unchanged_candidate`, which can co-occur only when the compiled floor was the deploy candidate.
+- `artifact` is `"evolved"` or `"compiled_floor"`, whichever was checked. Both arms are whole SKILL.md files with frontmatter, as they would ship.
+- If the guard itself fails (a runner or sandbox error, or a result without rep counts), the run is written as `decision: "aborted"`, `reason: "regression_guard_failed"` with `regression_guard_exception`. The candidate is saved as `evolved_FAILED.md`, so a candidate never deploys without a verdict. A cost-ceiling abort inside the guard uses the cost-ceiling variant instead and carries no `regression_guard` block.
+- The console warns when no task passed every baseline rep, because then the guard tested nothing.
+- **Partial drops** are guards the candidate passed on some reps. They are reported, not vetoed.
+- **Inconclusive** tasks had an abstained rep in either arm. They are never guards and never veto.
+- The suite is the whole file named by `--closed-loop-during-evolution`, even under `--compile-floor`.
+- The candidate is the body of what would ship, so it is the compiled floor when the floor deploys.
+- `run_inputs` gains `regression_guard: true` and `regression_guard_reps` on every outcome while the flag is set.
+
 ### `deletion_report` block (skill path)
 
-What the live baseline body contains that the artifact this run wrote does not. That artifact is `evolved_skill.md` on deploy, or `evolved_FAILED.md` on reject; it is the compiled floor when the floor deployed, or when a floor deploy failed the benchmark hook. Like `win_loss`, the deploy/reject logic never reads it. It exists because a shrinking candidate needs no improvement to deploy, so in the `healthy` band the judge's holdout mean is its only deploy evidence.
+What the live baseline body contains that the artifact this run wrote does not. That artifact is `evolved_skill.md` on deploy, or `evolved_FAILED.md` on reject; it is the compiled floor when the floor deployed, or when a floor deploy was rejected afterwards (by the regression guard or the benchmark hook). Like `win_loss`, the deploy/reject logic never reads it. It exists because a shrinking candidate needs no improvement to deploy, so in the `healthy` band the judge's holdout mean is its only deploy evidence.
 
 ```json
 "deletion_report": {

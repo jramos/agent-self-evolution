@@ -153,7 +153,8 @@ def test_dossier_diffs_the_shipped_text_when_it_is_not_the_candidate():
     diff = out[out.index("## Deploy diff"):]
     assert "+floor rule." in diff
     assert "+gutted" not in diff
-    assert "candidate 1 was not deployed" in out
+    assert "The compiled floor replaced candidate 1" in out
+    assert "floor shipped" not in out  # it may have been rejected afterwards
 
 
 def test_write_dossier_passes_the_report(tmp_path):

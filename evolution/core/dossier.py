@@ -123,8 +123,9 @@ def render_dossier(
     # --- The deploy diff ---
     lines.append("## Deploy diff (live baseline → deployed)")
     if shipped_text is not None and shipped_text != deployed_text:
-        lines.append(f"The compiled floor shipped; candidate {deployed_idx} was not deployed, "
-                     "so this diff is against the floor.")
+        lines.append(f"The compiled floor replaced candidate {deployed_idx} as this run's "
+                     "artifact (deployed, or saved as evolved_FAILED.md if a later check "
+                     "rejected it), so this diff is against the floor.")
         deployed_text = shipped_text
     lines.append("```diff")
     body = _unified_diff(live_baseline, deployed_text,

@@ -294,6 +294,8 @@ class ClosedLoopValidator:
             duration_seconds=last_run.duration_seconds,
             model_name=last_run.model_name,
             error=last_run.error,
+            n_passed=n_pass,
+            n_scored=n_scored,
         )
 
 

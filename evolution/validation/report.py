@@ -30,6 +30,10 @@ class TaskResult:
     model_name: Optional[str] = None
     error: Optional[str] = None
     pass_rate: Optional[float] = None
+    # Rep counts behind pass_rate; abstained reps are reps - n_scored. None
+    # when the result wasn't produced by the validator's rep loop.
+    n_passed: Optional[int] = None
+    n_scored: Optional[int] = None
 
     def __post_init__(self) -> None:
         # Single-run (reps=1) callers construct with `passed` only; derive
