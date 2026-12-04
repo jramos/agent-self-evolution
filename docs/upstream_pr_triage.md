@@ -149,8 +149,8 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   - **#140** (aranya-chatterjee, "Fix evolve_skill validation and assembly bugs (fixes #119)") — all three code
     bugs land in settled clusters and are already fixed here: Bug 1 (validate `evolved_full` not `evolved_body`)
     is the constraint-validator cluster — we validate the reassembled full text at `evolve_skill.py:1261`; Bug 2
-    (nested frontmatter on reassembly) is **#104**, already done — `reassemble_skill` strips a leading
-    frontmatter-like block (`skill_module.py:118`) (the strip was later removed on purpose — see review log, 2026-12-04; don't re-adopt); Bug 3 (declare `optuna`) is **#41/#105**, already done — it
+    (nested frontmatter on reassembly) is **#104**, already done — `reassemble_skill` stripped a leading
+    frontmatter-like block (later removed on purpose — see review log, 2026-12-04; don't re-adopt); Bug 3 (declare `optuna`) is **#41/#105**, already done — it
     ships via `dspy[optuna]` in the `miprov2` extra. Re-fix of already-covered ground.
 - **2026-07-06** — Incremental sweep. Backlog steady at **72 open** (6 opened, 6 closed since 2026-06-30);
   **six new PRs #142–#147**. Five already covered → SKIP; **one genuinely-new latent bug surfaced → new
@@ -586,10 +586,10 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
 - **2026-11-30** — #184 (reject an unchanged skill candidate) **fixed** on the skill path.
   `_is_unchanged_candidate` runs immediately after the optimizer's candidate is reassembled and
   compares it with the baseline body put through the same `reassemble_skill`, so the comparison is
-  between deployable files rather than raw optimizer output: surrounding whitespace and a mimicked
-  frontmatter block the reassembly strips both count as unchanged, while any internal edit counts
-  as a change. A mimicked block no longer counts as unchanged: the strip was later removed on
-  purpose — see review log, 2026-12-04. A match writes a `reject` decision with `reason: unchanged_candidate` and returns
+  between deployable files rather than raw optimizer output: surrounding whitespace counts as
+  unchanged, while any internal edit counts as a change. (A mimicked frontmatter block also counted
+  as unchanged until the reassembly strip was removed on purpose — see review log, 2026-12-04.)
+  A match writes a `reject` decision with `reason: unchanged_candidate` and returns
   before static checks, holdout scoring and any closed-loop run, so the check also saves the judge
   calls (and, in `weak_signal`, the closed-loop spend) that previously went into scoring a copy of
   the baseline. The payload mirrors the static-failure variant, including
@@ -862,7 +862,7 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
     529s did swamp an earlier run on these assets.
   - The guard stays opt-in. Making it the default for skill runs with a suite is a separate decision.
 
-- **2026-12-04** — frontmatter parsing (found under the whole-file fix) **fixed; latent, never
+- **2026-12-04** — frontmatter parsing (found under the frontmatter fix) **fixed; latent, never
   observed**. `split_frontmatter` cut the text at the first two occurrences of the substring `---`,
   so a `---` inside a header value, a `----` line or an indented `---` in a YAML block scalar ended
   the header early. Evidence before building:
@@ -877,14 +877,16 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   allowed; leading whitespace before the opener still tolerated, as before). Old and new agree on all
   359 files, the reassembly round trip holds on all of them, and Hermes agrees on all of them. On
   synthetic inputs the only differences from Hermes are the leading-whitespace tolerance, a `---x`
-  opener (Hermes opens on it) and a closer at end of file with no newline (Hermes needs one).
+  opener (Hermes opens on it) and a closer at end of file with no newline (Hermes needs one). Lines
+  are split on `\n` only, as Hermes does, so a Unicode line separator inside a value never makes a
+  delimiter line.
 
   **#104 reversed.** `reassemble_skill` also stripped a leading `---…---` block from an evolved body,
   adopted from #104/#140 to avoid a "double frontmatter" file. Once the real header is closed, an
   agent reads such a block as body text, so the strip never protected a consumer. It only changed
   what shipped: a body opening with a horizontal rule lost everything up to the next rule, and the
   deployed and closed-loop-installed file differed from the body GEPA and the holdout judge scored.
-  The body now ships verbatim, and a body carrying a copy of the header counts as a change, not an
+  The body now ships as scored (only leading whitespace is trimmed), and a body carrying a copy of the header counts as a change, not an
   unchanged candidate. Owner decision; don't re-adopt the strip.
 
   Parked (below): `load_skill`'s line-prefix `name`/`description` scan, the static structure check's
@@ -931,16 +933,16 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 
 ## Optional / low-value (parked)
 
-- **`load_skill` name/description scan** (frontmatter fix follow-up) — a line-prefix scan reads
+- **`load_skill` name/description scan** (frontmatter-split follow-up) — a line-prefix scan reads
   `description: >` or `|` (9 of the 359 installed skills) as `>` / `|`, and a nested `name:` key can
   win over the top-level one. Its only consumer is two console lines in `evolve_skill`, so it is
   cosmetic; revisit if anything starts reading `name` or `description` for a decision.
-- **Unterminated header passes the static check** (frontmatter fix follow-up) —
+- **Unterminated header passes the static check** (frontmatter-split follow-up) —
   `constraints._check_skill_structure` checks for a leading `---` and the substrings `name:` and
   `description:` in the first 500 characters, so a header with no closing line passes, though Hermes
   reads the file as headerless. Pre-existing and independent of the split; no reassembled file can
   hit it, since `reassemble_skill` always closes the header.
-- **BOM and `...` closers** (frontmatter fix follow-up) — no installed skill uses either, and
+- **BOM and `...` closers** (frontmatter-split follow-up) — no installed skill uses either, and
   `split_frontmatter` supports neither.
 
 - **Lesion labelling for guards** (#202 follow-up) — restrict the regression guard to the tasks that depend on the passages a candidate changed, and say which passage each guard protects (a `suite_discrimination` skill arm plus a passage → task sidecar). Parked by the pilot (review log, 2026-12-03): a full guard re-run cost ≈ $2.7 and ≈ 10 min per deploy candidate (baseline and candidate bodies, 5 tasks × 3 reps), so the cost case is gone. Revisit for attribution, or for a suite large enough that a full re-run is expensive.
