@@ -17,13 +17,20 @@ logger = logging.getLogger(__name__)
 def split_frontmatter(raw: str) -> tuple[str, str]:
     """Split a SKILL.md text into ``(frontmatter, body)``, both stripped.
 
-    Text without a leading ``---`` block is all body.
+    A header is a first line of ``---`` and the next line of ``---``; text
+    without one is all body.
     """
-    if raw.strip().startswith("---"):
-        parts = raw.split("---", 2)
-        if len(parts) >= 3:
-            return parts[1].strip(), parts[2].strip()
+    lines = raw.lstrip().splitlines(keepends=True)
+    if not lines or not _is_delimiter(lines[0]):
+        return "", raw
+    for i in range(1, len(lines)):
+        if _is_delimiter(lines[i]):
+            return "".join(lines[1:i]).strip(), "".join(lines[i + 1:]).strip()
     return "", raw
+
+
+def _is_delimiter(line: str) -> bool:
+    return line.rstrip("\r\n").rstrip(" \t") == "---"
 
 
 def load_skill(skill_path: Path) -> dict:

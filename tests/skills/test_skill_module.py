@@ -80,6 +80,32 @@ class TestSplitFrontmatter:
         skill = load_skill(skill_file)
         assert split_frontmatter(raw) == (skill["frontmatter"], skill["body"])
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("---\nname: a\ndescription: x --- y\n---\nBody\n", ("name: a\ndescription: x --- y", "Body")),
+            ("---\nname: a\n---\nIntro\n\n---\n\nMore\n", ("name: a", "Intro\n\n---\n\nMore")),
+            ("---\nname: a\n---  \nBody\n", ("name: a", "Body")),
+            ("---\r\nname: a\r\n---\r\nBody\r\n", ("name: a", "Body")),
+            ("---\nname: a\n---", ("name: a", "")),
+            ("---\n---\nBody\n", ("", "Body")),
+            ("---\ndescription: |\n  ---\n  more\n---\nBody\n", ("description: |\n  ---\n  more", "Body")),
+        ],
+        ids=["dashes_in_value", "body_rules_kept", "closer_trailing_space", "crlf", "closer_at_eof",
+             "empty_header", "indented_dashes_in_block_scalar"],
+    )
+    def test_splits_only_on_delimiter_lines(self, raw, expected):
+        assert split_frontmatter(raw) == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["----\nname: a\n----\nBody\n", "---x\nname: a\n---\nBody\n", "---\nname: a\n--- not a closer\n",
+         "---\nname: a\n  ---\nBody\n"],
+        ids=["four_dash_opener", "text_after_opener", "no_closing_line", "indented_closer"],
+    )
+    def test_text_without_a_delimited_header_is_all_body(self, raw):
+        assert split_frontmatter(raw) == ("", raw)
+
     def test_inverts_reassemble_skill(self):
         frontmatter = "name: demo\ndescription: d"
         body = "## Steps\n\n1. Do it.\n"
