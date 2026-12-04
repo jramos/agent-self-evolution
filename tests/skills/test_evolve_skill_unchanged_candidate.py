@@ -54,10 +54,6 @@ class TestUnchangedCandidateRejected:
         [
             pytest.param(_BASELINE_BODY, id="verbatim"),
             pytest.param(f"\n\n{_BASELINE_BODY}\n  \n", id="surrounding_whitespace"),
-            pytest.param(
-                f"---\n{_SKILL_FRONTMATTER}\n---\n\n{_BASELINE_BODY}",
-                id="mimicked_frontmatter_stripped_on_reassembly",
-            ),
         ],
     )
     def test_healthy_band_rejects_without_scoring(
@@ -250,3 +246,14 @@ class TestUnchangedCandidateRecordKeeping:
         err = capsys.readouterr().err
         assert "--apply skipped: gate rejected (decision: reject, reason: growth_quality_gate)" in err
         assert "--patch skipped: gate rejected (decision: reject, reason: growth_quality_gate)" in err
+
+
+class TestUnchangedCandidateHelper:
+    def test_a_body_with_a_mimicked_header_is_a_change(self):
+        from evolution.skills.evolve_skill import _is_unchanged_candidate
+        from evolution.skills.skill_module import reassemble_skill
+
+        mimic = f"---\n{_SKILL_FRONTMATTER}\n---\n\n{_BASELINE_BODY}"
+        assert not _is_unchanged_candidate(
+            _SKILL_FRONTMATTER, _BASELINE_BODY, reassemble_skill(_SKILL_FRONTMATTER, mimic)
+        )

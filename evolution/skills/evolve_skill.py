@@ -552,8 +552,7 @@ def _is_unchanged_candidate(
 
     Both sides go through ``reassemble_skill`` so the comparison is between
     deployable artifacts, not raw optimizer output: a body that differs only
-    in surrounding whitespace, or by a mimicked frontmatter block the
-    reassembly strips, deploys the same bytes as the baseline.
+    in surrounding whitespace deploys the same bytes as the baseline.
     """
     baseline_full = reassemble_skill(frontmatter, baseline_body)
     return evolved_full.rstrip() == baseline_full.rstrip()
