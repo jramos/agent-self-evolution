@@ -40,7 +40,7 @@ Reference of the major modules in `evolution/`. Each entry: what it owns, the pu
 
 **Implementation note (load-bearing):** `SkillModule.__init__` constructs a `dspy.ChainOfThought(TaskWithSkill)` then immediately overwrites `self.predictor.predict.signature` via `with_instructions(skill_text)`. GEPA's `named_predictors()` walks `Predict.signature.instructions` to find mutable parameters, so the skill body has to live there. The `TaskWithSkill` docstring is intentionally a placeholder.
 
-**Defensive strip:** `reassemble_skill` checks for a leading `---` block on the GEPA-mutated body and strips it (with a `WARNING` log) — the reflection LM occasionally mimics YAML frontmatter, which would otherwise produce a double-frontmatter file.
+**Body kept verbatim:** `reassemble_skill` writes the GEPA-mutated body unchanged after the real header, even when the body opens with its own `---` block; the header is already closed, so agents read that block as body text, and the shipped file is the one the optimizer scored. `split_frontmatter` recognises a header only as a first line of `---` and the next line of `---`.
 
 ## evolution/skills/budget_aware_proposer.py — char-budget reflection prompt
 
