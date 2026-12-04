@@ -90,9 +90,13 @@ class TestSplitFrontmatter:
             ("---\nname: a\n---", ("name: a", "")),
             ("---\n---\nBody\n", ("", "Body")),
             ("---\ndescription: |\n  ---\n  more\n---\nBody\n", ("description: |\n  ---\n  more", "Body")),
+            ("---\ndescription: a ---\nb: c\n---\nBody\n", ("description: a ---\nb: c", "Body")),
+            ("  ---\nx: 1\n---\nBody\n", ("x: 1", "Body")),
+            ("\n\n---\nname: a\n---\nB", ("name: a", "B")),
         ],
         ids=["dashes_in_value", "body_rules_kept", "closer_trailing_space", "crlf", "closer_at_eof",
-             "empty_header", "indented_dashes_in_block_scalar"],
+             "empty_header", "indented_dashes_in_block_scalar", "unicode_line_separator_in_value",
+             "spaces_before_opener", "blank_lines_before_opener"],
     )
     def test_splits_only_on_delimiter_lines(self, raw, expected):
         assert split_frontmatter(raw) == expected

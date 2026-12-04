@@ -12,22 +12,24 @@ import dspy
 
 
 def split_frontmatter(raw: str) -> tuple[str, str]:
-    """Split a SKILL.md text into ``(frontmatter, body)``, both stripped.
+    """Split a SKILL.md text into ``(frontmatter, body)``.
 
-    A header is a first line of ``---`` and the next line of ``---``; text
-    without one is all body.
+    A header is a first non-blank line of ``---`` and the next line of
+    ``---``; both parts come back stripped. Text without one is all body:
+    ``("", raw)`` with ``raw`` unchanged.
     """
-    lines = raw.lstrip().splitlines(keepends=True)
-    if not lines or not _is_delimiter(lines[0]):
+    lines = raw.lstrip().split("\n")
+    if not _is_delimiter(lines[0]):
         return "", raw
     for i in range(1, len(lines)):
         if _is_delimiter(lines[i]):
-            return "".join(lines[1:i]).strip(), "".join(lines[i + 1:]).strip()
+            return "\n".join(lines[1:i]).strip(), "\n".join(lines[i + 1:]).strip()
     return "", raw
 
 
 def _is_delimiter(line: str) -> bool:
-    return line.rstrip("\r\n").rstrip(" \t") == "---"
+    """A ``---`` line, allowing trailing spaces or tabs and a CRLF ending."""
+    return line.rstrip("\r").rstrip(" \t") == "---"
 
 
 def load_skill(skill_path: Path) -> dict:
@@ -127,7 +129,8 @@ class SkillModule(dspy.Module):
 def reassemble_skill(frontmatter: str, evolved_body: str) -> str:
     """Reassemble a skill file from its frontmatter and an evolved body.
 
-    The body ships exactly as the optimizer scored it; a ``---`` block at its
-    start is body text, since the real header is already closed.
+    The body ships as the optimizer produced it, with only leading
+    whitespace trimmed; a ``---`` block at its start is body text, since the
+    real header is already closed.
     """
     return f"---\n{frontmatter}\n---\n\n{evolved_body.lstrip()}\n"
