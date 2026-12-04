@@ -297,7 +297,7 @@ Five named presets (`strict`, `default`, `lenient`, `off`, `non-inferiority`) bu
 
 1. **Skill-text-as-instruction.** `SkillModule` installs the SKILL.md body via `predict.signature.with_instructions(skill_text)`. GEPA mutates `Predict.signature.instructions` via `named_predictors()`, so what GEPA writes is what `forward()` reads. No separate "current text" state to keep in sync.
 
-2. **Frontmatter survives mutation.** `load_skill()` splits frontmatter/body; only the body goes into the optimizer. `reassemble_skill()` rejoins them and defensively strips a leading `---` block if the reflection LM produced one (logged as a warning so the prompt can be tightened).
+2. **Frontmatter survives mutation.** `load_skill()` splits frontmatter/body; only the body goes into the optimizer. `reassemble_skill()` rejoins them, keeping the evolved body as the optimizer produced it (only leading whitespace is trimmed).
 
 3. **No GPU training.** Everything is API calls. DSPy + GEPA mutate strings, don't train weights. `BootstrapFinetune` is explicitly excluded from the project plan.
 

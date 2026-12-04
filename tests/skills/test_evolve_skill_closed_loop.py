@@ -602,14 +602,11 @@ class TestWholeFileDelivery:
         assert cache.get_or_run("candidate body") is not None
         assert runner.seen[-1] == reassemble_skill(_FM, "candidate body")
 
-    def test_a_mimicked_frontmatter_installs_as_deploy_would_write_it(self, fake_skill_path, one_task_suite):
-        from evolution.skills.skill_module import reassemble_skill
-
+    def test_a_mimicked_frontmatter_installs_as_body_text(self, fake_skill_path, one_task_suite):
         cache, runner = _cache_with_recorder(fake_skill_path, one_task_suite)
         mimic = "---\nname: fake\n---\n\nreal body"
         cache.force_run(mimic)
-        assert runner.seen[-1] == reassemble_skill(_FM, mimic)
-        assert runner.seen[-1].count("---\n") == 2
+        assert runner.seen[-1] == f"---\n{_FM}\n---\n\n{mimic}\n"
 
     def test_the_floor_probe_text_carries_the_frontmatter(self, fake_skill_path, one_task_suite):
         from evolution.skills.skill_module import reassemble_skill

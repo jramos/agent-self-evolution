@@ -362,7 +362,7 @@ Written when any `validate_static` check fails on the evolved artifact (short-ci
 
 ### Unchanged-candidate variant (skills)
 
-Written when the optimizer's selected candidate would deploy the same file as the baseline — compared after both go through `reassemble_skill`, so surrounding whitespace or a mimicked frontmatter block the reassembly strips does not count as a change. Without `--compile-floor` (or when no floor compiled) it short-circuits before static checks, holdout scoring, and any closed-loop run, so it costs nothing beyond the optimization itself, and no `evolved_FAILED.md` is written. With a compiled floor the run continues, because the floor can still deploy when GEPA returned the seed; the unchanged candidate is only barred from shipping, so the outcome is `floor_fallback` or a full-shape reject carrying this reason.
+Written when the optimizer's selected candidate would deploy the same file as the baseline — compared after both go through `reassemble_skill`, so surrounding whitespace does not count as a change. Without `--compile-floor` (or when no floor compiled) it short-circuits before static checks, holdout scoring, and any closed-loop run, so it costs nothing beyond the optimization itself, and no `evolved_FAILED.md` is written. With a compiled floor the run continues, because the floor can still deploy when GEPA returned the seed; the unchanged candidate is only barred from shipping, so the outcome is `floor_fallback` or a full-shape reject carrying this reason.
 
 ```json
 {

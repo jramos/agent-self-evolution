@@ -5,25 +5,31 @@ where the skill text is the optimizable parameter. GEPA can then
 mutate the skill text and evaluate the results.
 """
 
-import logging
 from pathlib import Path
 from typing import Optional
 
 import dspy
 
-logger = logging.getLogger(__name__)
-
 
 def split_frontmatter(raw: str) -> tuple[str, str]:
-    """Split a SKILL.md text into ``(frontmatter, body)``, both stripped.
+    """Split a SKILL.md text into ``(frontmatter, body)``.
 
-    Text without a leading ``---`` block is all body.
+    A header is a first non-blank line of ``---`` and the next line of
+    ``---``; both parts come back stripped. Text without one is all body:
+    ``("", raw)`` with ``raw`` unchanged.
     """
-    if raw.strip().startswith("---"):
-        parts = raw.split("---", 2)
-        if len(parts) >= 3:
-            return parts[1].strip(), parts[2].strip()
+    lines = raw.lstrip().split("\n")
+    if not _is_delimiter(lines[0]):
+        return "", raw
+    for i in range(1, len(lines)):
+        if _is_delimiter(lines[i]):
+            return "\n".join(lines[1:i]).strip(), "\n".join(lines[i + 1:]).strip()
     return "", raw
+
+
+def _is_delimiter(line: str) -> bool:
+    """A ``---`` line, allowing trailing spaces or tabs and a CRLF ending."""
+    return line.rstrip("\r").rstrip(" \t") == "---"
 
 
 def load_skill(skill_path: Path) -> dict:
@@ -121,24 +127,10 @@ class SkillModule(dspy.Module):
 
 
 def reassemble_skill(frontmatter: str, evolved_body: str) -> str:
-    """Reassemble a skill file from frontmatter and evolved body.
+    """Reassemble a skill file from its frontmatter and an evolved body.
 
-    Preserves the original YAML frontmatter (name, description, metadata)
-    and replaces only the body with the evolved version.
-
-    Defensive: if GEPA's reflection LM produces a body that itself
-    starts with a frontmatter-looking block (mimicking YAML structure),
-    strip it so we don't end up with double frontmatter. The strip is
-    logged so we can spot whether the reflection prompt needs adjustment
-    rather than fixing it silently.
+    The body ships as the optimizer produced it, with only leading
+    whitespace trimmed; a ``---`` block at its start is body text, since the
+    real header is already closed.
     """
-    body = evolved_body.lstrip()
-    if body.startswith("---"):
-        parts = body.split("---", 2)
-        if len(parts) >= 3:
-            logger.warning(
-                "reassemble_skill: stripped a leading frontmatter-like block from "
-                "GEPA-mutated body; the reflection LM may be mimicking YAML."
-            )
-            body = parts[2].lstrip()
-    return f"---\n{frontmatter}\n---\n\n{body}\n"
+    return f"---\n{frontmatter}\n---\n\n{evolved_body.lstrip()}\n"

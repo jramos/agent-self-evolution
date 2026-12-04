@@ -80,6 +80,36 @@ class TestSplitFrontmatter:
         skill = load_skill(skill_file)
         assert split_frontmatter(raw) == (skill["frontmatter"], skill["body"])
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("---\nname: a\ndescription: x --- y\n---\nBody\n", ("name: a\ndescription: x --- y", "Body")),
+            ("---\nname: a\n---\nIntro\n\n---\n\nMore\n", ("name: a", "Intro\n\n---\n\nMore")),
+            ("---\nname: a\n---  \nBody\n", ("name: a", "Body")),
+            ("---\r\nname: a\r\n---\r\nBody\r\n", ("name: a", "Body")),
+            ("---\nname: a\n---", ("name: a", "")),
+            ("---\n---\nBody\n", ("", "Body")),
+            ("---\ndescription: |\n  ---\n  more\n---\nBody\n", ("description: |\n  ---\n  more", "Body")),
+            ("---\ndescription: a ---\nb: c\n---\nBody\n", ("description: a ---\nb: c", "Body")),
+            ("  ---\nx: 1\n---\nBody\n", ("x: 1", "Body")),
+            ("\n\n---\nname: a\n---\nB", ("name: a", "B")),
+        ],
+        ids=["dashes_in_value", "body_rules_kept", "closer_trailing_space", "crlf", "closer_at_eof",
+             "empty_header", "indented_dashes_in_block_scalar", "unicode_line_separator_in_value",
+             "spaces_before_opener", "blank_lines_before_opener"],
+    )
+    def test_splits_only_on_delimiter_lines(self, raw, expected):
+        assert split_frontmatter(raw) == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["----\nname: a\n----\nBody\n", "---x\nname: a\n---\nBody\n", "---\nname: a\n--- not a closer\n",
+         "---\nname: a\n  ---\nBody\n"],
+        ids=["four_dash_opener", "text_after_opener", "no_closing_line", "indented_closer"],
+    )
+    def test_text_without_a_delimited_header_is_all_body(self, raw):
+        assert split_frontmatter(raw) == ("", raw)
+
     def test_inverts_reassemble_skill(self):
         frontmatter = "name: demo\ndescription: d"
         body = "## Steps\n\n1. Do it.\n"
@@ -114,34 +144,24 @@ class TestReassembleSkill:
         assert "EVOLVED" in result
         assert "New and improved" in result
 
-    def test_strips_accidental_frontmatter_block_from_body(self, caplog):
-        # GEPA's reflection LM occasionally mimics YAML structure. If the
-        # mutated body itself starts with a `---...---` block, naive
-        # reassembly would produce a file with double frontmatter that
-        # downstream YAML parsers will choke on.
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "---\nname: gepa-imagined-skill\ndescription: hallucinated\n---\n\n# Real Body\nThe actual evolved content.",
+            "---\n\n## Setup\n\nInstall it.\n\n---\n\n## Use\n\nRun it.",
+        ],
+        ids=["mimicked_header", "leading_rule"],
+    )
+    def test_keeps_the_evolved_body_verbatim(self, body, caplog):
         frontmatter = "name: my-skill\ndescription: real description"
-        evolved_body_with_yaml = (
-            "---\n"
-            "name: gepa-imagined-skill\n"
-            "description: hallucinated\n"
-            "---\n\n"
-            "# Real Body\nThe actual evolved content."
-        )
-
         with caplog.at_level("WARNING", logger="evolution.skills.skill_module"):
-            result = reassemble_skill(frontmatter, evolved_body_with_yaml)
+            result = reassemble_skill(frontmatter, body)
+        assert result == f"---\n{frontmatter}\n---\n\n{body}\n"
+        assert split_frontmatter(result) == (frontmatter, body)
+        assert caplog.records == []
 
-        assert result.startswith("---\nname: my-skill\n")
-        # Real frontmatter appears exactly once; the GEPA-imagined one is gone.
-        assert result.count("---\n") == 2  # opening + closing of the real block
-        assert "gepa-imagined-skill" not in result
-        assert "hallucinated" not in result
-        assert "# Real Body" in result
-        # And we observed it.
-        assert any(
-            "stripped a leading frontmatter-like block" in rec.message
-            for rec in caplog.records
-        )
+    def test_only_leading_whitespace_is_trimmed_from_the_body(self):
+        assert reassemble_skill("a: b", "\n  body  \n") == "---\na: b\n---\n\nbody  \n\n"
 
 
 class TestSkillModuleGEPAContract:
