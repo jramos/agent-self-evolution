@@ -530,7 +530,8 @@ def iter_hermes_sessions():
     (absent, empty, or unreadable) falls back to the legacy
     ``~/.hermes/sessions/*.json`` files (newest-first by mtime). The yielded
     ``messages`` is a list of ``{"role", "content", "tool_calls"}`` dicts —
-    callers do their own pair / tool-call extraction.
+    callers do their own pair / tool-call extraction. User turns have any
+    leading Hermes model-switch note removed on both paths.
 
     Shared by ``HermesSessionImporter`` (skill-path) and
     ``evolution.tools.session_mining`` (tool-path).
@@ -574,14 +575,17 @@ def dedupe_mined_messages(messages: list[dict]) -> tuple[list[dict], int]:
     """Keep one message per ``prompt_dedup_key``; return ``(survivors, n_dropped)``.
 
     Each prompt keeps the position of its first copy. The copy kept is the first
-    one carrying an assistant response, since the relevance scorer reads it,
+    one carrying a non-blank assistant response, since the relevance scorer reads it,
     and otherwise the first copy.
     """
+    def has_response(msg: dict) -> bool:
+        return bool((msg.get("assistant_response") or "").strip())
+
     chosen: dict[str, dict] = {}
     for msg in messages:
         key = prompt_dedup_key(msg["task_input"])
         current = chosen.get(key)
-        if current is None or (not current.get("assistant_response") and msg.get("assistant_response")):
+        if current is None or (not has_response(current) and has_response(msg)):
             chosen[key] = msg
     return list(chosen.values()), len(messages) - len(chosen)
 
@@ -626,6 +630,9 @@ class RelevanceFilter:
         max_examples: int = 50,
     ) -> list[EvalExample]:
         """Filter messages by relevance and generate eval examples.
+
+        Repeated prompts are collapsed first (``dedupe_mined_messages``), so
+        each prompt is ranked and scored once.
 
         Args:
             messages: Raw messages from importers.

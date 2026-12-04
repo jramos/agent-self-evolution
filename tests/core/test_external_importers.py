@@ -14,6 +14,7 @@ Tests cover:
   - EvalExample serialization roundtrip
 """
 
+import hashlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -1833,7 +1834,8 @@ class TestRelevanceFilterSplitGroup:
         )
 
         assert len(examples) == 1
-        assert examples[0].split_group.startswith("claude-code:prompt:")
+        stored = (prefix + "A")[:2000]
+        assert examples[0].split_group == "claude-code:prompt:" + hashlib.sha256(stored.encode()).hexdigest()
 
     def test_build_dataset_keeps_sessions_whole(self, mock_dspy, tmp_path):
         messages = [
@@ -1907,6 +1909,20 @@ class TestRelevanceFilterDedup:
         assert [m["source"] for m in survivors] == ["hermes", "claude-code"]
         assert survivors[0]["assistant_response"] == "done"
         assert dropped == 1
+
+    def test_first_copy_with_a_response_wins_among_several(self):
+        survivors, _ = dedupe_mined_messages([
+            self._msg("copilot", "s1", "Review the PR", response="first"),
+            self._msg("hermes", "s2", "Review the PR", response="second"),
+        ])
+        assert [m["assistant_response"] for m in survivors] == ["first"]
+
+    def test_a_blank_response_does_not_count(self):
+        survivors, _ = dedupe_mined_messages([
+            self._msg("hermes", "s1", "Review the PR", response="   "),
+            self._msg("hermes", "s2", "Review the PR", response="real reply"),
+        ])
+        assert [m["assistant_response"] for m in survivors] == ["real reply"]
 
     def test_survivors_keep_first_seen_order(self):
         survivors, _ = dedupe_mined_messages([
