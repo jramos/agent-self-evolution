@@ -334,6 +334,42 @@ def holdout_group_warning(dataset: EvalDataset, min_holdout_size: int) -> Option
     )
 
 
+def _split_prompt_keys(dataset: EvalDataset) -> dict[str, set[str]]:
+    return {
+        name: {prompt_dedup_key(ex.task_input) for ex in getattr(dataset, name)}
+        for name in ("train", "val", "holdout")
+    }
+
+
+def cross_split_duplicate_prompts(dataset: EvalDataset) -> dict[str, int]:
+    """Distinct prompts (by ``prompt_dedup_key``) shared by each pair of splits."""
+    keys = _split_prompt_keys(dataset)
+    return {
+        "train_val": len(keys["train"] & keys["val"]),
+        "train_holdout": len(keys["train"] & keys["holdout"]),
+        "val_holdout": len(keys["val"] & keys["holdout"]),
+    }
+
+
+def cross_split_warning(dataset: EvalDataset) -> Optional[str]:
+    """A warning when any prompt appears in more than one split, else ``None``."""
+    keys = _split_prompt_keys(dataset)
+    shared = (
+        (keys["train"] & keys["val"])
+        | (keys["train"] & keys["holdout"])
+        | (keys["val"] & keys["holdout"])
+    )
+    if not shared:
+        return None
+    counts = cross_split_duplicate_prompts(dataset)
+    return (
+        f"{len(shared)} prompt(s) appear in more than one split (train/val "
+        f"{counts['train_val']}, train/holdout {counts['train_holdout']}, val/holdout "
+        f"{counts['val_holdout']}); shared between splits, they inflate held-out "
+        f"scores. Regenerate the dataset."
+    )
+
+
 def split_examples(
     examples: list[EvalExample],
     *,

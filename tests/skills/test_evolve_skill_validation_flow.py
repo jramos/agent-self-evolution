@@ -210,6 +210,7 @@ class TestGrowthGateDecisionSchema:
                 "size_val": 43,
                 "size_holdout": 53,
                 "sources": {"synthetic": 150},
+                "cross_split_duplicate_prompts": {"train_val": 0, "train_holdout": 0, "val_holdout": 0},
             },
             "run_inputs": {
                 "seed": 42,
@@ -262,6 +263,7 @@ class TestGrowthGateDecisionSchema:
             )
         for required_in_dataset in (
             "size_total", "size_train", "size_val", "size_holdout", "sources",
+            "cross_split_duplicate_prompts",
         ):
             assert required_in_dataset in loaded["dataset"], (
                 f"missing dataset.{required_in_dataset}"
@@ -1144,6 +1146,20 @@ class TestDatasetPayloadSplitGroups:
         json.dumps(payload)
 
 
+class TestDatasetPayloadCrossSplit:
+    def test_reports_prompts_shared_between_splits(self):
+        ds = _fake_skill_dataset()
+        leaky = EvalDataset(train=ds.train, val=ds.val, holdout=ds.holdout + [ds.train[0]])
+        assert _dataset_payload(leaky)["cross_split_duplicate_prompts"] == {
+            "train_val": 0, "train_holdout": 1, "val_holdout": 0,
+        }
+
+    def test_present_with_zeros_when_clean(self):
+        assert _dataset_payload(_fake_skill_dataset())["cross_split_duplicate_prompts"] == {
+            "train_val": 0, "train_holdout": 0, "val_holdout": 0,
+        }
+
+
 class TestGroupedDatasetConsoleWiring:
     """The few-sessions warning and the exit hint must reach the operator,
     not just exist as helpers."""
@@ -1191,6 +1207,13 @@ class TestGroupedDatasetConsoleWiring:
         code, out = self._run(skill_dir, _fake_skill_dataset(), monkeypatch)
         assert code == 1
         assert "the bootstrap treats them as" not in out
+        assert "shared between splits" not in out
+
+    def test_warns_when_a_prompt_is_in_two_splits(self, skill_dir, monkeypatch):
+        ds = _fake_skill_dataset()
+        leaky = EvalDataset(train=ds.train, val=ds.val, holdout=ds.holdout + [ds.train[0]])
+        _, out = self._run(skill_dir, leaky, monkeypatch)
+        assert "shared between splits" in out
 
     def test_holdout_exit_has_no_session_hint_when_ungrouped(self, skill_dir, monkeypatch):
         ds = EvalDataset(

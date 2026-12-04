@@ -50,6 +50,8 @@ from evolution.core.dataset_builder import (
     GROUPED_HOLDOUT_HINT,
     EvalDataset,
     SyntheticDatasetBuilder,
+    cross_split_duplicate_prompts,
+    cross_split_warning,
     holdout_group_warning,
     split_examples,
     split_group_counts,
@@ -183,6 +185,7 @@ def _dataset_payload(
         # Hermes adapter couldn't parse statically). Empty list on the MCP
         # path. Serialized as a list of 2-lists for JSON compatibility.
         "dropped_tools": [list(pair) for pair in dropped_tools],
+        "cross_split_duplicate_prompts": cross_split_duplicate_prompts(dataset),
     }
     if sessiondb_drops is not None:
         # Surface session-mining drop reasons (importer + judge stages) so an
@@ -609,6 +612,9 @@ def evolve(
             group_warning = holdout_group_warning(dataset, config.min_holdout_size)
             if group_warning is not None:
                 console.print(f"[yellow]⚠ {group_warning}[/yellow]")
+            split_warning = cross_split_warning(dataset)
+            if split_warning is not None:
+                console.print(f"[yellow]⚠ {split_warning}[/yellow]")
 
             if len(dataset.holdout) < config.min_holdout_size:
                 hint = GROUPED_HOLDOUT_HINT if split_group_counts(dataset) is not None else ""
