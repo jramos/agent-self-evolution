@@ -82,6 +82,9 @@ class SaturationTelemetryRow:
     noise_mean_per_task_flip: Optional[float] = None
     # Set iff proceeded is False.
     abort_reason: Optional[AbortReason] = None
+    # "whole_file" when the skill closed-loop scores came from SKILL.md files
+    # with frontmatter; skill rows without it measured body-only installs.
+    closed_loop_artifact_format: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -109,6 +112,7 @@ def build_saturation_telemetry_row(
     artifact_type: ArtifactType,
     proceeded: bool,
     abort_reason: Optional[AbortReason] = None,
+    closed_loop_artifact_format: Optional[str] = None,
 ) -> SaturationTelemetryRow:
     """Build a telemetry row from a ``SaturationReport`` plus run context."""
     return SaturationTelemetryRow(
@@ -137,6 +141,7 @@ def build_saturation_telemetry_row(
         floor_n=int(sat_report.floor_n) if sat_report.floor_n is not None else None,
         noise_mean_per_task_flip=_noise_mean_per_task_flip(sat_report.noise),
         abort_reason=abort_reason,
+        closed_loop_artifact_format=closed_loop_artifact_format,
     )
 
 
@@ -148,6 +153,7 @@ def record_saturation_telemetry(
     artifact_type: ArtifactType,
     proceeded: bool,
     abort_reason: Optional[AbortReason] = None,
+    closed_loop_artifact_format: Optional[str] = None,
 ) -> Optional[Path]:
     """Build + append a row for one run in a single, never-raising call.
 
@@ -166,6 +172,7 @@ def record_saturation_telemetry(
             artifact_type=artifact_type,
             proceeded=proceeded,
             abort_reason=abort_reason,
+            closed_loop_artifact_format=closed_loop_artifact_format,
         )
         return append_saturation_telemetry(resolve_ledger_root(output_dir), row=row)
     except Exception:

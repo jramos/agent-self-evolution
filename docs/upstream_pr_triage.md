@@ -808,6 +808,20 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   closed-loop runs measure a degraded trigger. That gets its own row, to be fixed before the pilot.
   This entry also repairs two action rows that a row deletion in the previous entry's PR had fused
   onto one line.
+- **2026-12-03** — skill closed-loop installs (the #202 follow-up) **fixed**. Every cache-backed
+  skill closed-loop path passed the skill *body* to the cache's writer (the regression guard already
+  wrote whole files), and the installer copied it over the
+  staged SKILL.md, so the agent saw a skill with no frontmatter. Claude Code then named it after its
+  directory and took its description from the first body line. Affected: the saturation band, GEPA's
+  behavioural signal, the closed-loop deploy gate and the compiled-floor probe; all measured a degraded
+  trigger. The cache now gets a writer that installs `reassemble_skill(frontmatter, text)`, the deploy
+  form, with the frontmatter `load_skill` parsed once. It is a required builder argument and never
+  re-read from disk. Bodies stay the cache key, so GEPA, caching and reflection are unchanged.
+  `closed_loop_artifact_format: "whole_file"` marks runs after the fix, in `run_inputs` and on the
+  saturation-ledger row (which aborted pre-flights write without any decision file); skill closed-loop
+  numbers without it are not directly comparable. A ~$3 before/after canary was skipped by owner
+  decision: the fix aligns measurement with what ships whatever it would show, and the pilot exercises
+  whole files. A pre-existing parser quirk (a quoted `---` in YAML) gets its own row.
 
 ## Action items (open)
 
@@ -839,7 +853,8 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (#201 follow-up) | **Deletion report on the tool path** | Tool descriptions have no length limit, and in `healthy` a shrinking tool candidate also deploys on the judge mean alone. The module is artifact-agnostic. | `evolution/tools/evolve_tool.py` (gate path), `pr_automation`, dossier call | **REBUILD (small)** | open |
 | #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **DONE** (core, opt-in, skill path) — `--closed-loop-regression-guard`: unanimity veto over the full suite at R reps, every band; lesion labelling deferred to the pilot — see review log, 2026-12-01 | ✅ |
 | — (#202 follow-up) | **Regression-guard pilot** | The guard is built but unmeasured: what does a legitimate compression cost in false vetoes, and does a gutted candidate get caught, on a real skill and agent? Run through the shipped flag on the saved codebase-summary assets: intact A/A, a gutted candidate, a legitimate compression (~$30, owner-approved spend). Do the frontmatter fix below first. | `--closed-loop-regression-guard`, main checkout `spikes/codebase_summary_coupling/` | **PILOT (owner-approved spend)** | open |
-| — (#202 follow-up) | **Skill closed-loop installs the body without frontmatter** | `SkillFileInstaller.install` writes the candidate *body* as SKILL.md, so Claude Code falls back to the directory name and the body's first line as the description; skill closed-loop runs measure a degraded trigger, not production behaviour (Hermes untested). Same for baseline and candidate, so gates stay internally consistent. Changes every skill closed-loop run, so it lands on its own. | `evolution/validation/artifact_installer.py` (`SkillFileInstaller`), `evolution/skills/evolve_skill.py` (cache + guard bodies) | **FIX (before the pilot)** | open |
+| — (#202 follow-up) | **Skill closed-loop installs the body without frontmatter** | `SkillFileInstaller.install` writes the candidate *body* as SKILL.md, so Claude Code falls back to the directory name and the body's first line as the description; skill closed-loop runs measure a degraded trigger, not production behaviour (Hermes untested). Same for baseline and candidate, so gates stay internally consistent. Changes every skill closed-loop run, so it lands on its own. | `evolution/validation/artifact_installer.py` (`SkillFileInstaller`), `evolution/skills/evolve_skill.py` (cache + guard bodies) | **DONE** — the skill cache's writer installs `reassemble_skill(frontmatter, body)` (the deploy form) with the run's frontmatter snapshot; `run_inputs.closed_loop_artifact_format: "whole_file"` marks new runs — see review log, 2026-12-03 | ✅ |
+| — (found under the frontmatter fix) | **Frontmatter split on any `---`** | `split_frontmatter`/`load_skill` split on the first two `---` anywhere in the file, so a quoted `---` inside a YAML value mis-parses the frontmatter. Shared by deploy and closed-loop alike, so it doesn't make them diverge, but it can corrupt a skill's metadata on reassembly. | `evolution/skills/skill_module.py` (`split_frontmatter`) | **FIX (small)** | open |
 | — (#202 follow-up) | **Lesion labelling for guards** | Restrict the guard to the tasks that depend on the passages a candidate changed (cost) and say which passage each guards (diagnosis): a `suite_discrimination` skill arm with per-rep retention and a passage → task sidecar. Build only if the pilot shows whole-suite re-runs cost too much. | `evolution/validation/suite_discrimination.py`, `evolution/validation/task.py` | **REBUILD (gated on the pilot)** | open |
 | — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **REBUILD (small)** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |

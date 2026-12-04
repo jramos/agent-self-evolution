@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import click
 import dspy
@@ -680,11 +680,26 @@ def _run_regression_guard(
     }
 
 
+def _skill_artifact_writer(frontmatter: str) -> Callable[[str, Path], None]:
+    """A cache ``artifact_writer`` that installs the whole SKILL.md.
+
+    The cache keys and GEPA candidates stay as bodies; the staged file gets
+    the run's frontmatter back, exactly as deploy writes it, so the agent
+    discovers and triggers the skill by its real name and description.
+    """
+
+    def write(text: str, path: Path) -> None:
+        path.write_text(reassemble_skill(frontmatter, text))
+
+    return write
+
+
 def _maybe_build_closed_loop_cache_skill(
     *,
     skill_name: str,
     skill_path: Path,
     baseline_skill_body: str,
+    frontmatter: str,
     suite_path: Optional[Path],
     saturation_threshold: float,
     min_iters: int,
@@ -710,17 +725,15 @@ def _maybe_build_closed_loop_cache_skill(
         sandboxed Claude Code `claude -p` with the candidate skill delivered as
         a plugin). Only the runner is backend-specific; the installer, validator,
         and feedback cache are shared.
-      - ClosedLoopFeedbackCache wired with write_text_artifact (skill bodies
-        are raw text, not MCP manifests) and .md suffix
+      - ClosedLoopFeedbackCache wired with _skill_artifact_writer(frontmatter),
+        which installs reassemble_skill(frontmatter, body) (bodies stay the
+        cache key), and .md suffix
     """
     if suite_path is None:
         return None
     import tempfile
 
-    from evolution.core.closed_loop_feedback import (
-        ClosedLoopFeedbackCache,
-        write_text_artifact,
-    )
+    from evolution.core.closed_loop_feedback import ClosedLoopFeedbackCache
     from evolution.validation.task import TaskSuite
 
     validator = _build_closed_loop_validator_skill(
@@ -743,7 +756,7 @@ def _maybe_build_closed_loop_cache_skill(
         min_iters=min_iters,
         window_size=window_size,
         gate_mode=gate_mode,
-        artifact_writer=write_text_artifact,
+        artifact_writer=_skill_artifact_writer(frontmatter),
         artifact_suffix=".md",
     )
 
@@ -854,6 +867,9 @@ def evolve(
             "regression_guard requires closed_loop_suite_path: the guard re-runs "
             "that suite's tasks on the candidate."
         )
+    # Skill closed-loop installs are whole SKILL.md files; recorded so these runs
+    # can be told apart from earlier body-only ones.
+    closed_loop_artifact_format = "whole_file" if closed_loop_suite_path is not None else None
 
     preset = QUALITY_GATE_PRESETS[quality_gate]
     if quality_gate == "off":
@@ -1151,6 +1167,7 @@ def evolve(
                 skill_name=skill_name,
                 skill_path=skill_path,
                 baseline_skill_body=skill["body"],
+                frontmatter=skill["frontmatter"],
                 suite_path=closed_loop_suite_path,
                 saturation_threshold=closed_loop_saturation_threshold,
                 min_iters=closed_loop_min_iters,
@@ -1174,6 +1191,7 @@ def evolve(
                     skill_name=skill_name,
                     skill_path=skill_path,
                     baseline_skill_body=skill["body"],
+                    frontmatter=skill["frontmatter"],
                     suite_path=closed_loop_suite_path,
                     saturation_threshold=closed_loop_saturation_threshold,
                     min_iters=closed_loop_min_iters,
@@ -1260,6 +1278,7 @@ def evolve(
                             record_saturation_telemetry(
                                 output_dir, sat_report, artifact=skill_name,
                                 artifact_type="skill", proceeded=False,
+                                closed_loop_artifact_format=closed_loop_artifact_format,
                                 abort_reason="non_interactive_deny",
                             )
                             sys.exit(3)
@@ -1268,6 +1287,7 @@ def evolve(
                             record_saturation_telemetry(
                                 output_dir, sat_report, artifact=skill_name,
                                 artifact_type="skill", proceeded=False,
+                                closed_loop_artifact_format=closed_loop_artifact_format,
                                 abort_reason="user_decline",
                             )
                             sys.exit(0)
@@ -1288,6 +1308,7 @@ def evolve(
                 record_saturation_telemetry(
                     output_dir, sat_report, artifact=skill_name,
                     artifact_type="skill", proceeded=True,
+                    closed_loop_artifact_format=closed_loop_artifact_format,
                 )
 
             console.print(f"\n[bold cyan]Running GEPA optimization (budget={gepa_budget})...[/bold cyan]\n")
@@ -1422,6 +1443,7 @@ def evolve(
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
+                        closed_loop_artifact_format=closed_loop_artifact_format,
                     ),
                     "pr_created": disabled_pr_block(),
                 })
@@ -1475,6 +1497,7 @@ def evolve(
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
+                        closed_loop_artifact_format=closed_loop_artifact_format,
                     ),
                 })
                 console.print(f"  Saved failed variant to {failed_path}")
@@ -1518,6 +1541,7 @@ def evolve(
                 gepa_acceptance=config.gepa_acceptance,
                 create_pr=create_pr_flag,
                 regression_guard_reps=regression_guard_reps if regression_guard else None,
+                closed_loop_artifact_format=closed_loop_artifact_format,
             )
 
             use_cl_primary = _should_use_cl_primary(
@@ -1562,10 +1586,9 @@ def evolve(
                 # the search-phase draw that selected this winner (winner's curse).
                 evolved_cl_was_cached = closed_loop_cache.is_cached(evolved_body)
                 try:
-                    # force_run takes the BODY (no YAML frontmatter); the cache
-                    # key was set up with skill["body"] during preflight, so we
-                    # must match that to avoid silently double-spending on the
-                    # evolved eval.
+                    # Bodies are the cache key (the preflight keyed the baseline
+                    # by skill["body"]), so pass the body to avoid double-spending;
+                    # the cache's writer installs it as the whole SKILL.md.
                     evolved_cl_report = closed_loop_cache.force_run(evolved_body)
                 except Exception as exc:  # ValidatorError or downstream
                     cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
@@ -2251,6 +2274,7 @@ def evolve(
                     gepa_acceptance=config.gepa_acceptance,
                     create_pr=create_pr_flag,
                     regression_guard_reps=regression_guard_reps if regression_guard else None,
+                    closed_loop_artifact_format=closed_loop_artifact_format,
                 ),
                 schema_version="5",
             )

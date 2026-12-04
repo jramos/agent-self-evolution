@@ -381,7 +381,7 @@ class TestValidatorBuilder:
         with patch("evolution.validation.hermes_runner.HermesAgentRunner"):
             cache = _maybe_build_closed_loop_cache_skill(
                 skill_name="demo-skill", skill_path=_skill_on_disk(tmp_path),
-                baseline_skill_body=_BASELINE_BODY, suite_path=suite,
+                baseline_skill_body=_BASELINE_BODY, frontmatter=_SKILL_FRONTMATTER, suite_path=suite,
                 saturation_threshold=0.95, min_iters=3, window_size=8,
             )
         assert cache._validator.reps == 1

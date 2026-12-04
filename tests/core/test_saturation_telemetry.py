@@ -203,6 +203,23 @@ class _BadReport:
         raise RuntimeError("boom")
 
 
+def test_record_carries_the_closed_loop_artifact_format(tmp_path):
+    path = record_saturation_telemetry(
+        tmp_path / "output" / "run1", _report(band="healthy", holdout_score=0.7),
+        artifact="s", artifact_type="skill", proceeded=True,
+        closed_loop_artifact_format="whole_file",
+    )
+    assert read_ledger(path)[0]["closed_loop_artifact_format"] == "whole_file"
+
+
+def test_the_artifact_format_defaults_to_none(tmp_path):
+    path = record_saturation_telemetry(
+        tmp_path / "output" / "run1", _report(band="healthy", holdout_score=0.7),
+        artifact="t", artifact_type="tool", proceeded=True,
+    )
+    assert read_ledger(path)[0]["closed_loop_artifact_format"] is None
+
+
 def test_record_never_raises_when_build_fails(tmp_path):
     # build_saturation_telemetry_row does float(sat_report.holdout_score); a
     # malformed report raises inside build, a path append's own guard can't reach.
