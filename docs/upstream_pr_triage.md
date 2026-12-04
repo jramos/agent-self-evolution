@@ -822,6 +822,44 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   numbers without it are not directly comparable. A ~$3 before/after canary was skipped by owner
   decision: the fix aligns measurement with what ships whatever it would show, and the pilot exercises
   whole files. A pre-existing parser quirk (a quoted `---` in YAML) gets its own row.
+- **2026-12-03** — regression-guard pilot (the #202 follow-up) **run; all four arms as pre-registered**.
+  A guard-kernel pilot. It called the shipped `_build_closed_loop_validator_skill` and
+  `_run_regression_guard` directly, with no GEPA, judge or OpenAI. Setup:
+  - **Skill and agent:** the saved codebase-summary skill, Claude Sonnet via `--plugin-dir`, whole
+    SKILL.md files.
+  - **Suite:** the 5-task suite with its zero-LM presence oracle (≥ 6 of 7 docs under `.sop/summary/`
+    or `.summary/`), 3 reps per task.
+  - **Wrappers:** a bounded retry for API overloads and a per-run recorder.
+  - **Pre-registered:** the arms, gates and stop rules were fixed before any paid run. The compression
+    candidate was written, gated and hashed first.
+
+  Results:
+  - **No-op arm, at the start and again at the end:** 5 guards, no veto.
+  - **Gutted arm** (the lesioned skill, missing the `.sop/summary/` convention): all 5 guards vetoed,
+    every candidate rep 0/3. The agent still wrote 2–6 of the 7 docs somewhere. 13 of 15 reps put none
+    at the mandated path and 2 put 2–3 there, all below the oracle's threshold of 6.
+  - **Legitimate compression arm** (57 % shorter; every unit containing a convention literal kept):
+    5 guards, no veto, 7/7 docs at the mandated path.
+  - **Run quality:** baseline passed 60 of 60 reps across arms (zero flips); 0 retries, 0
+    inconclusive; skill fired in 120 of 120 runs; no tool call referenced the oracle.
+  - **Cost and time:** runs took 16–24 s, against the shipped 300 s default timeout. $10.69 for 120
+    runs, about $2.7 and 10 minutes per guarded deploy candidate.
+
+  Scope: what this shows and does not show.
+  - **Kernel only.** It tests the guard kernel, not `evolve()`'s candidate selection, growth gate or
+    decision persistence (those are covered by the flow tests).
+  - **Narrow.** One skill, one model, one convention replicated across five fixtures, one compression
+    candidate, one run per arm.
+  - **Veto by construction.** The gutted arm's lesion removes exactly what the oracle checks, so its
+    veto is expected by design.
+  - **Not measured.** It shows the veto machinery works on this skill, model and convention. It does
+    not estimate false-veto rates or say anything about documentation quality.
+
+  Decisions:
+  - Lesion labelling is parked, since the cost case for it is gone.
+  - Retry and timeout behaviour stays untested: neither was exercised in this capacity window, and
+    529s did swamp an earlier run on these assets.
+  - The guard stays opt-in. Making it the default for skill runs with a suite is a separate decision.
 
 ## Action items (open)
 
@@ -852,10 +890,9 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **DONE** (skill path, observability only) — `evolution/core/deletion_report.py`; `gate_decision.json` `deletion_report`, console line, `--create-pr` body, dossier; the hazard stays open pending #202 — see review log, 2026-12-01 | ✅ |
 | — (#201 follow-up) | **Deletion report on the tool path** | Tool descriptions have no length limit, and in `healthy` a shrinking tool candidate also deploys on the judge mean alone. The module is artifact-agnostic. | `evolution/tools/evolve_tool.py` (gate path), `pr_automation`, dossier call | **REBUILD (small)** | open |
 | #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **DONE** (core, opt-in, skill path) — `--closed-loop-regression-guard`: unanimity veto over the full suite at R reps, every band; lesion labelling deferred to the pilot — see review log, 2026-12-01 | ✅ |
-| — (#202 follow-up) | **Regression-guard pilot** | The guard is built but unmeasured: what does a legitimate compression cost in false vetoes, and does a gutted candidate get caught, on a real skill and agent? Run through the shipped flag on the saved codebase-summary assets: intact A/A, a gutted candidate, a legitimate compression (~$30, owner-approved spend). Do the frontmatter fix below first. | `--closed-loop-regression-guard`, main checkout `spikes/codebase_summary_coupling/` | **PILOT (owner-approved spend)** | open |
+| — (#202 follow-up) | **Regression-guard pilot** | The guard is built but unmeasured: what does a legitimate compression cost in false vetoes, and does a gutted candidate get caught, on a real skill and agent? Run through the shipped flag on the saved codebase-summary assets: intact A/A, a gutted candidate, a legitimate compression (~$30, owner-approved spend). Do the frontmatter fix below first. | `--closed-loop-regression-guard`, main checkout `spikes/codebase_summary_coupling/` | **DONE** — 4/4 arms as pre-registered (no-op ×2 and compression: no veto; gutted: 5/5 guards vetoed), 120 Sonnet runs, $10.69; lesion labelling parked as a result — see review log, 2026-12-03 | ✅ |
 | — (#202 follow-up) | **Skill closed-loop installs the body without frontmatter** | `SkillFileInstaller.install` writes the candidate *body* as SKILL.md, so Claude Code falls back to the directory name and the body's first line as the description; skill closed-loop runs measure a degraded trigger, not production behaviour (Hermes untested). Same for baseline and candidate, so gates stay internally consistent. Changes every skill closed-loop run, so it lands on its own. | `evolution/validation/artifact_installer.py` (`SkillFileInstaller`), `evolution/skills/evolve_skill.py` (cache + guard bodies) | **DONE** — the skill cache's writer installs `reassemble_skill(frontmatter, body)` (the deploy form) with the run's frontmatter snapshot; `run_inputs.closed_loop_artifact_format: "whole_file"` marks new runs — see review log, 2026-12-03 | ✅ |
 | — (found under the frontmatter fix) | **Frontmatter split on any `---`** | `split_frontmatter`/`load_skill` split on the first two `---` anywhere in the file, so a quoted `---` inside a YAML value mis-parses the frontmatter. Shared by deploy and closed-loop alike, so it doesn't make them diverge, but it can corrupt a skill's metadata on reassembly. | `evolution/skills/skill_module.py` (`split_frontmatter`) | **FIX (small)** | open |
-| — (#202 follow-up) | **Lesion labelling for guards** | Restrict the guard to the tasks that depend on the passages a candidate changed (cost) and say which passage each guards (diagnosis): a `suite_discrimination` skill arm with per-rep retention and a passage → task sidecar. Build only if the pilot shows whole-suite re-runs cost too much. | `evolution/validation/suite_discrimination.py`, `evolution/validation/task.py` | **REBUILD (gated on the pilot)** | open |
 | — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **REBUILD (small)** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
@@ -864,6 +901,8 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **INVESTIGATE** — a gate-semantics change; needs group ids past the split | open |
 
 ## Optional / low-value (parked)
+
+- **Lesion labelling for guards** (#202 follow-up) — restrict the regression guard to the tasks that depend on the passages a candidate changed, and say which passage each guard protects (a `suite_discrimination` skill arm plus a passage → task sidecar). Parked by the pilot (review log, 2026-12-03): a full guard re-run cost ≈ $2.7 and ≈ 10 min per deploy candidate (baseline and candidate bodies, 5 tasks × 3 reps), so the cost case is gone. Revisit for attribution, or for a suite large enough that a full re-run is expensive.
 
 - **#136** — its exact-paired-test half is now tracked as the minimum-detectable-effect action
   item above; what remains parked here is the **BCa interval** as an optional
