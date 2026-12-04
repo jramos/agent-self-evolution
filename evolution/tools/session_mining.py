@@ -109,7 +109,7 @@ class HermesToolImporter:
             both into the next pipeline stage. A prompt (by
             ``prompt_dedup_key``) yields one candidate, the first in walk
             order; ``duplicate`` counts the other copies. A prompt mined with
-            more than one tool has no trustworthy label, so all its copies are
+            more than one manifest tool has no trustworthy label, so all its copies are
             dropped and counted as ``conflicting_tool``.
         """
         manifest_names = {t.name for t in manifest.tools}

@@ -276,8 +276,8 @@ def mined_split_group(source: str, session_id: object, task_input: str) -> str:
     become one shared key, or every id-less row would collapse into one group.
 
     Identical prompts in different sessions, or under different sources, still
-    get different keys; the miners keep one copy per ``prompt_dedup_key`` so
-    such a prompt cannot straddle the split.
+    get different group keys; the miners keep one copy per
+    ``prompt_dedup_key`` so such a prompt cannot straddle the split.
     """
     if isinstance(session_id, str) and session_id.strip():
         return f"{source}:session:{session_id.strip()}"
@@ -365,8 +365,8 @@ def cross_split_warning(dataset: EvalDataset) -> Optional[str]:
     return (
         f"{len(shared)} prompt(s) appear in more than one split (train/val "
         f"{counts['train_val']}, train/holdout {counts['train_holdout']}, val/holdout "
-        f"{counts['val_holdout']}); shared between splits, they inflate held-out "
-        f"scores. Regenerate the dataset."
+        f"{counts['val_holdout']}); shared between splits, they inflate validation "
+        f"and holdout scores. Deduplicate or regenerate the dataset."
     )
 
 
