@@ -10,10 +10,13 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 from evolution.core.dataset_builder import (
+    prompt_dedup_key,
     EvalDataset,
     EvalExample,
     GoldenDatasetLoader,
     SyntheticDatasetBuilder,
+    cross_split_duplicate_prompts,
+    cross_split_warning,
     holdout_group_warning,
     mined_split_group,
     split_examples,
@@ -448,6 +451,53 @@ class TestSplitGroupPersistence:
         }) + "\n")
         loaded = EvalDataset.load(tmp_path)
         assert [ex.split_group for ex in loaded.train] == [None]
+
+
+def _prompt_rows(*prompts: str) -> list[EvalExample]:
+    return [EvalExample(task_input=t, expected_behavior="e") for t in prompts]
+
+
+class TestCrossSplitDuplicates:
+    def test_counts_prompts_shared_by_each_pair_of_splits(self):
+        ds = EvalDataset(
+            train=_prompt_rows("Fix the bug", "Add docs"),
+            val=_prompt_rows("fix  the BUG"),
+            holdout=_prompt_rows("Fix the bug", "Other"),
+        )
+        assert cross_split_duplicate_prompts(ds) == {"train_val": 1, "train_holdout": 1, "val_holdout": 1}
+        warning = cross_split_warning(ds)
+        assert warning is not None
+        assert "1 prompt(s) appear in more than one split" in warning
+        assert "train/holdout 1" in warning
+
+    def test_clean_dataset_reports_zeros_and_no_warning(self):
+        ds = EvalDataset(train=_prompt_rows("a", "a"), val=_prompt_rows("b"), holdout=_prompt_rows("c"))
+        assert cross_split_duplicate_prompts(ds) == {"train_val": 0, "train_holdout": 0, "val_holdout": 0}
+        assert cross_split_warning(ds) is None
+
+    def test_empty_dataset_reports_zeros(self):
+        assert cross_split_duplicate_prompts(EvalDataset()) == {"train_val": 0, "train_holdout": 0, "val_holdout": 0}
+        assert cross_split_warning(EvalDataset()) is None
+
+    def test_warns_on_a_prompt_shared_only_by_train_and_val(self):
+        ds = EvalDataset(train=_prompt_rows("a"), val=_prompt_rows("A"), holdout=_prompt_rows("b"))
+        assert cross_split_duplicate_prompts(ds) == {"train_val": 1, "train_holdout": 0, "val_holdout": 0}
+        assert cross_split_warning(ds) is not None
+
+    def test_union_counts_a_prompt_in_all_three_splits_once(self):
+        ds = EvalDataset(train=_prompt_rows("x"), val=_prompt_rows("x"), holdout=_prompt_rows("x", "y"))
+        assert "1 prompt(s) appear in more than one split" in cross_split_warning(ds)
+
+
+class TestPromptDedupKey:
+    def test_whitespace_and_case_do_not_matter(self):
+        assert prompt_dedup_key("Fix  the\nBug ") == prompt_dedup_key("fix the bug")
+
+    def test_only_the_stored_prefix_counts(self):
+        assert prompt_dedup_key("a" * 2000 + "X") == prompt_dedup_key("a" * 2000 + "Y")
+
+    def test_different_words_differ(self):
+        assert prompt_dedup_key("fix the bug") != prompt_dedup_key("fix the bugs")
 
 
 class TestMinedSplitGroup:

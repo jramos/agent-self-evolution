@@ -276,13 +276,23 @@ def mined_split_group(source: str, session_id: object, task_input: str) -> str:
     become one shared key, or every id-less row would collapse into one group.
 
     Identical prompts in different sessions, or under different sources, still
-    get different keys: that is duplicate-example leakage, a separate problem
-    this key does not address.
+    get different group keys; the miners keep one copy per
+    ``prompt_dedup_key`` so such a prompt cannot straddle the split.
     """
     if isinstance(session_id, str) and session_id.strip():
         return f"{source}:session:{session_id.strip()}"
     digest = hashlib.sha256(task_input.encode("utf-8")).hexdigest()
     return f"{source}:prompt:{digest}"
+
+
+def prompt_dedup_key(text: str) -> str:
+    """The key under which two prompts count as the same example.
+
+    Only the first 2000 characters count, since that is all either miner
+    stores; whitespace runs and case are ignored, so a re-typed copy of a
+    prompt matches the original.
+    """
+    return " ".join(text[:2000].split()).casefold()
 
 
 GROUPED_HOLDOUT_HINT = (
@@ -321,6 +331,42 @@ def holdout_group_warning(dataset: EvalDataset, min_holdout_size: int) -> Option
         f"Holdout has {n_rows} rows from only {n_groups} independent groups (a mined "
         f"session counts once); the bootstrap treats them as {n_rows} independent "
         f"observations, so the interval is narrower than the evidence supports."
+    )
+
+
+def _split_prompt_keys(dataset: EvalDataset) -> dict[str, set[str]]:
+    return {
+        name: {prompt_dedup_key(ex.task_input) for ex in getattr(dataset, name)}
+        for name in ("train", "val", "holdout")
+    }
+
+
+def cross_split_duplicate_prompts(dataset: EvalDataset) -> dict[str, int]:
+    """Distinct prompts (by ``prompt_dedup_key``) shared by each pair of splits."""
+    keys = _split_prompt_keys(dataset)
+    return {
+        "train_val": len(keys["train"] & keys["val"]),
+        "train_holdout": len(keys["train"] & keys["holdout"]),
+        "val_holdout": len(keys["val"] & keys["holdout"]),
+    }
+
+
+def cross_split_warning(dataset: EvalDataset) -> Optional[str]:
+    """A warning when any prompt appears in more than one split, else ``None``."""
+    keys = _split_prompt_keys(dataset)
+    shared = (
+        (keys["train"] & keys["val"])
+        | (keys["train"] & keys["holdout"])
+        | (keys["val"] & keys["holdout"])
+    )
+    if not shared:
+        return None
+    counts = cross_split_duplicate_prompts(dataset)
+    return (
+        f"{len(shared)} prompt(s) appear in more than one split (train/val "
+        f"{counts['train_val']}, train/holdout {counts['train_holdout']}, val/holdout "
+        f"{counts['val_holdout']}); shared between splits, they inflate validation "
+        f"and holdout scores. Deduplicate or regenerate the dataset."
     )
 
 

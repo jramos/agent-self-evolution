@@ -307,7 +307,7 @@ sequenceDiagram
     end
 ```
 
-The split goes through the same `split_examples()` helper as the synthetic and golden paths, sourcing ratios from `EvolutionConfig` defaults — so the same N produces the same split shape for ungrouped sources. Mined examples carry a `split_group` keyed by session, and `split_examples` keeps each session whole, so a sessiondb split tracks the configured ratios by cumulative row count rather than exactly.
+The split goes through the same `split_examples()` helper as the synthetic and golden paths, sourcing ratios from `EvolutionConfig` defaults — so the same N produces the same split shape for ungrouped sources. Mined examples carry a `split_group` keyed by session, and `split_examples` keeps each session whole, so a sessiondb split tracks the configured ratios by cumulative row count rather than exactly. Before ranking, `filter_and_score` keeps one message per prompt (`dedupe_mined_messages`), so a prompt repeated across sessions or sources is scored once and cannot straddle the split.
 
 ## Workflow 6: Standalone session importer (preview mode)
 

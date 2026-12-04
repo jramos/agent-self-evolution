@@ -69,7 +69,7 @@ class EvalExample:
 
 `source` is consumed by `_dataset_payload()` to bucket per-source counts in `gate_decision.json`. Empty/None source is bucketed as `"unknown"`.
 
-`split_group` keeps related rows on one side of the train/val/holdout boundary. The session miners set it to `{source}:session:{id}` (or `{source}:prompt:{sha256 of the stored task_input}` when a message has no session id), so turns of one conversation never train on one side and score on the other. `split_examples` gathers rows by key, shuffles the groups with the seed, and assigns each whole group by cumulative row count; an ungrouped row is its own group, so synthetic and golden datasets split exactly as before. The key is written to JSONL only when set; older files without it load as ungrouped, though an older checkout re-saving a newer file drops it.
+`split_group` keeps related rows on one side of the train/val/holdout boundary. The session miners set it to `{source}:session:{id}` (or `{source}:prompt:{sha256 of the stored task_input}` when a message has no session id), so turns of one conversation never train on one side and score on the other. `split_examples` gathers rows by key, shuffles the groups with the seed, and assigns each whole group by cumulative row count; an ungrouped row is its own group, so synthetic and golden datasets split exactly as before. The key is written to JSONL only when set; older files without it load as ungrouped, though an older checkout re-saving a newer file drops it. Because the key is per session, the same prompt typed in two sessions or mined from two sources would get two keys; both miners therefore keep one copy per `prompt_dedup_key` (the stored 2000-character prefix, whitespace collapsed, casefolded) before the split. The skill miner keeps the first copy carrying an assistant response, the tool miner the first copy in walk order, and the tool miner drops a prompt mined with more than one manifest tool entirely.
 
 `category` defaults to `"general"` on skill datasets. Tool-selection datasets produced by `SyntheticDatasetBuilder.generate_tool_selection` populate it with one of `"target_correct"` (target is the correct tool), `"confusable_neighbor"` (a known-confusable neighbor is the correct tool — surfaces cross-tool regressions), or `"regression_detection"` (an unrelated tool is correct — guards against the evolved description "stealing" selections). Bucketed per-category counts are recorded in `gate_decision.json.dataset.categories` on tool-path runs.
 
@@ -356,7 +356,8 @@ Written when any `validate_static` check fails on the evolved artifact (short-ci
   "failed_constraints": ["non_empty"],
   "messages": ["Artifact is empty"],
   "knee_point": { "applied": false, "reason": "no_detailed_results" },
-  "dataset": { "size_total": 60, "size_train": 21, "size_val": 17, "size_holdout": 22, "sources": {"synthetic": 60} }
+  "dataset": { "size_total": 60, "size_train": 21, "size_val": 17, "size_holdout": 22, "sources": {"synthetic": 60},
+               "cross_split_duplicate_prompts": {"train_val": 0, "train_holdout": 0, "val_holdout": 0} }
 }
 ```
 
@@ -518,7 +519,8 @@ Written when `--max-total-cost-usd` is set and cumulative LM cost exceeds the ce
     "size_train":   21,
     "size_val":     17,
     "size_holdout": 22,
-    "sources":     {"synthetic": 60}              // or {"sessiondb_claude_code": 12, "golden": 8, ...}
+    "sources":     {"synthetic": 60},             // or {"sessiondb_claude_code": 12, "golden": 8, ...}
+    "cross_split_duplicate_prompts": {"train_val": 0, "train_holdout": 0, "val_holdout": 0}
   }
 }
 ```
@@ -633,8 +635,14 @@ Runs of `evolution.tools.evolve_tool` write the same schema with four extra top-
 
 | Field | Type | Notes |
 |---|---|---|
-| `dataset.sessiondb_drops` | `dict[str, int]` | Per-reason drop counts across the two pipeline stages. Importer keys: `short_task`, `slash_command`, `secret`, `no_tool_calls`, `non_manifest`. Judge keys: `judge_irrelevant`, `judge_error`, `noisy_middle`, `low_confidence`, `unknown_correct_tool`. Judge keys are absent when zero candidates reached the judge stage. |
+| `dataset.sessiondb_drops` | `dict[str, int]` | Per-reason drop counts across the two pipeline stages. Importer keys: `short_task`, `slash_command`, `secret`, `no_tool_calls`, `non_manifest`, `duplicate` (further copies of a prompt already kept), `conflicting_tool` (every copy of a prompt mined with more than one manifest tool). Judge keys: `judge_irrelevant`, `judge_error`, `noisy_middle`, `low_confidence`, `unknown_correct_tool`. Judge keys are absent when zero candidates reached the judge stage. |
 | `dataset.dropped_non_manifest_count` | `int` | Pulled out of `sessiondb_drops["non_manifest"]` as a top-level int so calibration scripts don't have to know the inner key set. Counts session invocations of tools that exist in the historical session but not in the current manifest under evolution. |
+
+#### Cross-split audit (skill and tool paths)
+
+| Field | Type | Notes |
+|---|---|---|
+| `dataset.cross_split_duplicate_prompts` | `{"train_val": int, "train_holdout": int, "val_holdout": int}` | Present on every decision that carries a `dataset` block, whatever the eval source. Counts distinct prompts (by `prompt_dedup_key`) shared by each pair of splits. Newly mined datasets report zeros; a non-zero count, which also prints a warning, means validation or holdout scores include prompts the optimizer trained on — typically a dataset mined before prompt dedup and reloaded with `--dataset-path` or as a golden set. Deduplicate or regenerate it. Detection only: no split or decision changes. |
 
 #### Grouped-dataset field (skill and tool paths)
 

@@ -42,6 +42,7 @@ from evolution.core.dataset_builder import (
     EvalExample,
     _iter_top_level,
     mined_split_group,
+    prompt_dedup_key,
     split_examples,
 )
 from evolution.core.hermes_provider import resolve_default_lm
@@ -529,7 +530,8 @@ def iter_hermes_sessions():
     (absent, empty, or unreadable) falls back to the legacy
     ``~/.hermes/sessions/*.json`` files (newest-first by mtime). The yielded
     ``messages`` is a list of ``{"role", "content", "tool_calls"}`` dicts —
-    callers do their own pair / tool-call extraction.
+    callers do their own pair / tool-call extraction. User turns have any
+    leading Hermes model-switch note removed on both paths.
 
     Shared by ``HermesSessionImporter`` (skill-path) and
     ``evolution.tools.session_mining`` (tool-path).
@@ -561,7 +563,31 @@ def iter_hermes_sessions():
             continue
 
         session_id = data.get("session_id", session_file.stem)
-        yield session_id, msg_list
+        yield session_id, [
+            {**m, "content": _strip_model_switch_note(m["content"])}
+            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+            else m
+            for m in msg_list
+        ]
+
+
+def dedupe_mined_messages(messages: list[dict]) -> tuple[list[dict], int]:
+    """Keep one message per ``prompt_dedup_key``; return ``(survivors, n_dropped)``.
+
+    Each prompt keeps the position of its first copy. The copy kept is the first
+    one carrying a non-blank assistant response, since the relevance scorer reads it,
+    and otherwise the first copy.
+    """
+    def has_response(msg: dict) -> bool:
+        return bool((msg.get("assistant_response") or "").strip())
+
+    chosen: dict[str, dict] = {}
+    for msg in messages:
+        key = prompt_dedup_key(msg["task_input"])
+        current = chosen.get(key)
+        if current is None or (not has_response(current) and has_response(msg)):
+            chosen[key] = msg
+    return list(chosen.values()), len(messages) - len(chosen)
 
 
 class RelevanceFilter:
@@ -605,6 +631,9 @@ class RelevanceFilter:
     ) -> list[EvalExample]:
         """Filter messages by relevance and generate eval examples.
 
+        Repeated prompts are collapsed first (``dedupe_mined_messages``), so
+        each prompt is ranked and scored once.
+
         Args:
             messages: Raw messages from importers.
             skill_name: Name of the target skill.
@@ -617,6 +646,10 @@ class RelevanceFilter:
         skill_desc = skill_text[:800]
 
         messages = [m for m in messages if m.get("task_input") and m.get("source")]
+        messages, n_duplicates = dedupe_mined_messages(messages)
+        if n_duplicates:
+            logger.info("sessiondb: dropped %d repeated prompt(s) before scoring", n_duplicates)
+            console.print(f"  Dropped {n_duplicates} repeated prompt(s)")
 
         # Strongest first. The candidate-count cap (max_examples * 3) and the
         # examples-count cap (the scoring loop's early break) both consume this

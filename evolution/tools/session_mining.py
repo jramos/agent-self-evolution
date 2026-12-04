@@ -42,6 +42,7 @@ from evolution.core.dataset_builder import (
     EvalDataset,
     EvalExample,
     mined_split_group,
+    prompt_dedup_key,
     split_examples,
 )
 from evolution.core.external_importers import (
@@ -97,13 +98,19 @@ class HermesToolImporter:
             manifest: Current manifest. Used to filter out invocations of
                 tools that aren't being evolved (and don't exist in the
                 manifest under evolution).
-            limit: Cap on emitted candidates. ``0`` means no cap.
+            limit: Cap on emitted candidates, applied after dedup so repeated
+                prompts never use it. ``0`` means no cap. Every session is
+                read either way, since a conflict can surface in any of them.
 
         Returns:
             ``(candidates, drops)`` where ``candidates`` is a list of
             ``{source, task_input, invoked_tool, session_id}`` dicts and
             ``drops`` is a per-reason counter. The orchestrator passes
-            both into the next pipeline stage.
+            both into the next pipeline stage. A prompt (by
+            ``prompt_dedup_key``) yields one candidate, the first in walk
+            order; ``duplicate`` counts the other copies. A prompt mined with
+            more than one manifest tool has no trustworthy label, so all its copies are
+            dropped and counted as ``conflicting_tool``.
         """
         manifest_names = {t.name for t in manifest.tools}
         candidates: list[dict] = []
@@ -113,6 +120,8 @@ class HermesToolImporter:
             "secret": 0,
             "no_tool_calls": 0,
             "non_manifest": 0,
+            "duplicate": 0,
+            "conflicting_tool": 0,
         }
 
         for session_id, msg_list in iter_hermes_sessions():
@@ -146,10 +155,18 @@ class HermesToolImporter:
                     "session_id": session_id,
                 })
 
-                if limit and len(candidates) >= limit:
-                    return candidates, drops
+        by_prompt: dict[str, list[dict]] = {}
+        for cand in candidates:
+            by_prompt.setdefault(prompt_dedup_key(cand["task_input"]), []).append(cand)
+        kept: list[dict] = []
+        for copies in by_prompt.values():
+            if len({c["invoked_tool"] for c in copies}) > 1:
+                drops["conflicting_tool"] += len(copies)
+                continue
+            kept.append(copies[0])
+            drops["duplicate"] += len(copies) - 1
 
-        return candidates, drops
+        return (kept[:limit] if limit else kept), drops
 
 
 def _find_invoked_tool(messages: list[dict], start: int) -> Optional[str]:
@@ -373,7 +390,8 @@ def build_tool_dataset_from_sessions(
     the importer-stage and judge-stage drop counters:
 
     Importer-stage keys (set by ``HermesToolImporter``):
-      short_task, slash_command, secret, no_tool_calls, non_manifest
+      short_task, slash_command, secret, no_tool_calls, non_manifest,
+      duplicate, conflicting_tool
 
     Judge-stage keys (set by ``ToolRelevanceFilter``):
       judge_irrelevant, judge_error, noisy_middle, low_confidence,

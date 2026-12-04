@@ -14,6 +14,7 @@ Tests cover:
   - EvalExample serialization roundtrip
 """
 
+import hashlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from evolution.core.external_importers import (
     _load_skill_text,
     _validate_eval_example,
     build_dataset_from_external,
+    dedupe_mined_messages,
     iter_hermes_sessions,
     main,
     ClaudeCodeImporter,
@@ -565,6 +567,20 @@ class TestIterHermesSessions:
             results = list(iter_hermes_sessions())
 
         assert results == [("abc-123", session["messages"])]
+
+    def test_json_sessions_strip_the_model_switch_note(self, tmp_path):
+        note = "[Note: model was just switched from a to b]"
+        (tmp_path / "s.json").write_text(json.dumps({
+            "session_id": "s",
+            "messages": [
+                {"role": "user", "content": f"{note}\n\nFind the config loader"},
+                {"role": "assistant", "content": f"{note} kept"},
+            ],
+        }))
+        with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
+            [(_, msgs)] = list(iter_hermes_sessions())
+        assert msgs[0]["content"] == "Find the config loader"
+        assert msgs[1]["content"] == f"{note} kept"
 
     def test_skips_malformed_json(self, tmp_path):
         (tmp_path / "bad.json").write_text("{not valid")
@@ -1806,7 +1822,7 @@ class TestRelevanceFilterSplitGroup:
             "categorize message three": "claude-code:session:s2",
         }
 
-    def test_group_uses_stored_truncated_prompt(self, mock_dspy):
+    def test_prompts_equal_after_truncation_are_one_example(self, mock_dspy):
         prefix = "categorize " + "x" * 2100
         messages = [
             {"task_input": prefix + "A", "source": "claude-code"},
@@ -1817,9 +1833,9 @@ class TestRelevanceFilterSplitGroup:
             messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10,
         )
 
-        assert len(examples) == 2
-        assert examples[0].split_group == examples[1].split_group
-        assert examples[0].split_group.startswith("claude-code:prompt:")
+        assert len(examples) == 1
+        stored = (prefix + "A")[:2000]
+        assert examples[0].split_group == "claude-code:prompt:" + hashlib.sha256(stored.encode()).hexdigest()
 
     def test_build_dataset_keeps_sessions_whole(self, mock_dspy, tmp_path):
         messages = [
@@ -1862,6 +1878,79 @@ class TestRelevanceFilterSplitGroup:
 
         reloaded = EvalDataset.load(output)
         assert {ex.split_group for ex in reloaded.all_examples} == set(slots)
+
+
+class TestRelevanceFilterDedup:
+    """One prompt, mined from several sessions or sources, is one example: the
+    copies would otherwise get different split groups and straddle the split."""
+
+    @staticmethod
+    def _msg(source, session, text, response=None):
+        m = {"task_input": text, "source": source, "session_id": session}
+        if response is not None:
+            m["assistant_response"] = response
+        return m
+
+    def test_keeps_one_copy_per_prompt_across_sessions_and_sources(self):
+        survivors, dropped = dedupe_mined_messages([
+            self._msg("claude-code", "s1", "Review the PR"),
+            self._msg("hermes", "s2", "review  the pr"),
+            self._msg("claude-code", "s3", "Something else"),
+        ])
+        assert [m["task_input"] for m in survivors] == ["Review the PR", "Something else"]
+        assert dropped == 1
+
+    def test_prefers_the_copy_with_an_assistant_response(self):
+        survivors, dropped = dedupe_mined_messages([
+            self._msg("claude-code", "s1", "Review the PR"),
+            self._msg("claude-code", "s3", "Other prompt"),
+            self._msg("hermes", "s2", "Review the PR", response="done"),
+        ])
+        assert [m["source"] for m in survivors] == ["hermes", "claude-code"]
+        assert survivors[0]["assistant_response"] == "done"
+        assert dropped == 1
+
+    def test_first_copy_with_a_response_wins_among_several(self):
+        survivors, _ = dedupe_mined_messages([
+            self._msg("copilot", "s1", "Review the PR", response="first"),
+            self._msg("hermes", "s2", "Review the PR", response="second"),
+        ])
+        assert [m["assistant_response"] for m in survivors] == ["first"]
+
+    def test_a_blank_response_does_not_count(self):
+        survivors, _ = dedupe_mined_messages([
+            self._msg("hermes", "s1", "Review the PR", response="   "),
+            self._msg("hermes", "s2", "Review the PR", response="real reply"),
+        ])
+        assert [m["assistant_response"] for m in survivors] == ["real reply"]
+
+    def test_survivors_keep_first_seen_order(self):
+        survivors, _ = dedupe_mined_messages([
+            self._msg("claude-code", "s1", "A"),
+            self._msg("claude-code", "s2", "B"),
+            self._msg("claude-code", "s3", "a"),
+            self._msg("claude-code", "s4", "C"),
+        ])
+        assert [m["task_input"] for m in survivors] == ["A", "B", "C"]
+
+    def test_duplicates_never_reach_the_scorer(self):
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = "test-model"
+        rf.seed = 42
+        rf.scorer = MagicMock(return_value=SimpleNamespace(scoring=_RELEVANT_SCORING))
+        messages = [
+            self._msg("claude-code", "s1", "categorize these notes"),
+            self._msg("claude-code", "s2", "Categorize these  notes"),
+            self._msg("claude-code", "s3", "categorize the inbox"),
+        ]
+        with patch("evolution.core.external_importers.dspy") as mock:
+            mock.context.return_value.__enter__ = MagicMock(return_value=None)
+            mock.context.return_value.__exit__ = MagicMock(return_value=False)
+            examples = rf.filter_and_score(
+                messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+            )
+        assert rf.scorer.call_count == 2
+        assert sorted(ex.task_input for ex in examples) == ["categorize the inbox", "categorize these notes"]
 
 
 class TestScoringJsonScan:

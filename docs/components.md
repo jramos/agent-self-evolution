@@ -112,7 +112,8 @@ Reference of the major modules in `evolution/`. Each entry: what it owns, the pu
 - `ClaudeCodeImporter.extract_messages(limit)` — reads `~/.claude/history.jsonl` (user inputs only).
 - `CopilotImporter.extract_messages(limit)` — reads `~/.copilot/session-state/*/events.jsonl` (user + assistant pairs).
 - `HermesSessionImporter.extract_messages(limit)` — reads `~/.hermes/sessions/*.json` (OpenAI-format messages).
-- `RelevanceFilter(model, seed).filter_and_score(messages, skill_name, skill_text, max_examples)` — two-stage filter: cheap heuristic, then LLM relevance scoring.
+- `RelevanceFilter(model, seed).filter_and_score(messages, skill_name, skill_text, max_examples)` — collapses repeated prompts (`dedupe_mined_messages`), then a cheap heuristic ranking, then LLM relevance scoring.
+- `dedupe_mined_messages(messages) -> (survivors, n_dropped)` — one message per `prompt_dedup_key`, preferring a copy with a non-blank assistant response, at the prompt's first position.
 - `build_dataset_from_external(skill_name, skill_text, sources, output_path, model, max_examples, seed)` — orchestration entry point used by both the standalone CLI (`python -m evolution.core.external_importers`) and `evolve_skill.py`.
 
 **Secret detection** (`SECRET_PATTERNS` regex) runs on every imported message. Anchored to known key formats (Anthropic, OpenRouter, OpenAI, GitHub, Slack, Notion, AWS, PEM private keys, common env-var names, common assignment patterns) to minimize false positives on prose. Matched messages are dropped silently.

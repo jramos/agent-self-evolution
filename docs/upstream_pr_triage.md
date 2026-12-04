@@ -892,6 +892,26 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   Parked (below): `load_skill`'s line-prefix `name`/`description` scan, the static structure check's
   acceptance of an unterminated header, and BOM / `...` closers.
 
+- **2026-12-04** — exact-prompt dedup of mined examples (the #211 follow-up) **fixed**. Session grouping kept a
+  conversation on one side of the split, but the same prompt typed in two sessions, or mined from two sources, got two
+  groups. Evidence (aggregate counts only):
+  - **Cached datasets (local, gitignored):** all 19 skill datasets are synthetic and clean. The one tool dataset,
+    `tools/search_files` (mined before session grouping), has 31 of its 35 holdout rows repeating a train prompt.
+  - **Live tool pool:** 9 of 20 distinct prompts appear in both of its two sessions.
+  - **Live skill pool:** 742 of 5,149 raw messages repeat an earlier prompt; in one skill's candidate pool 10
+    prompts spanned more than one session group.
+
+  Fix: one key, `prompt_dedup_key` (stored 2000-character prefix, whitespace collapsed, casefolded). The skill miner
+  keeps one message per key before ranking, preferring a copy with an assistant response (the scorer reads it), so
+  repeats no longer use candidate slots or scoring calls. The tool miner reads every session, keeps the first copy in
+  walk order (`sessiondb_drops.duplicate`), drops every copy of a prompt mined with more than one manifest
+  tool (`conflicting_tool`), then applies its cap. The legacy Hermes JSON path now strips the model-switch note as the
+  `state.db` path does, so Hermes copies match. Both evolvers record `dataset.cross_split_duplicate_prompts` for every
+  dataset and warn when it is non-zero; it flags `search_files` (15 distinct train/holdout prompts). Replay on local
+  data: no surviving tool prompt spans two sessions; the skill pool's spanning prompts go from 10 to 0. Owner
+  decisions: casefold key; drop multi-tool prompts; audit every dataset. Not done: near-duplicate (fuzzy) matching,
+  and session-level bootstrap (its own row).
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -928,7 +948,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
-| #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **REBUILD** — dedup before the split | open |
+| #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — both miners keep one copy per prompt before the split (the tool miner drops a prompt mined with two tools); `dataset.cross_split_duplicate_prompts` audits every dataset — see review log, 2026-12-04 | ✅ |
 | #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **INVESTIGATE** — a gate-semantics change; needs group ids past the split | open |
 
 ## Optional / low-value (parked)
