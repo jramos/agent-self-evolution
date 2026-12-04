@@ -479,6 +479,11 @@ class TestCrossSplitDuplicates:
         assert cross_split_duplicate_prompts(EvalDataset()) == {"train_val": 0, "train_holdout": 0, "val_holdout": 0}
         assert cross_split_warning(EvalDataset()) is None
 
+    def test_warns_on_a_prompt_shared_only_by_train_and_val(self):
+        ds = EvalDataset(train=_prompt_rows("a"), val=_prompt_rows("A"), holdout=_prompt_rows("b"))
+        assert cross_split_duplicate_prompts(ds) == {"train_val": 1, "train_holdout": 0, "val_holdout": 0}
+        assert cross_split_warning(ds) is not None
+
     def test_union_counts_a_prompt_in_all_three_splits_once(self):
         ds = EvalDataset(train=_prompt_rows("x"), val=_prompt_rows("x"), holdout=_prompt_rows("x", "y"))
         assert "1 prompt(s) appear in more than one split" in cross_split_warning(ds)
