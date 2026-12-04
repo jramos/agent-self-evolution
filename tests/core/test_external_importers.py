@@ -566,6 +566,20 @@ class TestIterHermesSessions:
 
         assert results == [("abc-123", session["messages"])]
 
+    def test_json_sessions_strip_the_model_switch_note(self, tmp_path):
+        note = "[Note: model was just switched from a to b]"
+        (tmp_path / "s.json").write_text(json.dumps({
+            "session_id": "s",
+            "messages": [
+                {"role": "user", "content": f"{note}\n\nFind the config loader"},
+                {"role": "assistant", "content": f"{note} kept"},
+            ],
+        }))
+        with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
+            [(_, msgs)] = list(iter_hermes_sessions())
+        assert msgs[0]["content"] == "Find the config loader"
+        assert msgs[1]["content"] == f"{note} kept"
+
     def test_skips_malformed_json(self, tmp_path):
         (tmp_path / "bad.json").write_text("{not valid")
         with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):

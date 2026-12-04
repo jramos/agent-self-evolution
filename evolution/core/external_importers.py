@@ -561,7 +561,12 @@ def iter_hermes_sessions():
             continue
 
         session_id = data.get("session_id", session_file.stem)
-        yield session_id, msg_list
+        yield session_id, [
+            {**m, "content": _strip_model_switch_note(m["content"])}
+            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+            else m
+            for m in msg_list
+        ]
 
 
 class RelevanceFilter:
