@@ -42,6 +42,7 @@ from evolution.core.dataset_builder import (
     EvalExample,
     _iter_top_level,
     mined_split_group,
+    prompt_dedup_key,
     split_examples,
 )
 from evolution.core.hermes_provider import resolve_default_lm
@@ -569,6 +570,22 @@ def iter_hermes_sessions():
         ]
 
 
+def dedupe_mined_messages(messages: list[dict]) -> tuple[list[dict], int]:
+    """Keep one message per ``prompt_dedup_key``; return ``(survivors, n_dropped)``.
+
+    Each prompt keeps the position of its first copy. The copy kept is the first
+    one carrying an assistant response, since the relevance scorer reads it,
+    and otherwise the first copy.
+    """
+    chosen: dict[str, dict] = {}
+    for msg in messages:
+        key = prompt_dedup_key(msg["task_input"])
+        current = chosen.get(key)
+        if current is None or (not current.get("assistant_response") and msg.get("assistant_response")):
+            chosen[key] = msg
+    return list(chosen.values()), len(messages) - len(chosen)
+
+
 class RelevanceFilter:
     """Use LLM-as-judge to determine which messages are relevant to a skill.
 
@@ -622,6 +639,10 @@ class RelevanceFilter:
         skill_desc = skill_text[:800]
 
         messages = [m for m in messages if m.get("task_input") and m.get("source")]
+        messages, n_duplicates = dedupe_mined_messages(messages)
+        if n_duplicates:
+            logger.info("sessiondb: dropped %d repeated prompt(s) before scoring", n_duplicates)
+            console.print(f"  Dropped {n_duplicates} repeated prompt(s)")
 
         # Strongest first. The candidate-count cap (max_examples * 3) and the
         # examples-count cap (the scoring loop's early break) both consume this

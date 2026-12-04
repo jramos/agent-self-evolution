@@ -10,6 +10,7 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 from evolution.core.dataset_builder import (
+    prompt_dedup_key,
     EvalDataset,
     EvalExample,
     GoldenDatasetLoader,
@@ -448,6 +449,17 @@ class TestSplitGroupPersistence:
         }) + "\n")
         loaded = EvalDataset.load(tmp_path)
         assert [ex.split_group for ex in loaded.train] == [None]
+
+
+class TestPromptDedupKey:
+    def test_whitespace_and_case_do_not_matter(self):
+        assert prompt_dedup_key("Fix  the\nBug ") == prompt_dedup_key("fix the bug")
+
+    def test_only_the_stored_prefix_counts(self):
+        assert prompt_dedup_key("a" * 2000 + "X") == prompt_dedup_key("a" * 2000 + "Y")
+
+    def test_different_words_differ(self):
+        assert prompt_dedup_key("fix the bug") != prompt_dedup_key("fix the bugs")
 
 
 class TestMinedSplitGroup:

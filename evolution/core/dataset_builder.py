@@ -276,13 +276,23 @@ def mined_split_group(source: str, session_id: object, task_input: str) -> str:
     become one shared key, or every id-less row would collapse into one group.
 
     Identical prompts in different sessions, or under different sources, still
-    get different keys: that is duplicate-example leakage, a separate problem
-    this key does not address.
+    get different keys; the miners keep one copy per ``prompt_dedup_key`` so
+    such a prompt cannot straddle the split.
     """
     if isinstance(session_id, str) and session_id.strip():
         return f"{source}:session:{session_id.strip()}"
     digest = hashlib.sha256(task_input.encode("utf-8")).hexdigest()
     return f"{source}:prompt:{digest}"
+
+
+def prompt_dedup_key(text: str) -> str:
+    """The key under which two prompts count as the same example.
+
+    Only the first 2000 characters count, since that is all either miner
+    stores; whitespace runs and case are ignored, so a re-typed copy of a
+    prompt matches the original.
+    """
+    return " ".join(text[:2000].split()).casefold()
 
 
 GROUPED_HOLDOUT_HINT = (
