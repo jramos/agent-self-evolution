@@ -415,6 +415,12 @@ class TestMisuse:
         assert result.exit_code == 0, result.output
         assert ev.call_args.kwargs["regression_guard"] is False
 
+    def test_cli_opt_out_without_a_suite_is_not_an_error(self):
+        with patch("evolution.skills.evolve_skill.evolve") as ev:
+            result = CliRunner().invoke(main, ["--skill", "x", "--no-closed-loop-regression-guard"])
+        assert result.exit_code == 0, result.output
+        assert ev.call_args.kwargs["regression_guard"] is False
+
     def test_evolve_requires_a_suite(self):
         with pytest.raises(ValueError, match="regression_guard"):
             evolve(skill_name="x", regression_guard=True, closed_loop_suite_path=None)
