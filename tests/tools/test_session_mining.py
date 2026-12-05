@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,6 +75,70 @@ class TestHermesToolImporterFromStateDb:
         with patch.object(HermesSessionImporter, "STATE_DB", db):
             candidates, _drops = HermesToolImporter.extract_candidates(manifest)
         assert len(candidates) == 1
+
+
+class TestImporterDedup:
+    """One prompt is one candidate however many sessions it was mined from; a
+    prompt mined with different tools is ambiguous and is dropped. The JSON
+    walk is newest-first, so each test pins mtimes and "first" means walk order."""
+
+    @staticmethod
+    def _sessions(session_dir: Path, specs: list[tuple[str, str]]) -> None:
+        for i, (prompt, tool) in enumerate(specs):
+            name = f"s{i + 1}"
+            _write_session(session_dir, name, [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "tool_calls": [{"function": {"name": tool}}]},
+            ], session_id=name)
+            stamp = 1_000_000 - i
+            os.utime(session_dir / f"{name}.json", (stamp, stamp))
+
+    def test_same_prompt_same_tool_keeps_the_first(self, manifest, session_dir):
+        self._sessions(session_dir, [
+            ("Find the config files", "search_files"),
+            ("find  the Config files", "search_files"),
+        ])
+        candidates, drops = HermesToolImporter.extract_candidates(manifest)
+        assert [(c["task_input"], c["session_id"]) for c in candidates] == [("Find the config files", "s1")]
+        assert drops["duplicate"] == 1
+        assert drops["conflicting_tool"] == 0
+
+    def test_prompt_mined_with_two_tools_is_dropped(self, manifest, session_dir):
+        self._sessions(session_dir, [
+            ("Find the config files", "search_files"),
+            ("find  the config files", "read_file"),
+            ("List the test modules", "search_files"),
+        ])
+        candidates, drops = HermesToolImporter.extract_candidates(manifest)
+        assert [c["task_input"] for c in candidates] == ["List the test modules"]
+        assert drops["conflicting_tool"] == 2
+        assert drops["duplicate"] == 0
+
+    def test_duplicates_do_not_consume_the_limit(self, manifest, session_dir):
+        self._sessions(session_dir, [
+            ("Prompt A for the search", "search_files"),
+            ("Prompt A for the search", "search_files"),
+            ("Prompt B for the search", "search_files"),
+            ("Prompt C for the search", "search_files"),
+        ])
+        candidates, drops = HermesToolImporter.extract_candidates(manifest, limit=2)
+        assert [c["task_input"] for c in candidates] == ["Prompt A for the search", "Prompt B for the search"]
+        assert drops["duplicate"] == 1
+
+    def test_conflicts_beyond_the_limit_are_still_counted(self, manifest, session_dir):
+        self._sessions(session_dir, [
+            ("Prompt B for the search", "search_files"),
+            ("Prompt A for the search", "search_files"),
+            ("Prompt A for the search", "read_file"),
+        ])
+        candidates, drops = HermesToolImporter.extract_candidates(manifest, limit=1)
+        assert [c["task_input"] for c in candidates] == ["Prompt B for the search"]
+        assert drops["conflicting_tool"] == 2
+
+    def test_drop_keys_always_present(self, manifest, session_dir):
+        _, drops = HermesToolImporter.extract_candidates(manifest)
+        assert drops["duplicate"] == 0
+        assert drops["conflicting_tool"] == 0
 
 
 class TestExtractToolName:

@@ -78,6 +78,8 @@ from evolution.core.dataset_builder import (
     EvalDataset,
     GoldenDatasetLoader,
     SyntheticDatasetBuilder,
+    cross_split_duplicate_prompts,
+    cross_split_warning,
     holdout_group_warning,
     split_group_counts,
 )
@@ -150,6 +152,7 @@ def _dataset_payload(dataset: EvalDataset) -> dict[str, Any]:
         "size_val": len(dataset.val),
         "size_holdout": len(dataset.holdout),
         "sources": sources,
+        "cross_split_duplicate_prompts": cross_split_duplicate_prompts(dataset),
     }
     groups = split_group_counts(dataset)
     if groups is not None:
@@ -1042,6 +1045,9 @@ def evolve(
             group_warning = holdout_group_warning(dataset, config.min_holdout_size)
             if group_warning is not None:
                 console.print(f"[yellow]⚠ {group_warning}[/yellow]")
+            split_warning = cross_split_warning(dataset)
+            if split_warning is not None:
+                console.print(f"[yellow]⚠ {split_warning}[/yellow]")
 
             # A 1-2 example holdout has stdev ~0.2 — the bootstrap CI swamps any
             # real lift signal. Raise eval_dataset_size or holdout_ratio rather

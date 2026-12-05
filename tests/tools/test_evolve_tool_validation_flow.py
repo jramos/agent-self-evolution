@@ -760,6 +760,7 @@ class TestEvalSourceSessiondb:
         # All importer drop keys present even when zero candidates surfaced.
         assert set(result["importer_drops"]) == {
             "short_task", "slash_command", "secret", "no_tool_calls", "non_manifest",
+            "duplicate", "conflicting_tool",
         }
         assert result["invoked_tool_distribution"] == {}
         # No gate_decision.json should have been written.
@@ -1098,6 +1099,19 @@ class TestToolDatasetPayloadSplitGroups:
         json.dumps(payload)
 
 
+class TestToolDatasetPayloadCrossSplit:
+    def test_reports_prompts_shared_between_splits(self):
+        from evolution.tools.evolve_tool import _dataset_payload
+
+        ds = EvalDataset(
+            train=[EvalExample(task_input="Write the file", expected_behavior="write_file")],
+            holdout=[EvalExample(task_input="write  the file", expected_behavior="write_file")],
+        )
+        assert _dataset_payload(ds)["cross_split_duplicate_prompts"] == {
+            "train_val": 0, "train_holdout": 1, "val_holdout": 0,
+        }
+
+
 class TestToolGroupedDatasetConsoleWiring:
     """The few-sessions warning and the exit hint must reach the operator
     on the tool path too."""
@@ -1137,6 +1151,12 @@ class TestToolGroupedDatasetConsoleWiring:
         code, out = self._run(tmp_path, rows)
         assert code == 1
         assert "the bootstrap treats them as" not in out
+        assert "shared between splits" not in out
+
+    def test_warns_when_a_prompt_is_in_two_splits(self, tmp_path):
+        rows = [EvalExample(task_input=f"t{i % 30}", expected_behavior="write_file") for i in range(60)]
+        _, out = self._run(tmp_path, rows)
+        assert "shared between splits" in out
 
     def test_holdout_exit_has_no_session_hint_when_ungrouped(self, tmp_path):
         rows = [EvalExample(task_input=f"t{i}", expected_behavior="write_file") for i in range(12)]
