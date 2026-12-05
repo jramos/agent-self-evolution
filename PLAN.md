@@ -1191,7 +1191,8 @@ the agent already has it.
    not cover. Require one fresh paired baseline-vs-winner run at gate time
    (evolution tier), with the noise-aware required-gain calibrated for the
    fresh draw. Separately budgeted — **not** shareable across tiers — an
-   opt-in deploy-tier non-inferiority check, sold as a regression guard, not
+   deploy-tier non-inferiority check (on by default for skill runs with a
+   closed-loop suite), sold as a regression guard, not
    an overfitting detector (capable tiers saturate). Its weak-tier-improvement
    framing is funded **iff item 7 finds a mid-band tier.** *Effort M.*
 
