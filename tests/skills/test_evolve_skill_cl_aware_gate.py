@@ -276,6 +276,7 @@ def _run_evolve(
         closed_loop_agent_model="openai/gpt-5-mini",
         max_total_cost_usd=5.0,
         skip_preflight=True,
+        regression_guard=False,
     )
     if extra_kwargs:
         kwargs.update(extra_kwargs)

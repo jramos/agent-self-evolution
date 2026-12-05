@@ -23,6 +23,7 @@ def build_run_inputs(
     create_pr: bool,
     fitness_profile: Optional[str] = None,
     enable_confusable_bucket: Optional[bool] = None,
+    regression_guard: Optional[bool] = None,
     regression_guard_reps: Optional[int] = None,
     closed_loop_artifact_format: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -48,9 +49,10 @@ def build_run_inputs(
         run_inputs["fitness_profile"] = fitness_profile
     if enable_confusable_bucket is not None:
         run_inputs["enable_confusable_bucket"] = enable_confusable_bucket
-    if regression_guard_reps is not None:
-        run_inputs["regression_guard"] = True
-        run_inputs["regression_guard_reps"] = regression_guard_reps
+    if regression_guard is not None:
+        run_inputs["regression_guard"] = regression_guard
+        if regression_guard:
+            run_inputs["regression_guard_reps"] = regression_guard_reps
     if closed_loop_artifact_format is not None:
         run_inputs["closed_loop_artifact_format"] = closed_loop_artifact_format
     return run_inputs
