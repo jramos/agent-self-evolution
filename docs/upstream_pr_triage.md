@@ -917,11 +917,14 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   after the pilot). `--closed-loop-regression-guard` is now an on/off pair, unset by default; `evolve()` turns an
   unset guard on exactly when a suite is given. `--no-closed-loop-regression-guard` opts out, recorded as
   `run_inputs.regression_guard: false` on every decision (absent when there is no suite), so an opt-out is
-  distinguishable from a run without a suite. Owner decisions: a guard crash still aborts the run
+  distinguishable from a run without a suite. The orchestrator's skills adapter passes a spec's
+  `closed_loop_regression_guard: false` as `--no-closed-loop-regression-guard` (it used to drop a false flag,
+  which would now leave the guard on). Owner decisions: a guard crash still aborts the run
   (`regression_guard_failed`); the opt-out is recorded. Basis: the pilot (no false veto on a no-op or a 57%
   compression, 5/5 vetoes on a gutted candidate, ≈ $2.7 and ≈ 10 min per guarded candidate), and a noise-only
-  false-veto bound of p³(1−p)³ ≤ 1/64 per task. Unchanged and documented: a timed-out or errored rep is an
-  abstention, so it makes the task inconclusive rather than vetoing; a `--max-total-cost-usd` cap can abort a run
+  false-veto bound of p³(1−p)³ ≤ 1/64 per task. Unchanged and documented: an agent timeout or runner error in a rep is
+  an abstention, so it makes the task inconclusive rather than vetoing (a timeout of the suite's own test command
+  counts as a fail); a `--max-total-cost-usd` cap can abort a run
   on the guard's extra spend. Possible follow-up, not done: the guard re-reads the suite file, so a suite edited
   or deleted mid-run makes the guard fail (and the run abort).
 
