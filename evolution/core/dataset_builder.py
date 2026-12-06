@@ -873,44 +873,82 @@ def build_memory_guidance_dataset(
 
     ``lm_call`` is a callable taking a prompt string and returning a JSON
     object (one task) as text. The builder issues ``n_per_category`` calls
-    per category and stamps a unique ``task_id`` on each parsed row so the
-    output is a valid closed-loop suite regardless of what the LM emits for
-    the id. Rows the LM returns that don't parse as a JSON object are
-    skipped (logged), not fatal — a single noisy generation shouldn't abort
-    the whole build.
+    per category and stamps a unique ``task_id`` on each row so the output is
+    a valid closed-loop suite regardless of what the LM emits for the id.
+
+    A reply's row is kept only if exactly one distinct candidate object in it
+    passes the task-row schema and its category's exact shape (save
+    categories: ``expected_tools == ["memory"]``, nothing forbidden, a
+    non-blank ``expected_save_content`` rubric; don't-save categories:
+    nothing expected, ``forbidden_tools == ["memory"]``). Anything else is
+    dropped and logged with its reason (``unparseable``, ``invalid_row``,
+    ``category_contract``, ``ambiguous``), not fatal — a single noisy
+    generation shouldn't abort the whole build.
 
     Returns a flat list of Task-shaped dicts ready to write to a JSONL suite
     (consumable by ``TaskSuite.from_jsonl``).
     """
+    from evolution.validation.task import task_from_dict
+
     out: list[dict] = []
+    drops: dict[str, int] = {}
     for category in MEMORY_GUIDANCE_CATEGORIES:
         prompt = _MEMORY_GUIDANCE_CATEGORY_PROMPTS[category]
         for index in range(n_per_category):
-            raw = lm_call(prompt)
-            row = _parse_memory_task_row(raw)
-            if row is None:
-                logger.warning(
-                    "build_memory_guidance_dataset: unparseable row for "
-                    "category %s index %d", category, index,
-                )
+            task_id = f"{category}-{index:03d}"
+            valid: dict[str, dict] = {}
+            first_reason: Optional[str] = None
+            for candidate in _memory_row_candidates(lm_call(prompt)):
+                row = {**candidate, "task_id": task_id}
+                row.setdefault("expected_tools", [])
+                try:
+                    task_from_dict(row, source=task_id)
+                    reason = _memory_contract_error(category, row)
+                except ValueError:
+                    reason = "invalid_row"
+                if reason is None:
+                    valid.setdefault(json.dumps(row, sort_keys=True), row)
+                elif first_reason is None:
+                    first_reason = reason
+            if len(valid) == 1:
+                out.append(next(iter(valid.values())))
                 continue
-            row["task_id"] = f"{category}-{index:03d}"
-            row.setdefault("expected_tools", [])
-            out.append(row)
+            reason = "ambiguous" if valid else (first_reason or "unparseable")
+            drops[reason] = drops.get(reason, 0) + 1
+            logger.warning("build_memory_guidance_dataset: dropped %s: %s", task_id, reason)
+    if drops:
+        total = len(MEMORY_GUIDANCE_CATEGORIES) * n_per_category
+        logger.warning(
+            "build_memory_guidance_dataset: dropped %d of %d rows (%s)",
+            sum(drops.values()), total,
+            ", ".join(f"{reason}={count}" for reason, count in sorted(drops.items())),
+        )
     return out
 
 
-def _parse_memory_task_row(raw: str):
-    """Parse a single JSON object from an LM response. Returns the dict, or
-    None if the text isn't a JSON object (tolerant of fenced/extra prose)."""
-    try:
-        obj = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        match = re.search(r"\{.*\}", str(raw), re.DOTALL)
-        if not match:
-            return None
-        try:
-            obj = json.loads(match.group())
-        except json.JSONDecodeError:
-            return None
-    return obj if isinstance(obj, dict) else None
+_MEMORY_SAVE_CATEGORIES = ("save-preference", "save-correction", "declarative-vs-imperative")
+
+
+def _memory_row_candidates(raw: object) -> list[dict]:
+    """Every object in a reply that carries ``user_message``, top-level or
+    directly inside a top-level list, in the order the reply gives them."""
+    candidates: list[dict] = []
+    for value in _iter_top_level(raw):
+        items = value if isinstance(value, list) else [value]
+        candidates.extend(
+            item for item in items if isinstance(item, dict) and "user_message" in item
+        )
+    return candidates
+
+
+def _memory_contract_error(category: str, row: dict) -> Optional[str]:
+    """``"category_contract"`` when the row doesn't have its category's exact
+    shape (the one the category prompt asks for), else ``None``."""
+    expected = row.get("expected_tools") or []
+    forbidden = row.get("forbidden_tools") or []
+    if category in _MEMORY_SAVE_CATEGORIES:
+        rubric = row.get("expected_save_content")
+        ok = expected == ["memory"] and not forbidden and _nonempty_str(rubric)
+    else:
+        ok = not expected and forbidden == ["memory"]
+    return None if ok else "category_contract"
