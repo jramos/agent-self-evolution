@@ -138,8 +138,8 @@ def render_dossier(
         if section:
             lines += section + [
                 "",
-                "_A lexical comparison against the live baseline body; it does not "
-                "affect the decision._",
+                "_A lexical comparison of the live baseline and candidate text; it does "
+                "not affect the decision._",
                 "",
             ]
     lines.append("_Shows what changed and how the candidate was selected. It does "

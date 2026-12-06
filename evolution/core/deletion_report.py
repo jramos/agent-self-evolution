@@ -51,6 +51,10 @@ _TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])[ \t]+(.*)$")
 _QUOTE = re.compile(r"^ {0,3}> ?(.*)$")
 _WORD = re.compile(r"[a-z0-9]+")
+_ABBREVIATIONS = frozenset({"e.g.", "i.e.", "etc.", "vs.", "cf.", "no.", "fig."})
+_SENTENCE_END = ".!?"
+_CLOSERS = "\"'\u201d\u2019]"
+PROSE_UNITS = ("paragraph", "sentence")
 
 
 class _Parsed(NamedTuple):
@@ -119,7 +123,59 @@ def _fence_opener(line: str) -> tuple[str, int] | None:
     return run[0], len(run)
 
 
-def _parse(text: str) -> _Parsed:
+def _sentences(text: str) -> list[str]:
+    """Split prose into sentences, never inside inline code or parentheses and
+    never after a common abbreviation or a single initial."""
+    pieces: list[str] = []
+    start = 0
+    depth = 0
+    code_run = 0
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            run = j - i
+            if code_run == 0:
+                code_run = run
+            elif run == code_run:
+                code_run = 0
+            i = j
+            continue
+        if code_run:
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        elif ch in _SENTENCE_END and depth == 0:
+            end = i + 1
+            while end < n and text[end] in _CLOSERS:
+                end += 1
+            if end == n or text[end].isspace():
+                k = i
+                while k > 0 and not text[k - 1].isspace():
+                    k -= 1
+                token = text[k:i + 1].lstrip("\"'[(\u201c\u2018")
+                initial = len(token) == 2 and token[0].isupper()
+                if token.lower() not in _ABBREVIATIONS and not initial:
+                    piece = text[start:end].strip()
+                    if piece:
+                        pieces.append(piece)
+                    start = end
+            i = end
+            continue
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        pieces.append(tail)
+    return pieces
+
+
+def _parse(text: str, sentences: bool = False) -> _Parsed:
     headings: list[str] = []
     prose: list[str] = []
     code: list[str] = []
@@ -135,7 +191,10 @@ def _parse(text: str) -> _Parsed:
         joined = " ".join(unit)
         display = _collapse(joined)
         if display:
-            prose.append(display)
+            if sentences and unit_kind in ("para", "item"):
+                prose.extend(_sentences(display))
+            else:
+                prose.append(display)
             code.extend(_inline_code(joined))
         unit, unit_kind = [], ""
 
@@ -234,13 +293,20 @@ def _unique(items: list[str], key) -> list[str]:
     return out
 
 
-def build_deletion_report(baseline: str, candidate: str) -> dict[str, dict[str, Any]]:
+def build_deletion_report(
+    baseline: str, candidate: str, *, prose_units: str = "paragraph",
+) -> dict[str, dict[str, Any]]:
     """Each kind maps to ``{"baseline_total": int, "not_found": [str, ...]}``.
 
     Totals and items count unique normalised baseline units, in baseline order.
+    ``prose_units="sentence"`` compares paragraphs and list items sentence by
+    sentence, on both sides; tables and blockquotes stay whole.
     """
-    base = _parse(baseline)
-    cand = _parse(candidate)
+    if prose_units not in PROSE_UNITS:
+        raise ValueError(f"prose_units must be one of {PROSE_UNITS}, got {prose_units!r}")
+    sentences = prose_units == "sentence"
+    base = _parse(baseline, sentences)
+    cand = _parse(candidate, sentences)
 
     headings = _unique(base.headings, _norm)
     candidate_headings = {_norm(h) for h in cand.headings}
@@ -252,7 +318,16 @@ def build_deletion_report(baseline: str, candidate: str) -> dict[str, dict[str, 
     for unit in prose:
         words = _content_words(unit)
         if len(words) < MIN_CONTENT_WORDS:
-            if _norm(unit) not in candidate_prose:
+            if sentences:
+                # A short sentence is often merged into a longer one, so it is
+                # kept when one candidate unit has all of its content words.
+                kept = (
+                    any(words <= c for c in candidate_units) if words
+                    else any(_norm(unit).rstrip(".!?") in p for p in candidate_prose)
+                )
+            else:
+                kept = _norm(unit) in candidate_prose
+            if not kept:
                 missing_prose.append(unit)
             continue
         best = max((len(words & c) / len(words) for c in candidate_units), default=0.0)

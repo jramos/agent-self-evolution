@@ -580,9 +580,9 @@ Present whenever the guard is on — by default on every skill run with a closed
 
 `"whole_file"` on every written decision of a skill run given `--closed-loop-during-evolution`. It means the closed-loop validator installed `reassemble_skill(frontmatter, body)`, the same file deploy writes, for every baseline, candidate and floor probe. Runs without the field predate that change. They installed the body alone, so Claude Code fell back to the directory name and first body line as the skill's description, and their saturation bands, closed-loop pass rates and gate verdicts are not directly comparable with `"whole_file"` runs. The field is absent on runs without a suite and on the tool path. The saturation ledger (`saturation_ledger.jsonl`) carries the same `closed_loop_artifact_format` on each skill row. Rows for aborted pre-flights have no `gate_decision.json` to join to, so the ledger marks them itself. Tool rows record `null`.
 
-### `deletion_report` block (skill path)
+### `deletion_report` block (skill and tool paths)
 
-What the live baseline body contains that the artifact this run wrote does not. That artifact is `evolved_skill.md` on deploy, or `evolved_FAILED.md` on reject; it is the compiled floor when the floor deployed, or when a floor deploy was rejected afterwards (by the regression guard or the benchmark hook). Like `win_loss`, the deploy/reject logic never reads it. It exists because a shrinking candidate needs no improvement to deploy, so in the `healthy` band the judge's holdout mean is its only deploy evidence.
+What the live baseline contains that the artifact this run wrote does not. On the skill path the artifact is `evolved_skill.md` on deploy, or `evolved_FAILED.md` on reject; it is the compiled floor when the floor deployed, or when a floor deploy was rejected afterwards (by the regression guard or the benchmark hook). Like `win_loss`, the deploy/reject logic never reads it. It exists because a shrinking candidate needs no improvement to deploy, so in the `healthy` band the judge's holdout mean is its only deploy evidence.
 
 ```json
 "deletion_report": {
@@ -592,14 +592,15 @@ What the live baseline body contains that the artifact this run wrote does not. 
 }
 ```
 
-- Bodies are compared, not full files; frontmatter is carried over unchanged.
+- Skill path: bodies are compared, not full files; frontmatter is carried over unchanged.
+- Tool path: the target tool's `description` string is compared, baseline against candidate; other tools in the manifest are not. Prose is split into **sentences** there (`prose_units="sentence"`), because most tool descriptions are a single paragraph and a paragraph-level comparison hides a dropped sentence. The splitter never splits inside inline code or parentheses or after a common abbreviation, and tables and blockquotes stay whole. A short sentence (fewer than three content words) counts as kept when one candidate sentence contains all of its content words, so merging two short sentences isn't reported. On 82 real descriptions, sentence units listed a dropped sentence 90–96% of the time (paragraph units 17–20%) and flagged 4 of 25 hand-written meaning-preserving paraphrases (paragraph units 1 of 25).
 - `baseline_total` counts unique baseline units of that kind. `not_found` lists them in baseline order.
 - **Headings** are ATX or setext headings, matched on normalised text.
 - **Code** is each inline span and each non-empty fenced-block line, matched exactly after whitespace is collapsed. A changed flag therefore lists the old command.
 - **Prose** units are paragraphs, each list item, each table row, and blockquotes. A unit is listed when no single candidate unit keeps at least half of its content words, i.e. ASCII words of three or more characters that aren't common function words. A unit with fewer than three content words is matched on normalised text (case and whitespace) instead, as is non-Latin prose, which has no content words. This is a lexical test: a reworded unit can be listed, and a deleted near-duplicate of a surviving unit is not.
 - A comment block (`<!-- … -->` starting a line and closed later) is skipped. A mid-line or never-closed `<!--` is ordinary text. Fences may be indented, e.g. under a list item.
 - **Not recognised:** indented (non-fenced) code blocks, tables without leading pipes, and setext headings over multi-line paragraphs. These are read as prose.
-- The block is present on every growth-quality-gate outcome, including closed-loop-primary rejects on the main path. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, the `cl_eval_failed` and `cl_eval_incomplete` aborts, and the cost-ceiling abort.
+- The block is present on every growth-quality-gate outcome on both paths, including closed-loop-primary rejects and benchmark failures on the main path. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, the `cl_eval_failed` and `cl_eval_incomplete` aborts, and the cost-ceiling abort.
 - It is `null` if the report could not be built. That failure is logged and never affects the decision.
 - It's an additive key, so `schema_version` stays `"5"`.
 
