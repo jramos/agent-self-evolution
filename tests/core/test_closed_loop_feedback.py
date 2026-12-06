@@ -480,6 +480,7 @@ class TestArtifactWriterInjection:
         baseline_text = cache._baseline_path.read_text()
         assert cache._baseline_path.suffix == ".json"
         parsed = json.loads(baseline_text)
+        assert len(parsed["tools"]) == 1
         assert parsed["tools"][0]["name"] == "write_file"
         assert parsed["tools"][0]["description"] == "baseline desc"
 

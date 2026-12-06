@@ -1,6 +1,14 @@
 """A task the baseline passes every rep must not fail every rep on the candidate."""
 
-from evolution.core.regression_guard import evaluate_regression_guard
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from evolution.core.regression_guard import evaluate_regression_guard, run_regression_guard
+from evolution.validation.report import PhaseResult, TaskResult, ValidationReport, WinLoss
+from evolution.validation.task import TaskSuite
 
 
 def _evaluate(baseline: dict, candidate: dict, reps: int = 3) -> dict:
@@ -53,3 +61,124 @@ class TestUnanimityRule:
         assert result["guards"] == ["a", "b", "c"]
         assert result["vetoing"] == ["a", "b"]
         assert result["per_task"]["a"] == {"baseline": [3, 3], "candidate": [0, 3]}
+
+
+def _suite(tmp_path: Path) -> Path:
+    path = tmp_path / "suite.jsonl"
+    path.write_text(json.dumps({"task_id": "t1", "user_message": "x",
+                                "expected_tools": ["patch"]}) + "\n")
+    return path
+
+
+def _phase(counts: dict, *, with_counts: bool = True) -> PhaseResult:
+    tasks = [
+        TaskResult(task_id=tid, passed=p > 0, abstained=s == 0, tool_calls_seq=[],
+                   duration_seconds=0.0,
+                   n_passed=p if with_counts else None,
+                   n_scored=s if with_counts else None)
+        for tid, (p, s) in counts.items()
+    ]
+    passed = sum(1 for t in tasks if t.passed)
+    return PhaseResult(pass_rate=passed / max(1, len(tasks)), n_passed=passed,
+                       n_failed=len(tasks) - passed, n_abstained=0, tasks=tasks)
+
+
+def _report(baseline: dict, candidate: dict, *, candidate_counts: bool = True) -> ValidationReport:
+    return ValidationReport(
+        schema_version="1", tool="t", task_suite_path="s", task_suite_sha256="sha",
+        baseline=_phase(baseline), evolved=_phase(candidate, with_counts=candidate_counts),
+        delta=WinLoss(0, 0, 0, 0.0), decision="pass", decision_reasons=[],
+    )
+
+
+class TestRunRegressionGuard:
+    def test_a_unanimous_drop_vetoes_through_the_real_validator(self, tmp_path):
+        """The real validator at reps=3 feeding the real rule: only the agent is
+        stubbed, so a guard that silently ran one rep would show up here."""
+        from evolution.validation.agent_runner import AgentRunResult
+        from evolution.validation.validator import ClosedLoopValidator
+
+        target = tmp_path / "installed" / "SKILL.md"
+        target.parent.mkdir()
+        target.write_text("seed")
+
+        class _Installer:
+            target_path = target
+
+            def install(self, artifact_source):
+                import hashlib
+                target.write_bytes(artifact_source.read_bytes())
+                return hashlib.sha256(target.read_bytes()).hexdigest()
+
+            def verify_backup(self, backup_path):
+                pass
+
+        class _Runner:
+            def run(self, ctx):
+                kept = "Always run the linter." in target.read_text()
+                return AgentRunResult(tool_calls_seq=["patch"] if kept else [],
+                                      final_text_tail="", duration_seconds=0.0)
+
+        block = run_regression_guard(
+            validator=ClosedLoopValidator(_Installer(), _Runner(), reps=3),
+            suite_path=_suite(tmp_path), artifact_name="demo-skill",
+            baseline_text="---\nname: d\n---\n\nAlways run the linter.\n",
+            candidate_text="---\nname: d\n---\n\nBe brief.\n", reps=3,
+        )
+        assert block["ran"] is True
+        assert block["vetoing"] == ["t1"]
+        assert block["per_task"]["t1"] == {"baseline": [3, 3], "candidate": [0, 3]}
+
+    def test_a_result_without_rep_counts_is_a_bug(self, tmp_path):
+        validator = MagicMock()
+        validator.validate.return_value = _report(
+            {"t1": (3, 3)}, {"t1": (3, 3)}, candidate_counts=False,
+        )
+        with pytest.raises(ValueError, match="rep counts"):
+            run_regression_guard(
+                validator=validator, suite_path=_suite(tmp_path), artifact_name="x",
+                baseline_text="a", candidate_text="b", reps=3,
+            )
+
+    def test_writer_and_suffix_reach_the_validator(self, tmp_path):
+        seen = {}
+
+        class _Validator:
+            def validate(self, inputs):
+                seen["b"] = (inputs.baseline_artifact.suffix, inputs.baseline_artifact.read_text())
+                seen["c"] = (inputs.evolved_artifact.suffix, inputs.evolved_artifact.read_text())
+                seen["name"] = inputs.tool_name
+                return _report({"t1": (1, 1)}, {"t1": (1, 1)})
+
+        suite = _suite(tmp_path)
+        block = run_regression_guard(
+            validator=_Validator(), suite_path=suite, artifact_name="x",
+            baseline_text="B", candidate_text="C", reps=1,
+            artifact_writer=lambda text, path: path.write_text(f"<{text}>"),
+            artifact_suffix=".json",
+        )
+        assert seen == {"b": (".json", "<B>"), "c": (".json", "<C>"), "name": "x"}
+        assert block["suite_sha256"] == TaskSuite.from_jsonl(suite).sha256
+
+    def test_default_staging_is_the_text_unchanged_as_md(self, tmp_path):
+        seen = {}
+
+        class _Validator:
+            def validate(self, inputs):
+                seen["b"] = (inputs.baseline_artifact.suffix, inputs.baseline_artifact.read_text())
+                return _report({"t1": (1, 1)}, {"t1": (1, 1)})
+
+        run_regression_guard(
+            validator=_Validator(), suite_path=_suite(tmp_path), artifact_name="x",
+            baseline_text="B", candidate_text="C", reps=1,
+        )
+        assert seen["b"] == (".md", "B")
+
+    def test_reps_below_one_raises_before_validating(self, tmp_path):
+        validator = MagicMock()
+        with pytest.raises(ValueError, match="reps"):
+            run_regression_guard(
+                validator=validator, suite_path=_suite(tmp_path), artifact_name="x",
+                baseline_text="B", candidate_text="C", reps=0,
+            )
+        validator.validate.assert_not_called()

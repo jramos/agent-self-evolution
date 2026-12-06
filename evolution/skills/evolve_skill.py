@@ -66,7 +66,7 @@ from evolution.core.run_inputs import build_run_inputs
 from evolution.core.lineage import LINEAGE_NAME, build_lineage
 from evolution.core.dossier import write_dossier
 from evolution.core.deletion_report import build_deletion_report, console_summary
-from evolution.core.regression_guard import evaluate_regression_guard
+from evolution.core.regression_guard import run_regression_guard
 from evolution.core.search_telemetry import (
     append_search_telemetry,
     resolve_ledger_root,
@@ -628,58 +628,6 @@ def _build_closed_loop_validator_skill(
             runner_kwargs["timeout_seconds"] = agent_timeout_seconds
         runner = HermesAgentRunner(**runner_kwargs)
     return ClosedLoopValidator(installer=installer, runner=runner, reps=reps)
-
-
-def _run_regression_guard(
-    *,
-    validator,
-    suite_path: Path,
-    skill_name: str,
-    baseline_text: str,
-    candidate_text: str,
-    reps: int,
-) -> dict[str, Any]:
-    """Run the baseline and candidate SKILL.md files over the full suite and
-    return the guard block (``ran``, the unanimity-rule fields, ``suite_sha256``).
-
-    Both texts are whole files with frontmatter, exactly as they would ship, so
-    the agent discovers and triggers the skill the way it would in production.
-    The suite is read from disk, never the compile-floor holdout split, so
-    every task can act as a guard.
-    """
-    import tempfile
-
-    from evolution.core.closed_loop_feedback import write_text_artifact
-    from evolution.validation.task import TaskSuite
-    from evolution.validation.validator import ValidationInputs
-
-    suite = TaskSuite.from_jsonl(suite_path)
-    with tempfile.TemporaryDirectory(prefix="regression_guard_") as tmp:
-        baseline_path = Path(tmp) / "baseline.md"
-        candidate_path = Path(tmp) / "candidate.md"
-        write_text_artifact(baseline_text, baseline_path)
-        write_text_artifact(candidate_text, candidate_path)
-        report = validator.validate(ValidationInputs(
-            tool_name=skill_name,
-            suite=suite,
-            baseline_artifact=baseline_path,
-            evolved_artifact=candidate_path,
-        ))
-
-    def counts(phase) -> dict[str, tuple[int, int]]:
-        missing = [t.task_id for t in phase.tasks if t.n_passed is None or t.n_scored is None]
-        if missing:
-            raise ValueError(
-                f"regression guard needs per-task rep counts; the validator returned "
-                f"none for {', '.join(missing)}"
-            )
-        return {t.task_id: (t.n_passed, t.n_scored) for t in phase.tasks}
-
-    return {
-        "ran": True,
-        **evaluate_regression_guard(counts(report.baseline), counts(report.evolved), reps=reps),
-        "suite_sha256": suite.sha256,
-    }
 
 
 def _skill_artifact_writer(frontmatter: str) -> Callable[[str, Path], None]:
@@ -1852,10 +1800,10 @@ def evolve(
                                 agent_timeout_seconds=closed_loop_task_timeout_seconds,
                                 reps=regression_guard_reps,
                             )
-                            regression_guard_block = _run_regression_guard(
+                            regression_guard_block = run_regression_guard(
                                 validator=guard_validator,
                                 suite_path=closed_loop_suite_path,
-                                skill_name=skill_name,
+                                artifact_name=skill_name,
                                 baseline_text=skill["raw"],
                                 candidate_text=deployed_full,
                                 reps=regression_guard_reps,

@@ -6,7 +6,6 @@ replaced with a fake that returns chosen per-task rep counts.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from pathlib import Path
 from typing import Optional
@@ -474,64 +473,3 @@ class TestValidatorBuilder:
                 saturation_threshold=0.95, min_iters=3, window_size=8,
             )
         assert cache._validator.reps == 1
-
-
-class TestRunRegressionGuardEndToEnd:
-    """The real validator at reps=3 feeding the real rule: only the agent is
-    stubbed, so a guard that silently ran one rep would show up here."""
-
-    def test_a_unanimous_drop_vetoes(self, tmp_path):
-        from evolution.skills.evolve_skill import _run_regression_guard
-        from evolution.validation.agent_runner import AgentRunResult
-        from evolution.validation.validator import ClosedLoopValidator
-
-        target = tmp_path / "installed" / "SKILL.md"
-        target.parent.mkdir()
-        target.write_text("seed")
-
-        class _Installer:
-            target_path = target
-
-            def install(self, artifact_source):
-                import hashlib
-                target.write_bytes(artifact_source.read_bytes())
-                return hashlib.sha256(target.read_bytes()).hexdigest()
-
-            def verify_backup(self, backup_path):
-                pass
-
-        class _Runner:
-            def run(self, ctx):
-                kept = "Always run the linter." in target.read_text()
-                return AgentRunResult(tool_calls_seq=["patch"] if kept else [],
-                                      final_text_tail="", duration_seconds=0.0)
-
-        suite = tmp_path / "suite.jsonl"
-        suite.write_text(json.dumps({"task_id": "t1", "user_message": "x",
-                                     "expected_tools": ["patch"]}) + "\n")
-        block = _run_regression_guard(
-            validator=ClosedLoopValidator(_Installer(), _Runner(), reps=3),
-            suite_path=suite, skill_name="demo-skill",
-            baseline_text="---\nname: d\n---\n\nAlways run the linter.\n",
-            candidate_text="---\nname: d\n---\n\nBe brief.\n", reps=3,
-        )
-        assert block["vetoing"] == ["t1"]
-        assert block["per_task"]["t1"] == {"baseline": [3, 3], "candidate": [0, 3]}
-
-    def test_a_result_without_rep_counts_is_a_bug(self, suite_file):
-        from evolution.skills.evolve_skill import _run_regression_guard
-
-        class _NoCounts(_FakeGuardValidator):
-            def validate(self, inputs):
-                report = super().validate(inputs)
-                uncounted = [dataclasses.replace(t, n_passed=None, n_scored=None)
-                             for t in report.evolved.tasks]
-                return dataclasses.replace(
-                    report, evolved=dataclasses.replace(report.evolved, tasks=uncounted),
-                )
-
-        with pytest.raises(ValueError, match="rep counts"):
-            _run_regression_guard(
-                validator=_NoCounts(_HELD, _HELD), suite_path=suite_file, skill_name="x",
-                baseline_text="a", candidate_text="b", reps=3,
-            )
