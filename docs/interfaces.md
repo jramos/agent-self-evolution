@@ -228,7 +228,7 @@ Closed-loop validation: drive a real Hermes Agent through a task suite with the 
 |---|---|
 | `--tool <name>` | Hermes tool whose description is being validated (e.g. `patch`). Identifies which tool file's description gets spliced. |
 | `--hermes-repo <path>` | Path to your hermes-agent checkout. The tool file inside its `tools/` directory is mutated and restored. |
-| `--tasks <path>` | JSONL task-suite file. Each task has `task_id`, `user_message` (with optional `{fixture_dir}` placeholder), `expected_tools`, `forbidden_tools`, `fixture_setup`. |
+| `--tasks <path>` | JSONL task-suite file. Each task has `task_id`, `user_message` (with optional `{fixture_dir}` placeholder), `expected_tools`, `forbidden_tools`, `fixture_setup`; a malformed row fails at load with its `path:line` (row rules in [data_models.md](data_models.md#task-evolutionvalidationtaskpy)). |
 | `--baseline <path>` | Path to the baseline tool-module file (typically `hermes-agent/tools/<file>.py` unmutated). |
 | `--evolved <path>` | Path to the evolved tool-module file (an `evolve_tool --apply` output, or a hand-crafted candidate). |
 

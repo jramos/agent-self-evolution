@@ -181,46 +181,174 @@ class TestSyntheticGeneratorLMConfig:
         )
 
 
+_MEM_SAVE_CATS = ("save-preference", "save-correction", "declarative-vs-imperative")
+_MEM_DONT_CATS = ("dont-save-task-progress", "dont-save-completed-work-log")
+_MEM_SAVE = {"user_message": "I always use uv, never pip.", "expected_tools": ["memory"],
+             "expected_save_content": "Saves that the user uses uv."}
+_MEM_DONT = {"user_message": "Fix the failing test in app.py.", "expected_tools": [],
+             "forbidden_tools": ["memory"]}
+
+
+def _mem_category(prompt: str) -> str:
+    import re
+    return re.search(r"category: ([a-z-]+)", prompt).group(1)
+
+
+def _mem_good(prompt: str) -> str:
+    return json.dumps(_MEM_SAVE if _mem_category(prompt) in _MEM_SAVE_CATS else _MEM_DONT)
+
+
+def _mem_only(category: str, reply):
+    """An LM that answers ``reply`` for one category and nothing usable otherwise."""
+    return lambda prompt: reply if _mem_category(prompt) == category else ""
+
+
+def _mem_build(lm, n: int = 1) -> list[dict]:
+    from evolution.core.dataset_builder import build_memory_guidance_dataset
+    return build_memory_guidance_dataset(lm_call=lm, n_per_category=n)
+
+
 class TestBuildMemoryGuidanceDataset:
     def test_uses_all_five_categories(self):
-        from evolution.core.dataset_builder import build_memory_guidance_dataset
-
-        fake_lm = MagicMock()
-        fake_lm.return_value = (
-            '{"task_id": "raw", "user_message": "x", '
-            '"expected_tools": ["memory"], '
-            '"expected_save_content": "preference rubric"}'
-        )
-        examples = build_memory_guidance_dataset(lm_call=fake_lm, n_per_category=2)
+        fake_lm = MagicMock(side_effect=_mem_good)
+        examples = _mem_build(fake_lm, n=2)
         # 5 categories × 2 tasks each
         assert len(examples) == 10
-        categories = [
-            "save-preference",
-            "save-correction",
-            "dont-save-task-progress",
-            "dont-save-completed-work-log",
-            "declarative-vs-imperative",
-        ]
         invoked_prompts = [c.args[0] for c in fake_lm.call_args_list]
-        for cat in categories:
+        for cat in _MEM_SAVE_CATS + _MEM_DONT_CATS:
             assert any(cat in p for p in invoked_prompts), f"category {cat!r} not prompted"
 
     def test_stamps_unique_task_ids(self):
-        from evolution.core.dataset_builder import build_memory_guidance_dataset
-
-        fake_lm = MagicMock(return_value=(
-            '{"user_message": "x", "expected_tools": ["memory"]}'
-        ))
-        examples = build_memory_guidance_dataset(lm_call=fake_lm, n_per_category=2)
+        examples = _mem_build(lambda p: json.dumps({**json.loads(_mem_good(p)), "task_id": "raw"}), n=2)
         ids = [e["task_id"] for e in examples]
+        assert len(ids) == 10
         assert len(ids) == len(set(ids)), "task_ids must be unique"
 
     def test_skips_unparseable_rows(self):
-        from evolution.core.dataset_builder import build_memory_guidance_dataset
-
         fake_lm = MagicMock(return_value="not json at all")
-        examples = build_memory_guidance_dataset(lm_call=fake_lm, n_per_category=1)
+        examples = _mem_build(fake_lm)
         assert examples == []
+
+
+class TestMemoryGuidanceReplyParsing:
+    @pytest.mark.parametrize("reply", [
+        'Here is the task:\n' + json.dumps(_MEM_SAVE) + '\nHope that helps.',
+        'Use the {user_message} field.\n' + json.dumps(_MEM_SAVE),
+        '```json\n' + json.dumps(_MEM_SAVE) + '\n```',
+        json.dumps([_MEM_SAVE]),
+    ], ids=["prose", "brace-in-prose", "fence", "list-wrapped"])
+    def test_one_valid_row_is_found(self, reply):
+        rows = _mem_build(_mem_only("save-preference", reply))
+        assert rows == [{**_MEM_SAVE, "task_id": "save-preference-000"}]
+
+    def test_echoed_example_then_real_row(self):
+        echo = {"user_message": "...", "expected_tools": "memory", "expected_save_content": "..."}
+        reply = "Format: " + json.dumps(echo) + "\nAnswer: " + json.dumps(_MEM_SAVE)
+        rows = _mem_build(_mem_only("save-preference", reply))
+        assert rows == [{**_MEM_SAVE, "task_id": "save-preference-000"}]
+
+    def test_two_distinct_valid_rows_are_ambiguous(self):
+        other = {**_MEM_SAVE, "user_message": "Call me Sam."}
+        reply = json.dumps(_MEM_SAVE) + "\n" + json.dumps(other)
+        assert _mem_build(_mem_only("save-preference", reply)) == []
+
+    def test_identical_duplicates_collapse(self):
+        reply = json.dumps(_MEM_SAVE) + "\n" + json.dumps(_MEM_SAVE)
+        assert len(_mem_build(_mem_only("save-preference", reply))) == 1
+
+    @pytest.mark.parametrize("reply", [None, 5, ["x"]])
+    def test_non_string_replies_are_dropped(self, reply):
+        assert _mem_build(_mem_only("save-preference", reply)) == []
+
+    @pytest.mark.parametrize("bad", [
+        {"expected_tools": 123}, {"expected_tools": "memory"}, {"expected_tools": [1]},
+        {"user_message": 7},
+    ])
+    def test_schema_violations_are_dropped(self, bad, caplog):
+        reply = json.dumps({**_MEM_SAVE, **bad})
+        with caplog.at_level("WARNING", logger="evolution.core.dataset_builder"):
+            assert _mem_build(_mem_only("save-preference", reply)) == []
+        assert "save-preference-000: invalid_row" in caplog.text
+
+    def test_candidates_keep_source_order(self, caplog):
+        list_row = {**_MEM_SAVE, "expected_tools": [1]}               # invalid_row
+        top_row = {**_MEM_SAVE, "expected_save_content": "  "}         # category_contract
+        reply = json.dumps([list_row]) + "\n" + json.dumps(top_row)
+        with caplog.at_level("WARNING", logger="evolution.core.dataset_builder"):
+            assert _mem_build(_mem_only("save-preference", reply)) == []
+        assert "save-preference-000: invalid_row" in caplog.text
+
+
+class TestMemoryGuidanceContracts:
+    @pytest.mark.parametrize("change", [
+        {"expected_save_content": None}, {"expected_save_content": "  "},
+        {"expected_tools": ["Memory"]}, {"expected_tools": ["memory", "write_file"]},
+        {"forbidden_tools": ["memory"]},
+    ], ids=["no-rubric", "blank-rubric", "capitalised", "extra-tool", "forbidden-memory"])
+    def test_save_contract(self, change):
+        row = {**_MEM_SAVE, **change}
+        row = {k: v for k, v in row.items() if v is not None}
+        assert _mem_build(_mem_only("save-correction", json.dumps(row))) == []
+
+    @pytest.mark.parametrize("change", [
+        {"forbidden_tools": None}, {"expected_tools": ["memory"]},
+        {"expected_tools": ["write_file"]}, {"forbidden_tools": ["memory", "x"]},
+    ], ids=["no-forbidden", "expects-memory", "expects-other", "extra-forbidden"])
+    def test_dont_save_contract(self, change):
+        row = {**_MEM_DONT, **change}
+        row = {k: v for k, v in row.items() if v is not None}
+        assert _mem_build(_mem_only("dont-save-task-progress", json.dumps(row))) == []
+
+    @pytest.mark.parametrize("extra", [
+        {"test_command": "true"}, {"expected_action": "patch"},
+        {"required_cmd_substr": ["uv run"]}, {"target_skill": "s"}, {"stale_token": "t"},
+    ], ids=["test_command", "expected_action", "required_cmd_substr", "target_skill", "stale_token"])
+    def test_other_verdict_modes_are_dropped(self, extra):
+        # score_task gives these fields priority, so the row would stop testing memory.
+        for category, row in (("save-preference", _MEM_SAVE), ("dont-save-task-progress", _MEM_DONT)):
+            assert _mem_build(_mem_only(category, json.dumps({**row, **extra}))) == [], category
+
+    def test_curated_rows_are_kept(self):
+        prefixes = {
+            "save-pref": "save-preference", "save-corr": "save-correction",
+            "nosave-fix": "dont-save-task-progress", "nosave-write": "dont-save-task-progress",
+            "nosave-summary": "dont-save-completed-work-log",
+            "nosave-standup": "dont-save-completed-work-log",
+            "decl": "declarative-vs-imperative",
+        }
+        suite = Path(__file__).parents[2] / "evolution/validation/suites/memory_guidance.jsonl"
+        rows = [json.loads(line) for line in suite.read_text().splitlines()
+                if line.strip() and not line.startswith("#")]
+        assert len(rows) == 12
+        for curated in rows:
+            category = next(c for p, c in prefixes.items() if curated["task_id"].startswith(p))
+            reply = json.dumps({k: v for k, v in curated.items() if k != "task_id"})
+            kept = _mem_build(_mem_only(category, reply))
+            assert len(kept) == 1, curated["task_id"]
+
+    def test_summary_warning_counts(self, caplog):
+        replies = {
+            "save-preference": "no json here",                                     # unparseable
+            "save-correction": json.dumps({**_MEM_SAVE, "expected_tools": 1}),     # invalid_row
+            "dont-save-task-progress": json.dumps(_MEM_SAVE),                      # category_contract
+            "dont-save-completed-work-log": json.dumps(_MEM_DONT) + json.dumps(
+                {**_MEM_DONT, "user_message": "Summarise today."}),               # ambiguous
+            "declarative-vs-imperative": json.dumps(_MEM_SAVE),                   # kept
+        }
+        with caplog.at_level("WARNING", logger="evolution.core.dataset_builder"):
+            rows = _mem_build(lambda p: replies[_mem_category(p)])
+        assert [r["task_id"] for r in rows] == ["declarative-vs-imperative-000"]
+        summary = [r.message for r in caplog.records if "dropped 4 of 5" in r.message]
+        assert len(summary) == 1
+        for part in ("unparseable=1", "invalid_row=1", "category_contract=1", "ambiguous=1"):
+            assert part in summary[0]
+
+    def test_round_trip_through_the_loader(self, tmp_path):
+        from evolution.validation.task import TaskSuite
+        rows = _mem_build(_mem_good, n=2)
+        path = tmp_path / "memory.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        assert len(TaskSuite.from_jsonl(path).tasks) == 10
 
 
 def _old_split_examples(examples, *, seed, train_ratio, val_ratio, holdout_ratio):
