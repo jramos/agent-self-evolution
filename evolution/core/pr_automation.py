@@ -223,7 +223,7 @@ def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> s
         )
         lines += [
             "",
-            "_A lexical comparison of the baseline and candidate bodies; it does not "
+            "_A lexical comparison of the baseline and candidate text; it does not "
             "affect the decision. Review these against the diff._",
             "",
         ]

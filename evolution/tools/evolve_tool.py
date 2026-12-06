@@ -82,6 +82,7 @@ from evolution.core.quality_gate import (
 )
 from evolution.core.run_inputs import build_run_inputs
 from evolution.core.lineage import LINEAGE_NAME, build_lineage
+from evolution.core.deletion_report import build_deletion_report, console_summary
 from evolution.core.dossier import write_dossier
 from evolution.core.search_telemetry import (
     append_search_telemetry,
@@ -1181,6 +1182,18 @@ def evolve(
                 config.growth_quality_slope * (growth_pct - config.growth_free_threshold),
             )
             decision_rule_used = resolve_decision_rule(config, growth_pct)
+            # Tool descriptions are mostly one paragraph, so compare sentence by
+            # sentence; paragraph units would hide a dropped sentence.
+            try:
+                deletion_report = build_deletion_report(
+                    baseline_description, evolved_description, prose_units="sentence",
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not build the deletion report (%s: %s); recording null.",
+                    type(exc).__name__, exc,
+                )
+                deletion_report = None
             if growth_pass:
                 decision_reason = "passed"
             elif benchmark_block is not None and not benchmark_block["passed"]:
@@ -1222,6 +1235,7 @@ def evolve(
                 # survives in the run record (never stored historically).
                 "val_aggregate_scores": val_aggregate_scores,
                 **tool_payload_fields,
+                "deletion_report": deletion_report,
             }
             if benchmark_block is not None:
                 decision_payload["benchmark"] = benchmark_block
@@ -1299,6 +1313,9 @@ def evolve(
 
             gate_path = write_gate_decision(output_dir, decision_payload)
             console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
+            deletion_summary = console_summary(deletion_report) if deletion_report else None
+            if deletion_summary:
+                console.print(f"  [yellow]{deletion_summary}[/yellow]")
             if val_aggregate_scores is not None:
                 append_search_telemetry(
                     resolve_ledger_root(output_dir),
@@ -1323,7 +1340,7 @@ def evolve(
                     (output_dir / LINEAGE_NAME).write_text(
                         json.dumps(_lineage, indent=2) + "\n", encoding="utf-8"
                     )
-                    write_dossier(output_dir, _lineage)
+                    write_dossier(output_dir, _lineage, deletion_report)
             if pr_created_block["status"] == "created":
                 console.print(
                     f"  [green]✓ PR opened: {pr_created_block['url']}[/green]"
