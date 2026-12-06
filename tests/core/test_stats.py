@@ -55,3 +55,135 @@ class TestPairedBootstrap:
     def test_raises_on_empty(self):
         with pytest.raises(ValueError, match="non-empty"):
             paired_bootstrap([], [])
+
+
+def _legacy_paired_bootstrap(baseline_scores, evolved_scores, *, confidence=0.90,
+                             n_resamples=2000, seed=42):
+    """Verbatim copy of the row-only bootstrap before sessions were supported."""
+    import numpy as np
+    n = len(baseline_scores)
+    diffs = np.asarray(evolved_scores, dtype=float) - np.asarray(baseline_scores, dtype=float)
+    rng = np.random.default_rng(seed)
+    indices = rng.integers(0, n, size=(n_resamples, n))
+    resample_means = diffs[indices].mean(axis=1)
+    alpha = (1.0 - confidence) / 2.0
+    return {
+        "mean": float(diffs.mean()),
+        "lower_bound": float(np.quantile(resample_means, alpha)),
+        "upper_bound": float(np.quantile(resample_means, 1.0 - alpha)),
+        "n_examples": n,
+        "n_resamples": n_resamples,
+        "confidence": confidence,
+    }
+
+
+def _sessions(effects: list[float], rows_per: list[int], noise: float = 0.0, seed: int = 0):
+    """Baseline/evolved/groups for sessions with per-session effects."""
+    import random
+    rng = random.Random(seed)
+    baseline, evolved, groups = [], [], []
+    for i, (effect, k) in enumerate(zip(effects, rows_per)):
+        for _ in range(k):
+            b = 0.5
+            baseline.append(b)
+            evolved.append(b + effect + rng.uniform(-noise, noise))
+            groups.append(f"s{i}")
+    return baseline, evolved, groups
+
+
+class TestSessionBootstrap:
+    def test_ungrouped_matches_the_old_function(self):
+        import random
+        rng = random.Random(7)
+        for _ in range(200):
+            n = rng.randint(1, 60)
+            seed = rng.randint(0, 10_000)
+            b = [rng.random() for _ in range(n)]
+            e = [rng.random() for _ in range(n)]
+            legacy = _legacy_paired_bootstrap(b, e, seed=seed)
+            assert paired_bootstrap(b, e, seed=seed) == legacy
+            assert paired_bootstrap(b, e, seed=seed, groups=[None] * n) == legacy
+            assert paired_bootstrap(b, e, seed=seed, groups=[f"g{i}" for i in range(n)]) == legacy
+
+    def test_grouped_adds_keys_and_keeps_the_row_mean(self):
+        b, e, g = _sessions([0.1, -0.05] * 8, [3] * 16, noise=0.02)
+        result = paired_bootstrap(b, e, groups=g)
+        legacy = _legacy_paired_bootstrap(b, e)
+        assert result["resampled_by"] == "group"
+        assert result["n_groups"] == 16 and result["min_groups"] == 15
+        assert result["interval_available"] is True
+        assert result["mean"] == legacy["mean"]
+        assert result["n_examples"] == len(b)
+
+    def test_session_resampling_known_answer(self):
+        import numpy as np
+        # Unequal sizes, constant within-session deltas: pooled != mean of session means.
+        effects = [0.3, -0.1, 0.0, 0.2] * 4
+        sizes = [1, 5, 2, 3] * 4
+        b, e, g = _sessions(effects, sizes)
+        result = paired_bootstrap(b, e, groups=g, seed=11)
+        keys = sorted(set(g))
+        sums = np.array([sum(ev - bv for ev, bv, gg in zip(e, b, g) if gg == k) for k in keys])
+        counts = np.array([sum(1 for gg in g if gg == k) for k in keys])
+        draws = np.random.default_rng(11).integers(0, len(keys), size=(2000, len(keys)))
+        means = sums[draws].sum(axis=1) / counts[draws].sum(axis=1)
+        assert result["lower_bound"] == pytest.approx(float(np.quantile(means, 0.05)))
+        assert result["upper_bound"] == pytest.approx(float(np.quantile(means, 0.95)))
+
+    def test_correlated_holdout_widens_the_interval(self):
+        b, e, g = _sessions([0.2, -0.15] * 8, [3] * 16, noise=0.01)
+        row = paired_bootstrap(b, e)
+        ses = paired_bootstrap(b, e, groups=g)
+        assert (ses["upper_bound"] - ses["lower_bound"]) > (row["upper_bound"] - row["lower_bound"])
+
+    def test_below_min_groups_has_no_interval(self):
+        b, e, g = _sessions([0.1] * 14, [2] * 14)
+        result = paired_bootstrap(b, e, groups=g)
+        assert result["lower_bound"] is None and result["upper_bound"] is None
+        assert result["interval_available"] is False
+        assert result["reason"] == "too_few_groups"
+        assert result["n_groups"] == 14
+
+    def test_at_min_groups_has_an_interval(self):
+        b, e, g = _sessions([0.1] * 15, [2] * 15)
+        result = paired_bootstrap(b, e, groups=g)
+        assert result["interval_available"] is True
+        assert result["lower_bound"] == pytest.approx(0.1)
+        assert "reason" not in result
+
+    def test_one_session_has_no_interval(self):
+        b, e, g = _sessions([0.1], [5])
+        result = paired_bootstrap(b, e, groups=g)
+        assert result["n_groups"] == 1 and result["lower_bound"] is None
+
+    def test_mixed_none_singleton_and_repeated_groups(self):
+        b = [0.5] * 6
+        e = [0.6, 0.6, 0.7, 0.4, 0.5, 0.9]
+        result = paired_bootstrap(b, e, groups=["a", "a", None, None, "b", "c"], min_groups=2)
+        assert result["resampled_by"] == "group"
+        assert result["n_groups"] == 5
+
+    def test_permuting_named_group_rows_leaves_the_result_unchanged(self):
+        import random
+        b, e, g = _sessions([0.2, -0.1, 0.05, 0.0] * 4, [2, 3, 1, 4] * 4, noise=0.05, seed=3)
+        rows = list(zip(b, e, g))
+        random.Random(5).shuffle(rows)
+        b2, e2, g2 = (list(x) for x in zip(*rows))
+        before, after = paired_bootstrap(b, e, groups=g), paired_bootstrap(b2, e2, groups=g2)
+        for key in ("mean", "lower_bound", "upper_bound", "session_mean_delta"):
+            assert after[key] == pytest.approx(before[key]), key
+
+    def test_seeded_and_deterministic(self):
+        b, e, g = _sessions([0.2, -0.1] * 8, [3] * 16, noise=0.05)
+        assert paired_bootstrap(b, e, groups=g, seed=1) == paired_bootstrap(b, e, groups=g, seed=1)
+        assert paired_bootstrap(b, e, groups=g, seed=1) != paired_bootstrap(b, e, groups=g, seed=2)
+
+    def test_group_length_mismatch_raises(self):
+        with pytest.raises(ValueError, match="groups"):
+            paired_bootstrap([0.5, 0.6], [0.6, 0.7], groups=["a"])
+
+    def test_session_mean_delta(self):
+        b, e, g = _sessions([0.3, -0.1] * 8, [1, 3] * 8)
+        result = paired_bootstrap(b, e, groups=g)
+        assert result["session_mean_delta"] == pytest.approx(0.1)
+        assert result["mean"] == pytest.approx((0.3 * 8 - 0.1 * 24) / 32)

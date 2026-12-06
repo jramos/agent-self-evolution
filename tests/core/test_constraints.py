@@ -6,6 +6,53 @@ from evolution.core.constraints import ConstraintValidator
 from evolution.core.config import EvolutionConfig
 
 
+def _no_interval(mean: float, n_groups: int = 9) -> dict:
+    return {
+        "mean": mean, "lower_bound": None, "upper_bound": None, "n_examples": 27,
+        "n_resamples": 2000, "confidence": 0.90, "resampled_by": "group",
+        "n_groups": n_groups, "min_groups": 15, "session_mean_delta": mean,
+        "interval_available": False, "reason": "too_few_groups",
+    }
+
+
+def _session_interval(mean: float, lower: float, n_groups: int = 20) -> dict:
+    return {
+        "mean": mean, "lower_bound": lower, "upper_bound": max(mean, lower) + 0.1,
+        "n_examples": 60, "n_resamples": 2000, "confidence": 0.90, "resampled_by": "group",
+        "n_groups": n_groups, "min_groups": 15, "session_mean_delta": mean,
+        "interval_available": True,
+    }
+
+
+class TestNoIntervalFailsClosed:
+    """With fewer independent sessions than the minimum there is no interval, so
+    the rules that read the lower bound must reject rather than pass."""
+
+    def test_non_inferiority_fails_closed_without_interval(self):
+        v = ConstraintValidator(EvolutionConfig(gate_mode="non_inferiority", inferiority_tolerance=0.5))
+        result = v._check_growth_with_quality_gate("x" * 800, "x" * 1000, _no_interval(0.2))
+        assert not result.passed
+        assert "no interval: only 9 independent sessions (at least 15 needed)" in result.message
+
+    def test_dual_check_fails_closed_without_interval(self):
+        v = ConstraintValidator(EvolutionConfig())
+        result = v._check_growth_with_quality_gate("x" * 3000, "x" * 1000, _no_interval(5.0))
+        assert not result.passed
+        assert "no interval: only 9 independent sessions (at least 15 needed)" in result.message
+
+    def test_no_regression_ignores_missing_interval_and_names_sessions(self):
+        v = ConstraintValidator(EvolutionConfig())
+        result = v._check_growth_with_quality_gate("x" * 900, "x" * 1000, _no_interval(0.01))
+        assert result.passed
+        assert "from 9 independent sessions" in result.message
+
+    def test_session_interval_boundaries(self):
+        ni = ConstraintValidator(EvolutionConfig(gate_mode="non_inferiority", inferiority_tolerance=0.05))
+        assert ni._check_growth_with_quality_gate("x" * 900, "x" * 1000, _session_interval(0.0, -0.05)).passed
+        dual = ConstraintValidator(EvolutionConfig())
+        assert not dual._check_growth_with_quality_gate("x" * 3000, "x" * 1000, _session_interval(5.0, 0.0)).passed
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _skill_source_env(tmp_path_factory):
     """Pin EvolutionConfig.skill_sources to a fake repo so discovery
