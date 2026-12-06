@@ -238,7 +238,7 @@ class TestHealthyBand:
 
 
 class TestClosedLoopPrimary:
-    def test_net_gain_cannot_hide_a_lost_guard(self, temp_manifest, tmp_path, suite_file):
+    def test_net_gain_cannot_hide_a_lost_guard(self, temp_manifest, tmp_path, suite_file, capsys):
         fake_cache = MagicMock()
         fake_cache.force_run.return_value = _fake_validation_report(
             baseline_pass=[True, True, True, True, True, False, False],
@@ -255,6 +255,11 @@ class TestClosedLoopPrimary:
         assert payload["cl_tasks_gained"] == 2
         assert payload["decision"] == "reject"
         assert payload["reason"] == "regression_guard"
+        assert (run_dir / "evolved_FAILED.json").exists()
+        assert not (run_dir / "evolved_manifest.json").exists()
+        assert not (run_dir / "metrics.json").exists()
+        # The closed-loop gate passed; its "gain < required" reject line would be false.
+        assert "Evolution rejected: CL gain" not in capsys.readouterr().out
 
 
 class TestDefaultAndRecords:

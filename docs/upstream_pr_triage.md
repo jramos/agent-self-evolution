@@ -950,8 +950,8 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   tools adapter now passes that off switch. The skill path's runner moved into `core/regression_guard.py` with
   a pluggable artifact writer, because the tool installer dispatches on file suffix: tool arms are staged as
   single-tool manifests (`.json`) and spliced into the live Hermes tool file, which the validator backs up and
-  restores. Verification was $0 by owner decision (the OpenAI key Hermes needs is invalid, and Hermes's
-  built-in tools are name-inferable, so a gutted-description arm likely could not show a veto): fake-validator
+  restores. Verification was $0 by owner decision (Hermes's built-in tools are name-inferable, so a
+  gutted-description arm likely could not show a veto): fake-validator
   tests cover every outcome, and the real validator plus the real installer, run against a temp two-tool
   Hermes repo with a stub agent, prove each arm reaches the live file, the neighbouring tool is untouched, and
   the file is restored byte-identical, including after an agent crash; a stale backup or a function-built

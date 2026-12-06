@@ -1477,7 +1477,7 @@ def evolve(
 
             if not growth_pass:
                 console.print("[red]✗ Evolved description REJECTED by quality gate — not deploying[/red]")
-                if use_cl_primary:
+                if use_cl_primary and not regression_guard_veto:
                     console.print(
                         f"[yellow]⚠ Evolution rejected: "
                         f"CL gain {decision_payload['cl_tasks_gained']} < "
