@@ -119,6 +119,17 @@ def test_analyze_excludes_closed_loop_and_splits_strata():
     assert a["n_off_profile"] == 1
 
 
+def test_analyze_keeps_session_resampled_runs_out_of_the_row_strata():
+    session_run = _gate(0.6, lower_bound=-0.2)
+    session_run["bootstrap"]["resampled_by"] = "group"
+    runs = [_gate(0.6, lower_bound=0.05) for _ in range(3)] + [session_run]
+    a = cs.analyze(runs)
+    assert a["n_session_resampled_excluded"] == 1
+    assert a["n_paired_pool"] == 3
+    assert a["n_homogeneous"] == 3 and a["n_off_profile"] == 0
+    assert all(b["lower_bound_min"] in (None, 0.05) for b in a["bins_full_pool"])
+
+
 def test_analyze_handles_empty_pool():
     # Only closed-loop runs: synthetic pool is empty, must not raise.
     a = cs.analyze([_gate(0.6, lower_bound=0.05, decision_signal="closed_loop")])

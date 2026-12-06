@@ -81,6 +81,7 @@ from evolution.core.dataset_builder import (
     cross_split_duplicate_prompts,
     cross_split_warning,
     holdout_group_warning,
+    holdout_group_index,
     split_group_counts,
 )
 from evolution.core.external_importers import build_dataset_from_external
@@ -157,6 +158,7 @@ def _dataset_payload(dataset: EvalDataset) -> dict[str, Any]:
     groups = split_group_counts(dataset)
     if groups is not None:
         payload["split_groups"] = groups
+        payload["holdout_group_index"] = holdout_group_index(dataset)
     return payload
 
 

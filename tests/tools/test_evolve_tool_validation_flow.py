@@ -1098,6 +1098,15 @@ class TestToolDatasetPayloadSplitGroups:
         }
         json.dumps(payload)
 
+    def test_holdout_group_index_without_session_keys(self):
+        from evolution.tools.evolve_tool import _dataset_payload
+
+        rows = [EvalExample(task_input=f"t{i}", expected_behavior="write_file",
+                            split_group=f"hermes:session:secret-{i // 2}") for i in range(4)]
+        payload = _dataset_payload(EvalDataset(holdout=rows))
+        assert payload["holdout_group_index"] == [0, 0, 1, 1]
+        assert "secret" not in json.dumps(payload)
+
 
 class TestToolDatasetPayloadCrossSplit:
     def test_reports_prompts_shared_between_splits(self):
@@ -1144,7 +1153,7 @@ class TestToolGroupedDatasetConsoleWiring:
     def test_warns_when_holdout_has_few_sessions(self, tmp_path):
         code, out = self._run(tmp_path, _grouped_tool_rows(10, 6))
         assert code == 1
-        assert "independent groups (a mined session counts once); the bootstrap treats them as" in out
+        assert "independent groups (a mined session counts once); a session interval needs at least" in out
 
     def test_no_warning_for_ungrouped_dataset(self, tmp_path):
         rows = [EvalExample(task_input=f"t{i}", expected_behavior="write_file") for i in range(60)]

@@ -54,6 +54,7 @@ from evolution.core.dataset_builder import (
     cross_split_warning,
     holdout_group_warning,
     split_examples,
+    holdout_group_index,
     split_group_counts,
 )
 from evolution.core.lm_timing_callback import (
@@ -200,6 +201,7 @@ def _dataset_payload(
     groups = split_group_counts(dataset)
     if groups is not None:
         payload["split_groups"] = groups
+        payload["holdout_group_index"] = holdout_group_index(dataset)
     return payload
 
 

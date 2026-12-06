@@ -301,3 +301,43 @@ class TestTheArtifact:
 
         assert "nothing to detect" in line
         assert "above it" not in line
+
+
+class TestGroupedHoldoutLabel:
+    """The MDE assumes independent rows; on a grouped holdout the gate does not,
+    so the diagnostic must say which rule it describes."""
+
+    _B = [0.5] * 8
+    _E = [0.6, 0.5, 0.7, 0.5, 0.6, 0.6, 0.5, 0.5]
+
+    def test_ungrouped_payload_and_line_unchanged(self):
+        from evolution.core.power_report import build_power_diagnostics, format_power_line
+
+        plain = build_power_diagnostics(self._B, self._E)
+        assert "n_groups" not in plain and "rows_treated_as_independent" not in plain
+        assert "sessions" not in format_power_line(plain)
+
+    def test_grouped_with_interval(self):
+        from evolution.core.power_report import build_power_diagnostics, format_power_line
+
+        payload = build_power_diagnostics(self._B, self._E, n_groups=20, interval_available=True)
+        assert payload["n_groups"] == 20 and payload["rows_treated_as_independent"] is True
+        assert format_power_line(payload).endswith(
+            "; power diagnostic treats rows as independent, the gate resamples 20 sessions"
+        )
+
+    def test_grouped_without_interval(self):
+        from evolution.core.power_report import build_power_diagnostics, format_power_line
+
+        payload = build_power_diagnostics(self._B, self._E, n_groups=9, interval_available=False)
+        assert format_power_line(payload).endswith(
+            "; power diagnostic treats rows as independent; no session interval with 9 sessions"
+        )
+
+    def test_writer_passes_the_label_through(self, tmp_path):
+        from evolution.core.power_report import write_power_diagnostics
+
+        _, payload = write_power_diagnostics(tmp_path, self._B, self._E, n_groups=20,
+                                             interval_available=True)
+        assert json.loads((tmp_path / "power_diagnostics.json").read_text())["n_groups"] == 20
+        assert payload["rows_treated_as_independent"] is True

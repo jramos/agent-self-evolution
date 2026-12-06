@@ -29,8 +29,14 @@ def build_power_diagnostics(
     confidence: float = 0.90,
     power: float = 0.80,
     decision_rule: Optional[str] = None,
+    n_groups: Optional[int] = None,
+    interval_available: bool = True,
 ) -> dict:
     """What effect this sample size could, and could not, have detected.
+
+    ``n_groups`` is given for a grouped holdout: the effect sizes below still
+    treat rows as independent, but the gate resamples sessions (or, with too
+    few, has no interval), so the payload says which rule it describes.
 
     ``decision_rule`` is recorded because the reported alpha describes the
     *interval* rule. Some runs decide by other means — a point estimate against
@@ -53,6 +59,10 @@ def build_power_diagnostics(
         "decision_rule": decision_rule,
         "alpha_describes": "the lower bound of the paired bootstrap interval",
     }
+    if n_groups is not None:
+        out["n_groups"] = n_groups
+        out["rows_treated_as_independent"] = True
+        out["session_interval_available"] = interval_available
     if n > 1:
         cont = min_detectable_effect_paired(diffs, confidence=confidence, power=power)
         cont["alpha_one_sided"] = round(cont["alpha_one_sided"], 6)
@@ -68,6 +78,8 @@ def write_power_diagnostics(
     confidence: float = 0.90,
     power: float = 0.80,
     decision_rule: Optional[str] = None,
+    n_groups: Optional[int] = None,
+    interval_available: bool = True,
 ) -> tuple[Optional[Path], Optional[dict]]:
     """Write the diagnostic beside the run's other artifacts, if there is a dir.
 
@@ -79,7 +91,7 @@ def write_power_diagnostics(
         return None, None
     payload = build_power_diagnostics(
         baseline_scores, evolved_scores, confidence=confidence, power=power,
-        decision_rule=decision_rule,
+        decision_rule=decision_rule, n_groups=n_groups, interval_available=interval_available,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / _FILENAME
@@ -93,8 +105,19 @@ def format_power_line(payload: dict) -> str:
     Keeps the sign of the observed difference. For a gate that only ever
     certifies improvements, a regression reported as a bare magnitude "above" the
     detectable effect reads as a well-powered win — the sign is the one bit that
-    must not be dropped.
+    must not be dropped. On a grouped holdout it adds which rule the gate used.
     """
+    line = _plain_power_line(payload)
+    n_groups = payload.get("n_groups")
+    if n_groups is None:
+        return line
+    if payload.get("session_interval_available", True):
+        return f"{line}; power diagnostic treats rows as independent, the gate resamples {n_groups} sessions"
+    return f"{line}; power diagnostic treats rows as independent; no session interval with {n_groups} sessions"
+
+
+def _plain_power_line(payload: dict) -> str:
+    """The power line without the grouped-holdout note."""
     cont = payload.get("continuous")
     if not cont:
         return "  power: too few examples to state a detectable effect"

@@ -316,22 +316,44 @@ def split_group_counts(dataset: EvalDataset) -> Optional[dict[str, int]]:
     return counts
 
 
-def holdout_group_warning(dataset: EvalDataset, min_holdout_size: int) -> Optional[str]:
-    """A warning when a grouped holdout has fewer independent groups than the
-    gate's minimum and more rows than groups: rows from one session are
-    correlated, but the paired bootstrap resamples them as independent
-    observations. An ungrouped row is its own independent group."""
+def holdout_group_warning(dataset: EvalDataset, min_groups: int) -> Optional[str]:
+    """A warning when a grouped holdout has fewer independent groups than a
+    session interval needs and more rows than groups: the paired bootstrap then
+    has no interval, so the rules that read its lower bound reject. An
+    ungrouped row is its own independent group."""
     counts = split_group_counts(dataset)
     if counts is None:
         return None
     n_rows, n_groups = len(dataset.holdout), counts["holdout"]
-    if n_groups >= min_holdout_size or n_rows <= n_groups:
+    if n_groups >= min_groups or n_rows <= n_groups:
         return None
     return (
         f"Holdout has {n_rows} rows from only {n_groups} independent groups (a mined "
-        f"session counts once); the bootstrap treats them as {n_rows} independent "
-        f"observations, so the interval is narrower than the evidence supports."
+        f"session counts once); a session interval needs at least {min_groups}, so "
+        f"non-inferiority and growth above the free threshold will reject."
     )
+
+
+def holdout_group_index(dataset: EvalDataset) -> Optional[list[int]]:
+    """Per holdout row, the 0-based ordinal of its group in first-seen holdout
+    order (an ungrouped row gets its own), or ``None`` when no row carries a
+    group. Lets a grouped run's bootstrap be replayed from the recorded per-row
+    scores without storing any session key."""
+    if split_group_counts(dataset) is None:
+        return None
+    ordinal: dict[str, int] = {}
+    index: list[int] = []
+    next_ordinal = 0
+    for ex in dataset.holdout:
+        if ex.split_group is None:
+            index.append(next_ordinal)
+            next_ordinal += 1
+        else:
+            if ex.split_group not in ordinal:
+                ordinal[ex.split_group] = next_ordinal
+                next_ordinal += 1
+            index.append(ordinal[ex.split_group])
+    return index
 
 
 def _split_prompt_keys(dataset: EvalDataset) -> dict[str, set[str]]:
