@@ -937,8 +937,9 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   on both sides; tables and blockquotes whole; no split inside code, parentheses or after an abbreviation), which
   the tool path uses; the skill path's output is unchanged. Pre-registered gate (owner-approved): ship sentence
   units if they flag ≤ 25% of 25 hand-written meaning-preserving paraphrases and catch ≥ 90% of single-sentence
-  drops. Result: 4/25 (16%) flagged — all short sentences whose few content words were reworded — and 96/91/91%
-  caught (paragraph units: 1/25 and 20/17/19%). Past tool runs held only 5 distinct changed descriptions, too few
+  drops. Result on the final code: 4/25 (16%) flagged — all short sentences whose few content words were reworded —
+  and 96/90/90% caught (paragraph units: 1/25 and 20/17/19%). A short sentence merged into a longer one counts as
+  kept (review finding: joining "Read a file. Write it back." otherwise flagged both). Past tool runs held only 5 distinct changed descriptions, too few
   to measure on real candidates. Parked: quoted tokens as code units.
 
 ## Action items (open)
