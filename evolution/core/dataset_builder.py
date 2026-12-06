@@ -880,7 +880,8 @@ def build_memory_guidance_dataset(
     passes the task-row schema and its category's exact shape (save
     categories: ``expected_tools == ["memory"]``, nothing forbidden, a
     non-blank ``expected_save_content`` rubric; don't-save categories:
-    nothing expected, ``forbidden_tools == ["memory"]``). Anything else is
+    nothing expected, ``forbidden_tools == ["memory"]``; neither may set a
+    field that selects another verdict mode). Anything else is
     dropped and logged with its reason (``unparseable``, ``invalid_row``,
     ``category_contract``, ``ambiguous``), not fatal — a single noisy
     generation shouldn't abort the whole build.
@@ -927,6 +928,10 @@ def build_memory_guidance_dataset(
 
 
 _MEMORY_SAVE_CATEGORIES = ("save-preference", "save-correction", "declarative-vs-imperative")
+_OTHER_VERDICT_FIELDS = (
+    "test_command", "expected_action", "required_cmd_substr", "forbidden_cmd_substr",
+    "target_skill", "stale_token",
+)
 
 
 def _memory_row_candidates(raw: object) -> list[dict]:
@@ -944,6 +949,10 @@ def _memory_row_candidates(raw: object) -> list[dict]:
 def _memory_contract_error(category: str, row: dict) -> Optional[str]:
     """``"category_contract"`` when the row doesn't have its category's exact
     shape (the one the category prompt asks for), else ``None``."""
+    # score_task gives these fields priority over the tool rule, so a row
+    # carrying one would no longer test memory behaviour.
+    if any(row.get(f) for f in _OTHER_VERDICT_FIELDS):
+        return "category_contract"
     expected = row.get("expected_tools") or []
     forbidden = row.get("forbidden_tools") or []
     if category in _MEMORY_SAVE_CATEGORIES:

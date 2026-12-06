@@ -264,9 +264,11 @@ class TestMemoryGuidanceReplyParsing:
         {"expected_tools": 123}, {"expected_tools": "memory"}, {"expected_tools": [1]},
         {"user_message": 7},
     ])
-    def test_schema_violations_are_dropped(self, bad):
+    def test_schema_violations_are_dropped(self, bad, caplog):
         reply = json.dumps({**_MEM_SAVE, **bad})
-        assert _mem_build(_mem_only("save-preference", reply)) == []
+        with caplog.at_level("WARNING", logger="evolution.core.dataset_builder"):
+            assert _mem_build(_mem_only("save-preference", reply)) == []
+        assert "save-preference-000: invalid_row" in caplog.text
 
     def test_candidates_keep_source_order(self, caplog):
         list_row = {**_MEM_SAVE, "expected_tools": [1]}               # invalid_row
@@ -296,6 +298,15 @@ class TestMemoryGuidanceContracts:
         row = {**_MEM_DONT, **change}
         row = {k: v for k, v in row.items() if v is not None}
         assert _mem_build(_mem_only("dont-save-task-progress", json.dumps(row))) == []
+
+    @pytest.mark.parametrize("extra", [
+        {"test_command": "true"}, {"expected_action": "patch"},
+        {"required_cmd_substr": ["uv run"]}, {"target_skill": "s"}, {"stale_token": "t"},
+    ], ids=["test_command", "expected_action", "required_cmd_substr", "target_skill", "stale_token"])
+    def test_other_verdict_modes_are_dropped(self, extra):
+        # score_task gives these fields priority, so the row would stop testing memory.
+        for category, row in (("save-preference", _MEM_SAVE), ("dont-save-task-progress", _MEM_DONT)):
+            assert _mem_build(_mem_only(category, json.dumps({**row, **extra}))) == [], category
 
     def test_curated_rows_are_kept(self):
         prefixes = {

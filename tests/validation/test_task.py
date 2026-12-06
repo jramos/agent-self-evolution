@@ -364,7 +364,8 @@ class TestStrictRowSchema:
                       self._row(fixture_setup=value))
 
     def test_fixture_entry_must_be_strings(self, tmp_path):
-        self._rejects(tmp_path, r":1: fixture_setup", self._row(fixture_setup={"a.py": 1}))
+        self._rejects(tmp_path, r":1: fixture_setup content for 'a\.py' must be a string",
+                      self._row(fixture_setup={"a.py": 1}))
 
     @pytest.mark.parametrize("path", ["/etc/x", "../x", "a/../../x", " ", ".", "a\0b", "..\\x"])
     def test_unsafe_fixture_path_is_rejected(self, tmp_path, path):

@@ -966,15 +966,20 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   loader every closed-loop suite goes through: a bare-string tool list was split into characters (the task
   could never pass), a dict became its keys, a number or boolean raised a bare `TypeError` with no file or
   line, and non-string ids and messages were accepted. `task_from_dict` (now public) rejects those, a
-  non-object row, a repeated `task_id`, and fixture paths that are absolute, escape the fixture dir or are
-  not strings, each as a `ValueError` naming `path:line` and the field; `null` list fields and a
+  non-object row, a repeated `task_id`, fixture paths that are absolute, escape the fixture dir, are blank
+  or contain a backslash or NUL, and non-string fixture contents, each as a `ValueError` naming `path:line`
+  and the field; `null` list fields and a
   `null`/empty `command_tool` keep their defaults. Blast radius measured first: all 133 rows in the 20 real
   task-suite files (repo and local spikes) still load. The builder now collects every candidate object in
   a reply via the shared scanner, validates each with `task_from_dict` and its category's exact shape (the
   one the prompt asks for and all 12 curated rows use: save → `expected_tools == ["memory"]`, nothing
   forbidden, a rubric; don't-save → nothing expected, `forbidden_tools == ["memory"]` — without it a
-  don't-save row passes for every agent), keeps a row only when exactly one distinct candidate passes,
-  and logs drops as `unparseable` / `invalid_row` / `category_contract` / `ambiguous` with one summary.
+  don't-save row passes for every agent; a row that sets a field selecting another verdict mode, such as
+  `test_command`, is dropped too, since `score_task` would score it on that instead), keeps a row only
+  when exactly one distinct candidate passes, and logs drops as `unparseable` / `invalid_row` /
+  `category_contract` / `ambiguous` with one summary. Still open (the scanner residual already listed
+  above): an object nested inside a reply whose outer container never closes can be recovered as a
+  candidate; it must still pass the schema and the category's exact shape to be kept.
 
 ## Action items (open)
 

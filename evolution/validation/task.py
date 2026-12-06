@@ -146,7 +146,7 @@ def _check_fixture_path(path: object, source: str) -> None:
         or "\\" in path
         or PurePosixPath(path).is_absolute()
         or ".." in PurePosixPath(path).parts
-        or PurePosixPath(path).parts in ((), (".",))
+        or PurePosixPath(path).parts == ()
     ):
         raise ValueError(
             f"{source}: fixture_setup path {path!r} must be a relative path inside the "
