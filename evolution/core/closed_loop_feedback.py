@@ -113,7 +113,7 @@ class ClosedLoopFeedbackCache:
         self._artifact_writer: ArtifactWriter = (
             artifact_writer
             if artifact_writer is not None
-            else _make_default_tool_writer(artifact_name)
+            else make_tool_manifest_writer(artifact_name)
         )
 
         self._tmp_dir = Path(tempfile.mkdtemp(prefix="cl_feedback_"))
@@ -371,7 +371,7 @@ def _manifest_json(tool_name: str, description: str) -> str:
     )
 
 
-def _make_default_tool_writer(tool_name: str) -> ArtifactWriter:
+def make_tool_manifest_writer(tool_name: str) -> ArtifactWriter:
     """Default ``artifact_writer`` for tool-side closed-loop.
 
     Writes a single-tool MCP manifest JSON — the shape

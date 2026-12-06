@@ -82,7 +82,9 @@ from evolution.core.quality_gate import (
 )
 from evolution.core.run_inputs import build_run_inputs
 from evolution.core.lineage import LINEAGE_NAME, build_lineage
+from evolution.core.closed_loop_feedback import make_tool_manifest_writer
 from evolution.core.deletion_report import build_deletion_report, console_summary
+from evolution.core.regression_guard import run_regression_guard
 from evolution.core.dossier import write_dossier
 from evolution.core.search_telemetry import (
     append_search_telemetry,
@@ -291,6 +293,33 @@ def _resolve_source(manifest_path: Path) -> ToolSource:
     )
 
 
+def _build_closed_loop_validator_tool(
+    *,
+    tool_name: str,
+    hermes_repo: Path,
+    agent_model: Optional[str],
+    agent_timeout_seconds: Optional[int],
+    reps: int = 1,
+):
+    """A ``ClosedLoopValidator`` that splices descriptions into the live Hermes
+    tool file and runs ``hermes -z``. The feedback cache uses one rep; the
+    regression guard uses ``--regression-guard-reps``."""
+    from evolution.validation.artifact_installer import (
+        HermesToolDescriptionInstaller,
+    )
+    from evolution.validation.hermes_runner import HermesAgentRunner
+    from evolution.validation.validator import ClosedLoopValidator
+
+    installer = HermesToolDescriptionInstaller(
+        hermes_repo=hermes_repo, tool_name=tool_name
+    )
+    runner_kwargs: dict = {"model": agent_model}
+    if agent_timeout_seconds is not None:
+        runner_kwargs["timeout_seconds"] = agent_timeout_seconds
+    runner = HermesAgentRunner(**runner_kwargs)
+    return ClosedLoopValidator(installer=installer, runner=runner, reps=reps)
+
+
 def _maybe_build_closed_loop_cache(
     *,
     tool_name: str,
@@ -319,21 +348,14 @@ def _maybe_build_closed_loop_cache(
             "closed_loop_suite_path set without closed_loop_hermes_repo"
         )
     from evolution.core.closed_loop_feedback import ClosedLoopFeedbackCache
-    from evolution.validation.artifact_installer import (
-        HermesToolDescriptionInstaller,
-    )
-    from evolution.validation.hermes_runner import HermesAgentRunner
     from evolution.validation.task import TaskSuite
-    from evolution.validation.validator import ClosedLoopValidator
 
-    installer = HermesToolDescriptionInstaller(
-        hermes_repo=hermes_repo, tool_name=tool_name
+    validator = _build_closed_loop_validator_tool(
+        tool_name=tool_name,
+        hermes_repo=hermes_repo,
+        agent_model=agent_model,
+        agent_timeout_seconds=agent_timeout_seconds,
     )
-    runner_kwargs: dict = {"model": agent_model}
-    if agent_timeout_seconds is not None:
-        runner_kwargs["timeout_seconds"] = agent_timeout_seconds
-    runner = HermesAgentRunner(**runner_kwargs)
-    validator = ClosedLoopValidator(installer=installer, runner=runner)
     suite = TaskSuite.from_jsonl(suite_path)
     return ClosedLoopFeedbackCache(
         validator=validator,
@@ -408,6 +430,8 @@ def evolve(
     closed_loop_in_valset: bool = False,
     closed_loop_agent_model: Optional[str] = None,
     closed_loop_task_timeout_seconds: Optional[int] = None,
+    regression_guard: Optional[bool] = None,
+    regression_guard_reps: int = 3,
     skip_preflight: bool = False,
     skip_cost_suggest: bool = False,
     skip_saturation_check: bool = False,
@@ -424,6 +448,15 @@ def evolve(
 
     Returns a dict summary of the run (mirrors metrics.json).
     """
+    if regression_guard and closed_loop_suite_path is None:
+        raise ValueError(
+            "regression_guard requires closed_loop_suite_path: the guard re-runs "
+            "that suite on the baseline and the candidate"
+        )
+    if regression_guard_reps < 1:
+        raise ValueError(f"regression_guard_reps must be >= 1, got {regression_guard_reps}")
+    if regression_guard is None:
+        regression_guard = closed_loop_suite_path is not None
     # Absolute: downstream sources join relative paths against their root,
     # which here is ``manifest_path.parent`` and would double-prefix.
     manifest_path = Path(manifest_path).resolve()
@@ -879,6 +912,8 @@ def evolve(
                 create_pr=create_pr_flag,
                 fitness_profile=fitness_profile,
                 enable_confusable_bucket=config.enable_confusable_bucket,
+                regression_guard=regression_guard if closed_loop_suite_path is not None else None,
+                regression_guard_reps=regression_guard_reps if regression_guard else None,
             )
             tool_payload_fields = {
                 "artifact_type": "tool_description",
@@ -1147,6 +1182,91 @@ def evolve(
                 if not c.passed:
                     growth_pass = False
 
+            # Runs in every band, CL-primary included: that gate checks a net
+            # pass-count gain, which can hide one lost task behind another win.
+            regression_guard_block: Optional[dict[str, Any]] = None
+            regression_guard_veto = False
+            if regression_guard:
+                regression_guard_block = {"ran": False, "reps": regression_guard_reps}
+                if growth_pass:
+                    guard_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                    try:
+                        guard_validator = _build_closed_loop_validator_tool(
+                            tool_name=tool_name,
+                            hermes_repo=closed_loop_hermes_repo,
+                            agent_model=closed_loop_agent_model,
+                            agent_timeout_seconds=closed_loop_task_timeout_seconds,
+                            reps=regression_guard_reps,
+                        )
+                        regression_guard_block = run_regression_guard(
+                            validator=guard_validator,
+                            suite_path=closed_loop_suite_path,
+                            artifact_name=tool_name,
+                            baseline_text=baseline_description,
+                            candidate_text=evolved_description,
+                            reps=regression_guard_reps,
+                            artifact_writer=make_tool_manifest_writer(tool_name),
+                            artifact_suffix=".json",
+                        )
+                    except Exception as exc:
+                        # Never deploy without a verdict; record why there is none.
+                        console.print(
+                            f"[red]✗ regression_guard failed: {exc}[/red] — writing aborted decision"
+                        )
+                        failed_path = output_dir / "evolved_FAILED.json"
+                        evolved_manifest = manifest.replace_description(tool_name, evolved_description)
+                        failed_path.write_text(json.dumps(_manifest_to_dict(evolved_manifest), indent=2) + "\n")
+                        console.print(f"  Saved failed variant to {failed_path}")
+                        write_gate_decision(output_dir, {
+                            "schema_version": "5",
+                            "decision": "aborted",
+                            "reason": "regression_guard_failed",
+                            "decision_signal": "closed_loop" if use_cl_primary else "synthetic",
+                            "regression_guard_exception": f"{type(exc).__name__}: {exc}",
+                            "regression_guard": {
+                                "ran": False,
+                                "reps": regression_guard_reps,
+                                "artifact": "evolved",
+                                "cost_usd": COST_LEDGER.summary().get("total_usd", 0.0)
+                                - guard_cost_before,
+                            },
+                            "baseline_chars": baseline_chars,
+                            "evolved_chars": evolved_chars,
+                            "growth_pct": growth_pct,
+                            "knee_point": knee_payload,
+                            "dataset": _dataset_payload(dataset, dropped_tools=manifest.dropped_tools, sessiondb_drops=sessiondb_drops),
+                            "run_inputs": run_inputs,
+                            **tool_payload_fields,
+                        })
+                        return {"decision": "aborted", "reason": "regression_guard_failed"}
+                    regression_guard_block["artifact"] = "evolved"
+                    regression_guard_block["cost_usd"] = (
+                        COST_LEDGER.summary().get("total_usd", 0.0) - guard_cost_before
+                    )
+                    vetoing = regression_guard_block["vetoing"]
+                    guards = regression_guard_block["guards"]
+                    inconclusive = regression_guard_block["inconclusive"]
+                    if vetoing:
+                        regression_guard_veto = True
+                        growth_pass = False
+                        console.print(
+                            f"  [red]✗ regression_guard[/red]: the candidate failed every "
+                            f"rep of {len(vetoing)} task(s) the baseline passes every rep: "
+                            f"{', '.join(vetoing)}"
+                        )
+                    elif not guards:
+                        console.print(
+                            f"  [yellow]⚠ regression_guard: no task passed every baseline rep "
+                            f"({len(inconclusive)} inconclusive) — the guard did not test this "
+                            f"candidate[/yellow]"
+                        )
+                    else:
+                        note = f"; {len(inconclusive)} inconclusive" if inconclusive else ""
+                        console.print(
+                            f"  [green]✓ regression_guard[/green]: {len(guards)} guard task(s) "
+                            f"held ({regression_guard_reps} reps){note}"
+                        )
+
             # Write manifests before the hook so it can reference them via
             # $EVOLVED_PATH / $BASELINE_PATH.
             benchmark_block: Optional[dict[str, Any]] = None
@@ -1196,6 +1316,8 @@ def evolve(
                 deletion_report = None
             if growth_pass:
                 decision_reason = "passed"
+            elif regression_guard_veto:
+                decision_reason = "regression_guard"
             elif benchmark_block is not None and not benchmark_block["passed"]:
                 decision_reason = "benchmark_failed"
             else:
@@ -1236,6 +1358,8 @@ def evolve(
                 "val_aggregate_scores": val_aggregate_scores,
                 **tool_payload_fields,
                 "deletion_report": deletion_report,
+                **({"regression_guard": regression_guard_block}
+                   if regression_guard_block is not None else {}),
             }
             if benchmark_block is not None:
                 decision_payload["benchmark"] = benchmark_block
@@ -1353,7 +1477,7 @@ def evolve(
 
             if not growth_pass:
                 console.print("[red]✗ Evolved description REJECTED by quality gate — not deploying[/red]")
-                if use_cl_primary:
+                if use_cl_primary and not regression_guard_veto:
                     console.print(
                         f"[yellow]⚠ Evolution rejected: "
                         f"CL gain {decision_payload['cl_tasks_gained']} < "
@@ -1478,6 +1602,8 @@ def evolve(
                 create_pr=create_pr_flag,
                 fitness_profile=fitness_profile,
                 enable_confusable_bucket=config.enable_confusable_bucket,
+                regression_guard=regression_guard if closed_loop_suite_path is not None else None,
+                regression_guard_reps=regression_guard_reps if regression_guard else None,
             )
             write_cost_ceiling_abort(
                 exc,
@@ -1813,6 +1939,27 @@ def evolve(
          "debugging task. Hitting the timeout abstains the task verdict rather "
          "than failing it, so over-tight values silently produce no-signal runs.",
 )
+@click.option(
+    "--closed-loop-regression-guard/--no-closed-loop-regression-guard",
+    "regression_guard",
+    default=None,
+    help="On by default when --closed-loop-during-evolution is given: before "
+         "deploying, re-run the closed-loop suite on the baseline and the "
+         "candidate description and reject a candidate that fails every rep of a "
+         "task the baseline passes every rep. Applies in every saturation band, "
+         "including when the closed-loop gate decides. Costs 2 x tasks x reps "
+         "agent runs per deploy candidate (a rejected candidate costs nothing "
+         "extra). --no-closed-loop-regression-guard turns it off.",
+)
+@click.option(
+    "--regression-guard-reps",
+    "regression_guard_reps",
+    default=3,
+    type=click.IntRange(min=1),
+    help="Reps per task for --closed-loop-regression-guard (default 3). A guard "
+         "needs the baseline to pass every rep; a veto needs the candidate to "
+         "fail every rep.",
+)
 def main(
     tool_name: str,
     manifest_path: Path,
@@ -1851,6 +1998,8 @@ def main(
     closed_loop_agent_model: Optional[str],
     closed_loop_task_timeout_seconds: Optional[int],
     noise_aware_gate: bool,
+    regression_guard: Optional[bool],
+    regression_guard_reps: int,
 ) -> None:
     """Evolve one tool description in an MCP manifest using DSPy + GEPA."""
     if apply_flag and patch_flag:
@@ -1863,6 +2012,11 @@ def main(
         raise click.UsageError(
             f"--closed-loop-mode={closed_loop_mode} requires "
             "--closed-loop-during-evolution to be set"
+        )
+    if regression_guard and closed_loop_suite_path is None:
+        raise click.UsageError(
+            "--closed-loop-regression-guard requires --closed-loop-during-evolution "
+            "(the suite the guard re-runs)"
         )
     try:
         evolve(
@@ -1891,6 +2045,8 @@ def main(
             closed_loop_in_valset=closed_loop_in_valset,
             closed_loop_agent_model=closed_loop_agent_model,
             closed_loop_task_timeout_seconds=closed_loop_task_timeout_seconds,
+            regression_guard=regression_guard,
+            regression_guard_reps=regression_guard_reps,
             noise_aware_gate=noise_aware_gate,
             skip_preflight=skip_preflight,
             skip_cost_suggest=skip_cost_suggest,

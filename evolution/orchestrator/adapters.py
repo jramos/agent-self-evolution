@@ -91,6 +91,7 @@ PHASE_ADAPTERS: dict[str, PhaseAdapter] = {
     "tools": PhaseAdapter(
         phase="tools", module="evolution.tools.evolve_tool", name_flag="--tool",
         extra_required=("manifest",), create_pr_style="pair", cost_flag="max_total_cost_usd",
+        negatable=("closed_loop_regression_guard",),
     ),
     "prompts": PhaseAdapter(
         phase="prompts", module="evolution.prompts.evolve_prompt_section", name_flag="--section",

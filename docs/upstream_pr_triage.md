@@ -942,6 +942,24 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   kept (review finding: joining "Read a file. Write it back." otherwise flagged both). Past tool runs held only 5 distinct changed descriptions, too few
   to measure on real candidates. Parked: quoted tokens as code units.
 
+- **2026-12-06** — regression guard on the tool path (the #202 follow-up) **done**. Before a tool-description
+  candidate deploys, the closed-loop suite is re-run at `--regression-guard-reps` (default 3) on the baseline
+  and candidate descriptions, and a candidate that fails every rep of a task the baseline passes every rep is
+  rejected (`regression_guard`). On by default whenever `--closed-loop-during-evolution` is given, matching the
+  skill path (owner decision); `--no-closed-loop-regression-guard` opts out and is recorded; the orchestrator's
+  tools adapter now passes that off switch. The skill path's runner moved into `core/regression_guard.py` with
+  a pluggable artifact writer, because the tool installer dispatches on file suffix: tool arms are staged as
+  single-tool manifests (`.json`) and spliced into the live Hermes tool file, which the validator backs up and
+  restores. Verification was $0 by owner decision (Hermes's built-in tools are name-inferable, so a
+  gutted-description arm likely could not show a veto): fake-validator
+  tests cover every outcome, and the real validator plus the real installer, run against a temp two-tool
+  Hermes repo with a stub agent, prove each arm reaches the live file, the neighbouring tool is untouched, and
+  the file is restored byte-identical, including after an agent crash; a stale backup or a function-built
+  schema aborts with `regression_guard_failed`. False-veto exposure, if the agent flips a task 15–20% of the
+  time and the candidate is truly no worse: roughly 2–6% of deploy candidates on a 7-task suite (upper bound).
+  Historical tool runs used a closed-loop gate once in 222, so there is no field data to calibrate against;
+  a tool-path pilot needs a non-inferable tool. Also fixed a path-dependent orchestrator test.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -975,7 +993,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (#202 follow-up) | **Skill closed-loop installs the body without frontmatter** | `SkillFileInstaller.install` writes the candidate *body* as SKILL.md, so Claude Code falls back to the directory name and the body's first line as the description; skill closed-loop runs measure a degraded trigger, not production behaviour (Hermes untested). Same for baseline and candidate, so gates stay internally consistent. Changes every skill closed-loop run, so it lands on its own. | `evolution/validation/artifact_installer.py` (`SkillFileInstaller`), `evolution/skills/evolve_skill.py` (cache + guard bodies) | **DONE** — the skill cache's writer installs `reassemble_skill(frontmatter, body)` (the deploy form) with the run's frontmatter snapshot; `run_inputs.closed_loop_artifact_format: "whole_file"` marks new runs — see review log, 2026-12-03 | ✅ |
 | — (found under the frontmatter fix) | **Frontmatter split on any `---`** | `split_frontmatter`/`load_skill` split on the first two `---` anywhere in the file, so a quoted `---` inside a YAML value mis-parses the frontmatter. Shared by deploy and closed-loop alike, so it doesn't make them diverge, but it can corrupt a skill's metadata on reassembly. | `evolution/skills/skill_module.py` (`split_frontmatter`) | **DONE** — a header is a first line of `---` and the next line of `---`; `reassemble_skill` no longer strips the evolved body — see review log, 2026-12-04 | ✅ |
 | — (pilot follow-up) | **Regression guard on by default** | The pilot showed the guard vetoes a gutted candidate, passes a no-op and a legitimate compression, and costs ≈ $2.7 per guarded candidate; opt-in left the default path unprotected. | `evolution/skills/evolve_skill.py` (flag, `evolve()`), `evolution/core/run_inputs.py` | **DONE** — on whenever `--closed-loop-during-evolution` is given; `--no-closed-loop-regression-guard` opts out, recorded as `run_inputs.regression_guard: false` — see review log, 2026-12-05 | ✅ |
-| — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **REBUILD (small)** | open |
+| — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **DONE** — on by default with a closed-loop suite, same unanimity rule; each arm is spliced into the live Hermes tool file — see review log, 2026-12-06 | ✅ |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
@@ -983,6 +1001,8 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **INVESTIGATE** — a gate-semantics change; needs group ids past the split | open |
 
 ## Optional / low-value (parked)
+
+- **Reject-path dossiers say "deployed"** (found while porting the regression guard) — both evolvers write `lineage.json` and the dossier on every main-path decision, rejects included, and the dossier's headings call the candidate "deployed"; tool lineage also records `suite_sha256: ""` even when a suite ran. Cosmetic for now (a reject's dossier still shows the right diff); fix the wording or write them only on deploy.
 
 - **Quoted tokens as code units in the deletion report** (tool-path follow-up) — a removed parameter name or example token inside a kept sentence (`'@e5'`) is listed only 38% of the time, at either granularity, because only backticked spans count as code. Needs its own false-positive check before it ships.
 

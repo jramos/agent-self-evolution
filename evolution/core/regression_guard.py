@@ -9,7 +9,9 @@ either arm proves nothing either way.
 
 from __future__ import annotations
 
-from typing import Any
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 
 def evaluate_regression_guard(
@@ -55,4 +57,60 @@ def evaluate_regression_guard(
         "partial_drops": partial_drops,
         "inconclusive": inconclusive,
         "per_task": per_task,
+    }
+
+
+def run_regression_guard(
+    *,
+    validator,
+    suite_path: Path,
+    artifact_name: str,
+    baseline_text: str,
+    candidate_text: str,
+    reps: int,
+    artifact_writer: Optional[Callable[[str, Path], None]] = None,
+    artifact_suffix: str = ".md",
+) -> dict[str, Any]:
+    """Run the baseline and candidate artifacts over the full suite and return
+    the guard block (``ran``, the unanimity-rule fields, ``suite_sha256``).
+
+    ``artifact_writer`` stages each text in the form the validator's installer
+    consumes (default: the text unchanged, e.g. a whole SKILL.md); the suffix
+    matters because installers dispatch on it. The suite is read from disk, so
+    every task can act as a guard.
+    """
+    if reps < 1:
+        raise ValueError(f"regression guard reps must be >= 1, got {reps}")
+
+    from evolution.core.closed_loop_feedback import write_text_artifact
+    from evolution.validation.task import TaskSuite
+    from evolution.validation.validator import ValidationInputs
+
+    write = artifact_writer or write_text_artifact
+    suite = TaskSuite.from_jsonl(suite_path)
+    with tempfile.TemporaryDirectory(prefix="regression_guard_") as tmp:
+        baseline_path = Path(tmp) / f"baseline{artifact_suffix}"
+        candidate_path = Path(tmp) / f"candidate{artifact_suffix}"
+        write(baseline_text, baseline_path)
+        write(candidate_text, candidate_path)
+        report = validator.validate(ValidationInputs(
+            tool_name=artifact_name,
+            suite=suite,
+            baseline_artifact=baseline_path,
+            evolved_artifact=candidate_path,
+        ))
+
+    def counts(phase) -> dict[str, tuple[int, int]]:
+        missing = [t.task_id for t in phase.tasks if t.n_passed is None or t.n_scored is None]
+        if missing:
+            raise ValueError(
+                f"regression guard needs per-task rep counts; the validator returned "
+                f"none for {', '.join(missing)}"
+            )
+        return {t.task_id: (t.n_passed, t.n_scored) for t in phase.tasks}
+
+    return {
+        "ran": True,
+        **evaluate_regression_guard(counts(report.baseline), counts(report.evolved), reps=reps),
+        "suite_sha256": suite.sha256,
     }

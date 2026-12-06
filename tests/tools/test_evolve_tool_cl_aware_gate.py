@@ -231,10 +231,12 @@ def _run_evolve(
     manifest_path: Path,
     output_dir: Path,
     extra_kwargs: Optional[dict] = None,
+    omit: tuple[str, ...] = (),
 ):
     """Invoke evolve() with the minimum kwargs every test in this module
     shares. Wraps the long, repetitive call so each test stays focused
-    on the band/cache/assertion that's actually being exercised."""
+    on the band/cache/assertion that's actually being exercised. Keys in
+    ``omit`` are dropped so a test can exercise evolve()'s own default."""
     kwargs = dict(
         tool_name="search_files",
         manifest_path=manifest_path,
@@ -254,9 +256,14 @@ def _run_evolve(
         max_total_cost_usd=5.0,
         skip_preflight=True,
         output_dir=output_dir,
+        # The guard is on by default with a suite and would read the fake
+        # suite path; guard tests opt back in.
+        regression_guard=False,
     )
     if extra_kwargs:
         kwargs.update(extra_kwargs)
+    for key in omit:
+        kwargs.pop(key, None)
     return evolve(**kwargs)
 
 

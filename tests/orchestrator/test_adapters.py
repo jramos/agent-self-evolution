@@ -66,11 +66,33 @@ class TestSkillsAdapter:
         on = self.adapter.build_argv(PhaseSpec("skills", "demo", {"closed_loop_regression_guard": True}), Path("/run"))
         unset = self.adapter.build_argv(PhaseSpec("skills", "demo", {}), Path("/run"))
         assert "--closed-loop-regression-guard" in on and "--no-closed-loop-regression-guard" not in on
-        assert not any("regression-guard" in a for a in unset)
+        # argv[0] is the interpreter path, which can contain any text.
+        assert not any("regression-guard" in a for a in unset[1:])
 
     def test_other_false_flags_are_still_omitted(self):
         argv = self.adapter.build_argv(PhaseSpec("skills", "demo", {"dry_run": False}), Path("/run"))
         assert not any("dry-run" in a for a in argv)
+
+
+class TestToolsAdapter:
+    adapter = PHASE_ADAPTERS["tools"]
+
+    def test_regression_guard_false_emits_the_off_switch(self):
+        # The tool CLI also turns the guard on by default when a suite is given.
+        ps = PhaseSpec("tools", "search_files",
+                       {"manifest": "m.json", "closed_loop_regression_guard": False})
+        argv = self.adapter.build_argv(ps, Path("/run"))
+        assert "--no-closed-loop-regression-guard" in argv
+        assert "--closed-loop-regression-guard" not in argv
+
+    def test_regression_guard_true_and_unset(self):
+        on = self.adapter.build_argv(
+            PhaseSpec("tools", "t", {"manifest": "m", "closed_loop_regression_guard": True}),
+            Path("/run"),
+        )
+        unset = self.adapter.build_argv(PhaseSpec("tools", "t", {"manifest": "m"}), Path("/run"))
+        assert "--closed-loop-regression-guard" in on and "--no-closed-loop-regression-guard" not in on
+        assert not any("regression-guard" in a for a in unset[1:])
 
 
 class TestCodeAdapter:
