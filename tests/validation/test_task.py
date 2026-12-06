@@ -304,3 +304,110 @@ class TestExpectedSaveContent:
         }])
         with pytest.raises(ValueError, match="expected_save_content must be a string"):
             TaskSuite.from_jsonl(p)
+
+
+_LIST_FIELDS = ("expected_tools", "forbidden_tools", "required_cmd_substr", "forbidden_cmd_substr")
+
+
+class TestStrictRowSchema:
+    """A malformed row fails at load, naming the file, line and field, instead
+    of being coerced (a string split into characters) or crashing later."""
+
+    def _load(self, tmp_path: Path, *lines: str):
+        p = tmp_path / "suite.jsonl"
+        p.write_text("\n".join(lines) + "\n")
+        return TaskSuite.from_jsonl(p)
+
+    def _row(self, **fields) -> str:
+        return json.dumps({"task_id": "t", "user_message": "m", **fields})
+
+    def _rejects(self, tmp_path, match, *lines):
+        with pytest.raises(ValueError, match=match):
+            self._load(tmp_path, *lines)
+
+    def test_non_object_row(self, tmp_path):
+        self._rejects(tmp_path, r"suite\.jsonl:1: task row must be a JSON object", '["a"]')
+
+    @pytest.mark.parametrize("value", [5, "", "  "])
+    def test_task_id_must_be_a_non_blank_string(self, tmp_path, value):
+        self._rejects(tmp_path, r":1: task_id must be a non-blank string",
+                      json.dumps({"task_id": value, "user_message": "m"}))
+
+    @pytest.mark.parametrize("value", [7, None, "  "])
+    def test_user_message_must_be_a_non_blank_string(self, tmp_path, value):
+        self._rejects(tmp_path, r":1: user_message must be a non-blank string",
+                      json.dumps({"task_id": "t", "user_message": value}))
+
+    @pytest.mark.parametrize("field", _LIST_FIELDS)
+    def test_bare_string_list_is_rejected_not_split(self, tmp_path, field):
+        self._rejects(tmp_path, rf":1: {field} must be a list of non-blank strings",
+                      self._row(**{field: "memory"}))
+
+    @pytest.mark.parametrize("value", [123, True, {"a": 1}])
+    def test_non_list_value_is_rejected(self, tmp_path, value):
+        self._rejects(tmp_path, r":1: expected_tools must be a list of non-blank strings",
+                      self._row(expected_tools=value))
+
+    @pytest.mark.parametrize("value", [[1], [""], ["memory", None]])
+    def test_bad_list_item_is_rejected(self, tmp_path, value):
+        self._rejects(tmp_path, r":1: forbidden_tools must be a list of non-blank strings",
+                      self._row(forbidden_tools=value))
+
+    @pytest.mark.parametrize("value", [3, "  "])
+    def test_command_tool_must_be_a_non_blank_string(self, tmp_path, value):
+        self._rejects(tmp_path, r":1: command_tool must be a non-blank string",
+                      self._row(command_tool=value))
+
+    @pytest.mark.parametrize("value", [False, 0, "", []])
+    def test_falsy_non_dict_fixture_setup_is_rejected(self, tmp_path, value):
+        self._rejects(tmp_path, r":1: fixture_setup must be a dict",
+                      self._row(fixture_setup=value))
+
+    def test_fixture_entry_must_be_strings(self, tmp_path):
+        self._rejects(tmp_path, r":1: fixture_setup", self._row(fixture_setup={"a.py": 1}))
+
+    @pytest.mark.parametrize("path", ["/etc/x", "../x", "a/../../x", " ", ".", "a\0b", "..\\x"])
+    def test_unsafe_fixture_path_is_rejected(self, tmp_path, path):
+        self._rejects(tmp_path, r":1: fixture_setup path", self._row(fixture_setup={path: "c"}))
+
+    def test_duplicate_task_id(self, tmp_path):
+        self._rejects(tmp_path, r":2: duplicate task_id 't' \(first on line 1\)",
+                      self._row(), self._row())
+
+    # Compatibility: shapes that load today must keep loading the same way.
+
+    def test_null_list_fields_are_empty(self, tmp_path):
+        task = self._load(tmp_path, self._row(**{f: None for f in _LIST_FIELDS})).tasks[0]
+        assert all(getattr(task, f) == () for f in _LIST_FIELDS)
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_command_tool_null_or_empty_defaults_to_bash(self, tmp_path, value):
+        assert self._load(tmp_path, self._row(command_tool=value)).tasks[0].command_tool == "Bash"
+
+    def test_null_fixture_setup_is_empty(self, tmp_path):
+        assert self._load(tmp_path, self._row(fixture_setup=None)).tasks[0].fixture_setup == {}
+
+    def test_substrings_keep_internal_whitespace(self, tmp_path):
+        task = self._load(tmp_path, self._row(
+            expected_action="convention", required_cmd_substr=["python app.py"],
+        )).tasks[0]
+        assert task.required_cmd_substr == ("python app.py",)
+
+    def test_full_valid_row_loads_unchanged(self, tmp_path):
+        task = self._load(tmp_path, json.dumps({
+            "task_id": "t1", "user_message": "edit {fixture_dir}/a/b.py",
+            "expected_tools": ["patch"], "forbidden_tools": ["write_file"],
+            "fixture_setup": {"a/b.py": "x = 1\n"}, "test_command": "pytest -q",
+            "expected_save_content": "rubric", "skills_src": "skills",
+            "expected_action": "convention", "target_skill": "s", "stale_token": "tok",
+            "required_cmd_substr": ["uv run"], "forbidden_cmd_substr": ["pip install"],
+            "command_tool": "Shell",
+        })).tasks[0]
+        assert task == Task(
+            task_id="t1", user_message="edit {fixture_dir}/a/b.py",
+            expected_tools=("patch",), forbidden_tools=("write_file",),
+            fixture_setup={"a/b.py": "x = 1\n"}, test_command="pytest -q",
+            expected_save_content="rubric", skills_src="skills", expected_action="convention",
+            target_skill="s", stale_token="tok", required_cmd_substr=("uv run",),
+            forbidden_cmd_substr=("pip install",), command_tool="Shell",
+        )

@@ -6,7 +6,7 @@ import hashlib
 import json
 import random
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 
@@ -82,6 +82,7 @@ class TaskSuite:
         raw = path.read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
         tasks: list[Task] = []
+        first_line: dict[str, int] = {}
         for lineno, line in enumerate(raw.decode("utf-8").splitlines(), start=1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
@@ -91,7 +92,14 @@ class TaskSuite:
                 raise ValueError(
                     f"{path}:{lineno}: invalid JSON: {exc}"
                 ) from exc
-            tasks.append(_task_from_dict(obj, source=f"{path}:{lineno}"))
+            task = task_from_dict(obj, source=f"{path}:{lineno}")
+            if task.task_id in first_line:
+                raise ValueError(
+                    f"{path}:{lineno}: duplicate task_id {task.task_id!r} "
+                    f"(first on line {first_line[task.task_id]})"
+                )
+            first_line[task.task_id] = lineno
+            tasks.append(task)
         if not tasks:
             raise ValueError(f"{path}: no tasks parsed (empty or all-comment file)")
         return cls(path=path, sha256=sha, tasks=tuple(tasks))
@@ -116,15 +124,70 @@ def split_train_holdout(
     return train, holdout
 
 
-def _task_from_dict(obj: dict, *, source: str) -> Task:
+def _nonblank_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _string_list(obj: dict, field: str, source: str) -> tuple[str, ...]:
+    # A bare string would otherwise become a tuple of its characters.
+    value = obj.get(field)
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(_nonblank_str(v) for v in value):
+        raise ValueError(f"{source}: {field} must be a list of non-blank strings (got {value!r})")
+    return tuple(value)
+
+
+def _check_fixture_path(path: object, source: str) -> None:
+    """Fixture paths are relative POSIX paths that stay inside the fixture dir."""
+    if (
+        not _nonblank_str(path)
+        or "\0" in path
+        or "\\" in path
+        or PurePosixPath(path).is_absolute()
+        or ".." in PurePosixPath(path).parts
+        or PurePosixPath(path).parts in ((), (".",))
+    ):
+        raise ValueError(
+            f"{source}: fixture_setup path {path!r} must be a relative path inside the "
+            "fixture directory"
+        )
+
+
+def task_from_dict(obj: object, *, source: str) -> Task:
+    """Build a ``Task`` from one decoded suite row, raising ``ValueError``
+    prefixed with ``source`` (e.g. ``path:line``) for any malformed field."""
+    if not isinstance(obj, dict):
+        raise ValueError(f"{source}: task row must be a JSON object (got {type(obj).__name__})")
     if "task_id" not in obj:
         raise ValueError(f"{source}: task missing required field 'task_id'")
     if "user_message" not in obj:
         raise ValueError(f"{source}: task missing required field 'user_message'")
-    fixture_setup = obj.get("fixture_setup") or {}
+    for required in ("task_id", "user_message"):
+        if not _nonblank_str(obj[required]):
+            raise ValueError(
+                f"{source}: {required} must be a non-blank string (got {obj[required]!r})"
+            )
+    fixture_setup = obj.get("fixture_setup")
+    if fixture_setup is None:
+        fixture_setup = {}
     if not isinstance(fixture_setup, dict):
         raise ValueError(
             f"{source}: fixture_setup must be a dict of relative_path -> content"
+        )
+    for fixture_path, content in fixture_setup.items():
+        _check_fixture_path(fixture_path, source)
+        if not isinstance(content, str):
+            raise ValueError(
+                f"{source}: fixture_setup content for {fixture_path!r} must be a string "
+                f"(got {type(content).__name__})"
+            )
+    command_tool = obj.get("command_tool")
+    if command_tool is None or command_tool == "":
+        command_tool = "Bash"
+    elif not _nonblank_str(command_tool):
+        raise ValueError(
+            f"{source}: command_tool must be a non-blank string (got {command_tool!r})"
         )
     test_command = obj.get("test_command")
     if test_command is not None and not isinstance(test_command, str):
@@ -158,8 +221,8 @@ def _task_from_dict(obj: dict, *, source: str) -> Task:
         raise ValueError(
             f"{source}: stale_token must be a string (got {type(stale_token).__name__})"
         )
-    required_cmd_substr = tuple(obj.get("required_cmd_substr") or ())
-    forbidden_cmd_substr = tuple(obj.get("forbidden_cmd_substr") or ())
+    required_cmd_substr = _string_list(obj, "required_cmd_substr", source)
+    forbidden_cmd_substr = _string_list(obj, "forbidden_cmd_substr", source)
     if expected_action == "convention" and not required_cmd_substr:
         raise ValueError(
             f"{source}: a convention task must declare a non-empty "
@@ -168,8 +231,8 @@ def _task_from_dict(obj: dict, *, source: str) -> Task:
     return Task(
         task_id=obj["task_id"],
         user_message=obj["user_message"],
-        expected_tools=tuple(obj.get("expected_tools") or ()),
-        forbidden_tools=tuple(obj.get("forbidden_tools") or ()),
+        expected_tools=_string_list(obj, "expected_tools", source),
+        forbidden_tools=_string_list(obj, "forbidden_tools", source),
         fixture_setup=dict(fixture_setup),
         test_command=test_command,
         expected_save_content=expected_save_content,
@@ -179,5 +242,5 @@ def _task_from_dict(obj: dict, *, source: str) -> Task:
         stale_token=stale_token,
         required_cmd_substr=required_cmd_substr,
         forbidden_cmd_substr=forbidden_cmd_substr,
-        command_tool=obj.get("command_tool") or "Bash",
+        command_tool=command_tool,
     )
