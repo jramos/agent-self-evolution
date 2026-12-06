@@ -89,7 +89,7 @@ def _guard(fake: _FakeGuardValidator):
 
 
 def _run_healthy(skills_root: Path, suite: Path, fake: _FakeGuardValidator, *,
-                 evolved_mean: float = 0.5, flag: bool = True, body: str = _EVOLVED) -> None:
+                 evolved_mean: float = 0.5, flag: Optional[bool] = True, body: str = _EVOLVED) -> None:
     with _patch_stack(
         sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body=body,
         holdout_evolved_mean=evolved_mean,
@@ -213,7 +213,7 @@ class TestHealthyBand:
         assert payload["regression_guard"] == {"ran": False, "reps": 3}
         assert fake.calls == []
 
-    def test_flag_off_runs_nothing_and_records_nothing(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+    def test_opt_out_runs_nothing_and_records_false(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
         monkeypatch.chdir(tmp_path)
         fake = _FakeGuardValidator(_HELD, {"t1": (0, 3), "t2": (0, 3)})
         _run_healthy(skill_dir, suite_file, fake, flag=False)
@@ -221,7 +221,8 @@ class TestHealthyBand:
         payload = _latest_gate_decision(tmp_path)
         assert payload["decision"] == "deploy"
         assert "regression_guard" not in payload
-        assert "regression_guard" not in payload["run_inputs"]
+        assert payload["run_inputs"]["regression_guard"] is False
+        assert "regression_guard_reps" not in payload["run_inputs"]
         assert fake.calls == []
 
     def test_cost_ceiling_during_the_guard_aborts_the_run(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
@@ -239,7 +240,70 @@ class TestHealthyBand:
         assert "regression_guard" in out and "t1" in out
 
 
+class TestDefault:
+    def test_on_by_default_with_a_suite(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        fake = _FakeGuardValidator(_HELD, {"t1": (0, 3), "t2": (3, 3)})
+        _run_healthy(skill_dir, suite_file, fake, flag=None)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["reason"] == "regression_guard"
+        assert fake.calls
+        assert payload["run_inputs"]["regression_guard"] is True
+
+    def test_off_by_default_without_a_suite(self, skill_dir, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body=_EVOLVED,
+            holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(0.5, [0.5] * 10),
+        ), patch("evolution.skills.evolve_skill._build_closed_loop_validator_skill") as builder:
+            _run_evolve(skill_dir=skill_dir, extra_kwargs={
+                "closed_loop_suite_path": None, "regression_guard": None,
+            })
+
+        payload = _latest_gate_decision(tmp_path)
+        assert "regression_guard" not in payload
+        assert "regression_guard" not in payload["run_inputs"]
+        builder.assert_not_called()
+
+
 class TestRunInputs:
+    def test_opt_out_is_recorded_on_an_early_reject(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, _HELD), flag=False, body="word " * 4000)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["reason"] == "static_constraint_failure"
+        assert payload["run_inputs"]["regression_guard"] is False
+
+    def test_opt_out_is_recorded_on_an_unchanged_candidate(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, _HELD), flag=False, body=_BASELINE_BODY)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["reason"] == "unchanged_candidate"
+        assert payload["run_inputs"]["regression_guard"] is False
+
+    def test_opt_out_is_recorded_on_a_cost_ceiling_abort(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body=_EVOLVED,
+            holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            side_effect=CostCeilingExceeded(5.1, 5.0),
+        ):
+            _run_evolve(skill_dir=skill_dir, extra_kwargs={
+                "closed_loop_suite_path": suite_file, "regression_guard": False,
+            })
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["reason"] == "cost_ceiling_exceeded"
+        assert payload["run_inputs"]["regression_guard"] is False
+
     def test_flag_is_recorded_on_an_early_reject(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
         monkeypatch.chdir(tmp_path)
         _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, _HELD), body="word " * 4000)
@@ -331,6 +395,31 @@ class TestMisuse:
         result = CliRunner().invoke(main, ["--skill", "x", "--closed-loop-regression-guard"])
         assert result.exit_code != 0
         assert "--closed-loop-regression-guard requires --closed-loop-during-evolution" in result.output
+
+    def test_cli_default_passes_none(self, tmp_path):
+        suite = tmp_path / "suite.jsonl"
+        suite.write_text("")
+        with patch("evolution.skills.evolve_skill.evolve") as ev:
+            result = CliRunner().invoke(main, ["--skill", "x", "--closed-loop-during-evolution", str(suite)])
+        assert result.exit_code == 0, result.output
+        assert ev.call_args.kwargs["regression_guard"] is None
+
+    def test_cli_opt_out_passes_false(self, tmp_path):
+        suite = tmp_path / "suite.jsonl"
+        suite.write_text("")
+        with patch("evolution.skills.evolve_skill.evolve") as ev:
+            result = CliRunner().invoke(main, [
+                "--skill", "x", "--closed-loop-during-evolution", str(suite),
+                "--no-closed-loop-regression-guard",
+            ])
+        assert result.exit_code == 0, result.output
+        assert ev.call_args.kwargs["regression_guard"] is False
+
+    def test_cli_opt_out_without_a_suite_is_not_an_error(self):
+        with patch("evolution.skills.evolve_skill.evolve") as ev:
+            result = CliRunner().invoke(main, ["--skill", "x", "--no-closed-loop-regression-guard"])
+        assert result.exit_code == 0, result.output
+        assert ev.call_args.kwargs["regression_guard"] is False
 
     def test_evolve_requires_a_suite(self):
         with pytest.raises(ValueError, match="regression_guard"):

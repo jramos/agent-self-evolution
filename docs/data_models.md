@@ -547,7 +547,7 @@ Per-example win/loss decomposition computed from `baseline_per_example` and `evo
 
 ### `regression_guard` block (skill path, `--closed-loop-regression-guard`)
 
-Present only when the flag is set, on every growth-quality-gate outcome. It is `{"ran": false, "reps": 3}` when the candidate was already rejected, because the guard only spends on a candidate that would deploy. Otherwise:
+Present whenever the guard is on — by default on every skill run with a closed-loop suite, unless `--no-closed-loop-regression-guard` — on every growth-quality-gate outcome. It is `{"ran": false, "reps": 3}` when the candidate was already rejected, because the guard only spends on a candidate that would deploy. Otherwise:
 
 ```json
 "regression_guard": {
@@ -574,7 +574,7 @@ Present only when the flag is set, on every growth-quality-gate outcome. It is `
 - **Inconclusive** tasks had an abstained rep in either arm. They are never guards and never veto.
 - The suite is the whole file named by `--closed-loop-during-evolution`, even under `--compile-floor`.
 - The candidate is the body of what would ship, so it is the compiled floor when the floor deploys.
-- `run_inputs` gains `regression_guard: true` and `regression_guard_reps` on every outcome while the flag is set.
+- `run_inputs.regression_guard` is `true` (with `regression_guard_reps`) on every outcome while the guard is on, `false` on every outcome of a suite run that opted out, and absent on a run without a suite.
 
 ### `run_inputs.closed_loop_artifact_format` (skill path)
 

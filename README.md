@@ -129,7 +129,7 @@ Full evidence, CIs, and validity threats: **[headroom experiments](reports/asymm
 
 Every evolved variant must pass: (1) the full test suite (`pytest tests/ -q`, 100%); (2) size limits (skills ≤15KB, tool descriptions ≤500 chars); (3) caching compatibility (no mid-conversation changes); (4) semantic preservation (no drift from the original purpose); and (5) human PR review — never a direct commit.
 
-A shrinking skill candidate needs no score improvement to deploy, so two extra checks cover deletions. Every skill run records which headings, paragraphs and commands the candidate no longer contains (`deletion_report` in `gate_decision.json`, and in the `--create-pr` body when a deploy drops anything). With a closed-loop suite, `--closed-loop-regression-guard` re-runs the suite before deploying and rejects a candidate that fails every rep of a task the baseline passes every rep.
+A shrinking skill candidate needs no score improvement to deploy, so two extra checks cover deletions. Every skill run records which headings, paragraphs and commands the candidate no longer contains (`deletion_report` in `gate_decision.json`, and in the `--create-pr` body when a deploy drops anything). With a closed-loop suite, the regression guard (on by default; `--no-closed-loop-regression-guard` turns it off) re-runs the suite before deploying and rejects a candidate that fails every rep of a task the baseline passes every rep.
 
 ## Operating the Sentinel
 

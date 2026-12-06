@@ -860,7 +860,8 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   - Lesion labelling is parked, since the cost case for it is gone.
   - Retry and timeout behaviour stays untested: neither was exercised in this capacity window, and
     529s did swamp an earlier run on these assets.
-  - The guard stays opt-in. Making it the default for skill runs with a suite is a separate decision.
+  - The guard stays opt-in. Making it the default for skill runs with a suite is a separate decision
+    (since made: on by default — see review log, 2026-12-05).
 
 - **2026-12-04** — frontmatter parsing (found under the frontmatter fix) **fixed; latent, never
   observed**. `split_frontmatter` cut the text at the first two occurrences of the substring `---`,
@@ -912,6 +913,21 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   decisions: casefold key; drop multi-tool prompts; audit every dataset. Not done: near-duplicate (fuzzy) matching,
   and session-level bootstrap (its own row).
 
+- **2026-12-05** — regression guard **on by default** for skill runs with a closed-loop suite (owner decision
+  after the pilot). `--closed-loop-regression-guard` is now an on/off pair, unset by default; `evolve()` turns an
+  unset guard on exactly when a suite is given. `--no-closed-loop-regression-guard` opts out, recorded as
+  `run_inputs.regression_guard: false` on every decision (absent when there is no suite), so an opt-out is
+  distinguishable from a run without a suite. The orchestrator's skills adapter passes a spec's
+  `closed_loop_regression_guard: false` as `--no-closed-loop-regression-guard` (it used to drop a false flag,
+  which would now leave the guard on). Owner decisions: a guard crash still aborts the run
+  (`regression_guard_failed`); the opt-out is recorded. Basis: the pilot (no false veto on a no-op or a 57%
+  compression, 5/5 vetoes on a gutted candidate, ≈ $2.7 and ≈ 10 min per guarded candidate), and a noise-only
+  false-veto bound of p³(1−p)³ ≤ 1/64 per task. Unchanged and documented: an agent timeout or runner error in a rep is
+  an abstention, so it makes the task inconclusive rather than vetoing (a timeout of the suite's own test command
+  counts as a fail); a `--max-total-cost-usd` cap can abort a run
+  on the guard's extra spend. Possible follow-up, not done: the guard re-reads the suite file, so a suite edited
+  or deleted mid-run makes the guard fail (and the run abort).
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -940,10 +956,11 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #206 (follow-up) | **Memory-guidance row parser** — scan + row-schema validation | `_parse_memory_task_row` still uses a greedy brace regex, and accepts rows whose fields later fail in `Task` (e.g. `expected_tools: 123`). Half-fixing the extraction without the schema would mislead. | `evolution/core/dataset_builder.py` (`_parse_memory_task_row`, `build_memory_guidance_dataset`) | **REBUILD** | open |
 | #201 | **Deletion report** — commands and paragraphs the candidate dropped | Shrinking candidates deploy on the judge mean alone in the `healthy` band; a reviewer should see what was removed. Verdict-neutral by design — a retention floor would fight legitimate compression and is gameable. | `evolution/core/dossier.py`, `gate_decision.json` (+ `TestGrowthGateDecisionSchema`) | **DONE** (skill path, observability only) — `evolution/core/deletion_report.py`; `gate_decision.json` `deletion_report`, console line, `--create-pr` body, dossier; the hazard stays open pending #202 — see review log, 2026-12-01 | ✅ |
 | — (#201 follow-up) | **Deletion report on the tool path** | Tool descriptions have no length limit, and in `healthy` a shrinking tool candidate also deploys on the judge mean alone. The module is artifact-agnostic. | `evolution/tools/evolve_tool.py` (gate path), `pr_automation`, dossier call | **REBUILD (small)** | open |
-| #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **DONE** (core, opt-in, skill path) — `--closed-loop-regression-guard`: unanimity veto over the full suite at R reps, every band; lesion labelling deferred to the pilot — see review log, 2026-12-01 | ✅ |
+| #202 (idea) | **Lesion-labelled guard tasks, re-run on every candidate** | Closes the deletion gap behaviorally: tasks that fail when a passage is lesioned out are re-run on each candidate, even in `healthy`, and veto on regression. Costs k tasks, not the suite. | `evolution/validation/suite_discrimination.py` (`classify_task`), `evolution/validation/task.py`, skill deploy gate | **DONE** (core, skill path; opt-in at first, on by default since 2026-12-05) — `--closed-loop-regression-guard`: unanimity veto over the full suite at R reps, every band; lesion labelling deferred to the pilot — see review log, 2026-12-01 | ✅ |
 | — (#202 follow-up) | **Regression-guard pilot** | The guard is built but unmeasured: what does a legitimate compression cost in false vetoes, and does a gutted candidate get caught, on a real skill and agent? Run through the shipped flag on the saved codebase-summary assets: intact A/A, a gutted candidate, a legitimate compression (~$30, owner-approved spend). Do the frontmatter fix below first. | `--closed-loop-regression-guard`, main checkout `spikes/codebase_summary_coupling/` | **DONE** — 4/4 arms as pre-registered (no-op ×2 and compression: no veto; gutted: 5/5 guards vetoed), 120 Sonnet runs, $10.69; lesion labelling parked as a result — see review log, 2026-12-03 | ✅ |
 | — (#202 follow-up) | **Skill closed-loop installs the body without frontmatter** | `SkillFileInstaller.install` writes the candidate *body* as SKILL.md, so Claude Code falls back to the directory name and the body's first line as the description; skill closed-loop runs measure a degraded trigger, not production behaviour (Hermes untested). Same for baseline and candidate, so gates stay internally consistent. Changes every skill closed-loop run, so it lands on its own. | `evolution/validation/artifact_installer.py` (`SkillFileInstaller`), `evolution/skills/evolve_skill.py` (cache + guard bodies) | **DONE** — the skill cache's writer installs `reassemble_skill(frontmatter, body)` (the deploy form) with the run's frontmatter snapshot; `run_inputs.closed_loop_artifact_format: "whole_file"` marks new runs — see review log, 2026-12-03 | ✅ |
 | — (found under the frontmatter fix) | **Frontmatter split on any `---`** | `split_frontmatter`/`load_skill` split on the first two `---` anywhere in the file, so a quoted `---` inside a YAML value mis-parses the frontmatter. Shared by deploy and closed-loop alike, so it doesn't make them diverge, but it can corrupt a skill's metadata on reassembly. | `evolution/skills/skill_module.py` (`split_frontmatter`) | **DONE** — a header is a first line of `---` and the next line of `---`; `reassemble_skill` no longer strips the evolved body — see review log, 2026-12-04 | ✅ |
+| — (pilot follow-up) | **Regression guard on by default** | The pilot showed the guard vetoes a gutted candidate, passes a no-op and a legitimate compression, and costs ≈ $2.7 per guarded candidate; opt-in left the default path unprotected. | `evolution/skills/evolve_skill.py` (flag, `evolve()`), `evolution/core/run_inputs.py` | **DONE** — on whenever `--closed-loop-during-evolution` is given; `--no-closed-loop-regression-guard` opts out, recorded as `run_inputs.regression_guard: false` — see review log, 2026-12-05 | ✅ |
 | — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **REBUILD (small)** | open |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |

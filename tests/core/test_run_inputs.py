@@ -136,3 +136,28 @@ class TestClosedLoopArtifactFormat:
 
     def test_absent_by_default(self):
         assert "closed_loop_artifact_format" not in self._build()
+
+
+class TestRegressionGuardKeys:
+    @staticmethod
+    def _build(**kwargs):
+        return build_run_inputs(
+            config=_fake_config(), iterations=1, optimizer_model="m",
+            quality_gate_preset="default", eval_source="synthetic",
+            gepa_acceptance="improvement_or_equal", create_pr=False, **kwargs,
+        )
+
+    def test_absent_when_not_applicable(self):
+        result = self._build()
+        assert "regression_guard" not in result
+        assert "regression_guard_reps" not in result
+
+    def test_opt_out_is_recorded_as_false(self):
+        result = self._build(regression_guard=False)
+        assert result["regression_guard"] is False
+        assert "regression_guard_reps" not in result
+
+    def test_on_records_true_and_reps(self):
+        result = self._build(regression_guard=True, regression_guard_reps=3)
+        assert result["regression_guard"] is True
+        assert result["regression_guard_reps"] == 3

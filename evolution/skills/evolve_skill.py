@@ -860,15 +860,21 @@ def evolve(
     pr_draft: bool = False,
     pr_allow_dirty: bool = False,
     output_dir: Optional[Path] = None,
-    regression_guard: bool = False,
+    regression_guard: Optional[bool] = None,
     regression_guard_reps: int = 3,
 ):
-    """Main evolution function — orchestrates the full optimization loop."""
+    """Main evolution function — orchestrates the full optimization loop.
+
+    ``regression_guard=None`` turns the guard on exactly when a closed-loop
+    suite is given.
+    """
     if regression_guard and closed_loop_suite_path is None:
         raise ValueError(
             "regression_guard requires closed_loop_suite_path: the guard re-runs "
             "that suite's tasks on the candidate."
         )
+    if regression_guard is None:
+        regression_guard = closed_loop_suite_path is not None
     # Skill closed-loop installs are whole SKILL.md files; recorded so these runs
     # can be told apart from earlier body-only ones.
     closed_loop_artifact_format = "whole_file" if closed_loop_suite_path is not None else None
@@ -1447,6 +1453,7 @@ def evolve(
                         eval_source=eval_source,
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
+                        regression_guard=regression_guard if closed_loop_suite_path is not None else None,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
                         closed_loop_artifact_format=closed_loop_artifact_format,
                     ),
@@ -1501,6 +1508,7 @@ def evolve(
                         eval_source=eval_source,
                         gepa_acceptance=config.gepa_acceptance,
                         create_pr=create_pr_flag,
+                        regression_guard=regression_guard if closed_loop_suite_path is not None else None,
                         regression_guard_reps=regression_guard_reps if regression_guard else None,
                         closed_loop_artifact_format=closed_loop_artifact_format,
                     ),
@@ -1545,6 +1553,7 @@ def evolve(
                 eval_source=eval_source,
                 gepa_acceptance=config.gepa_acceptance,
                 create_pr=create_pr_flag,
+                regression_guard=regression_guard if closed_loop_suite_path is not None else None,
                 regression_guard_reps=regression_guard_reps if regression_guard else None,
                 closed_loop_artifact_format=closed_loop_artifact_format,
             )
@@ -2278,6 +2287,7 @@ def evolve(
                     eval_source=eval_source,
                     gepa_acceptance=config.gepa_acceptance,
                     create_pr=create_pr_flag,
+                    regression_guard=regression_guard if closed_loop_suite_path is not None else None,
                     regression_guard_reps=regression_guard_reps if regression_guard else None,
                     closed_loop_artifact_format=closed_loop_artifact_format,
                 ),
@@ -2745,16 +2755,16 @@ def evolve(
          "window). Requires --closed-loop-during-evolution.",
 )
 @click.option(
-    "--closed-loop-regression-guard",
+    "--closed-loop-regression-guard/--no-closed-loop-regression-guard",
     "regression_guard",
-    is_flag=True,
-    default=False,
-    help="Before deploying, re-run the closed-loop suite on the baseline and the "
+    default=None,
+    help="On by default when --closed-loop-during-evolution is given: before "
+         "deploying, re-run the closed-loop suite on the baseline and the "
          "candidate and reject a candidate that fails every rep of a task the "
          "baseline passes every rep. Applies in every saturation band, including "
          "when the closed-loop gate decides. Costs 2 x tasks x reps agent runs per "
-         "deploy candidate (a rejected candidate costs nothing extra). Requires "
-         "--closed-loop-during-evolution.",
+         "deploy candidate (a rejected candidate costs nothing extra). "
+         "--no-closed-loop-regression-guard turns it off.",
 )
 @click.option(
     "--regression-guard-reps",

@@ -18,14 +18,17 @@ from pathlib import Path
 from evolution.orchestrator.spec import PhaseSpec
 
 
-def _flagify(args: dict) -> list[str]:
+def _flagify(args: dict, negatable: tuple[str, ...] = ()) -> list[str]:
     """Map a dict of CLI args to argv. ``{a_b: True}`` → ``--a-b``; ``False``/``None``
-    omitted; lists → repeated ``--flag v``; scalars → ``--flag str(v)``."""
+    omitted, except that ``False`` on a ``negatable`` key → ``--no-a-b``; lists →
+    repeated ``--flag v``; scalars → ``--flag str(v)``."""
     out: list[str] = []
     for key, value in args.items():
         flag = "--" + str(key).replace("_", "-")
         if value is True:
             out.append(flag)
+        elif value is False and key in negatable:
+            out.append("--no-" + flag[2:])
         elif value is False or value is None:
             continue
         elif isinstance(value, (list, tuple)):
@@ -49,6 +52,8 @@ class PhaseAdapter:
     extra_required: tuple[str, ...]
     create_pr_style: str  # "pair" (emits --create-pr/--no-create-pr) | "none" (no PR path)
     cost_flag: str | None  # the arg key that caps spend, or None if the phase has no such knob
+    # Keys whose CLI default can be on, so a spec's False must reach the CLI as --no-<flag>.
+    negatable: tuple[str, ...] = ()
 
     @property
     def supports_create_pr(self) -> bool:
@@ -62,7 +67,7 @@ class PhaseAdapter:
 
     def build_argv(self, ps: PhaseSpec, run_root: Path) -> list[str]:
         argv = [sys.executable, "-m", self.module, self.name_flag, ps.name]
-        argv += _flagify(ps.args)
+        argv += _flagify(ps.args, self.negatable)
         argv += ["--output-dir", str(self.output_dir(ps, run_root))]
         argv += self._create_pr_flags(ps)
         return argv
@@ -81,6 +86,7 @@ PHASE_ADAPTERS: dict[str, PhaseAdapter] = {
     "skills": PhaseAdapter(
         phase="skills", module="evolution.skills.evolve_skill", name_flag="--skill",
         extra_required=(), create_pr_style="pair", cost_flag="max_total_cost_usd",
+        negatable=("closed_loop_regression_guard",),
     ),
     "tools": PhaseAdapter(
         phase="tools", module="evolution.tools.evolve_tool", name_flag="--tool",
