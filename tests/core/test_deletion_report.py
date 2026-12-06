@@ -348,6 +348,10 @@ class TestSentenceSplitter:
             ("Note: this is one.", ["Note: this is one."]),
             ("Ends without a period", ["Ends without a period"]),
             ("See [docs.] Next.", ["See [docs.]", "Next."]),
+            ("Ask J. Smith first.", ["Ask J. Smith first."]),
+            ("Use option a. Then retry.", ["Use option a.", "Then retry."]),
+            ("Lists files, dirs etc. and more.", ["Lists files, dirs etc. and more."]),
+            ('Say "e.g. foo" here. Bar.', ['Say "e.g. foo" here.', "Bar."]),
         ],
     )
     def test_boundaries(self, text, expected):
@@ -392,6 +396,27 @@ class TestSentenceUnits:
             prose_units="sentence",
         )
         assert _missing(report, "prose") == []
+
+    @pytest.mark.parametrize(
+        ("base", "cand"),
+        [
+            ("Read a file. Write it back.", "Read a file and write it back."),
+            ("Returns JSON. Use for search.", "Returns JSON, use for search."),
+        ],
+    )
+    def test_joined_short_sentences_are_retained(self, base, cand):
+        assert _missing(build_deletion_report(base, cand, prose_units="sentence"), "prose") == []
+
+    def test_a_dropped_short_sentence_is_still_listed(self):
+        report = build_deletion_report("Read a file. Returns JSON.", "Read a file.", prose_units="sentence")
+        assert _missing(report, "prose") == ["Returns JSON."]
+
+    def test_long_input_splits_in_linear_time(self):
+        import time
+        text = "Word here. " * 20000
+        start = time.perf_counter()
+        assert len(_sentences(text)) == 20000
+        assert time.perf_counter() - start < 1.0
 
     def test_unknown_mode_raises(self):
         with pytest.raises(ValueError):

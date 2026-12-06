@@ -156,9 +156,12 @@ def _sentences(text: str) -> list[str]:
             while end < n and text[end] in _CLOSERS:
                 end += 1
             if end == n or text[end].isspace():
-                token = text[:i + 1].split()[-1].lower()
-                initial = len(token) == 2 and token[0].isalpha()
-                if token not in _ABBREVIATIONS and not initial:
+                k = i
+                while k > 0 and not text[k - 1].isspace():
+                    k -= 1
+                token = text[k:i + 1].lstrip("\"'[(\u201c\u2018")
+                initial = len(token) == 2 and token[0].isupper()
+                if token.lower() not in _ABBREVIATIONS and not initial:
                     piece = text[start:end].strip()
                     if piece:
                         pieces.append(piece)
@@ -315,7 +318,16 @@ def build_deletion_report(
     for unit in prose:
         words = _content_words(unit)
         if len(words) < MIN_CONTENT_WORDS:
-            if _norm(unit) not in candidate_prose:
+            if sentences:
+                # A short sentence is often merged into a longer one, so it is
+                # kept when one candidate unit has all of its content words.
+                kept = (
+                    any(words <= c for c in candidate_units) if words
+                    else any(_norm(unit).rstrip(".!?") in p for p in candidate_prose)
+                )
+            else:
+                kept = _norm(unit) in candidate_prose
+            if not kept:
                 missing_prose.append(unit)
             continue
         best = max((len(words & c) / len(words) for c in candidate_units), default=0.0)
