@@ -545,9 +545,9 @@ Which `BudgetAwareProposer` prompt template generated the candidates: `compressi
 
 Per-example win/loss decomposition computed from `baseline_per_example` and `evolved_per_example`. The deploy/reject logic does not consume this block — it's pure information for users who want to see the distribution behind the aggregate mean (e.g., "60% wins / 40% losses" vs. "100% small wins" can have the same mean lift but very different operational risk).
 
-### `regression_guard` block (skill path, `--closed-loop-regression-guard`)
+### `regression_guard` block (skill and tool paths, `--closed-loop-regression-guard`)
 
-Present whenever the guard is on — by default on every skill run with a closed-loop suite, unless `--no-closed-loop-regression-guard` — on every growth-quality-gate outcome. It is `{"ran": false, "reps": 3}` when the candidate was already rejected, because the guard only spends on a candidate that would deploy. Otherwise:
+Present whenever the guard is on — by default on every skill or tool run with a closed-loop suite, unless `--no-closed-loop-regression-guard` — on every growth-quality-gate outcome. It is `{"ran": false, "reps": 3}` when the candidate was already rejected, because the guard only spends on a candidate that would deploy. Otherwise:
 
 ```json
 "regression_guard": {
@@ -567,13 +567,14 @@ Present whenever the guard is on — by default on every skill run with a closed
 - `per_task` holds `[passed, scored]` rep counts for each arm; abstained reps are `reps − scored`.
 - A **guard** is a task the baseline passed on all `reps` scored reps.
 - A guard is **vetoing** when the candidate failed all `reps` scored reps. Any vetoing task rejects the run with `reason: "regression_guard"`. That reason takes precedence over `benchmark_failed`, because a vetoed candidate never reaches the benchmark hook. It also takes precedence over `unchanged_candidate`, which can co-occur only when the compiled floor was the deploy candidate.
-- `artifact` is `"evolved"` or `"compiled_floor"`, whichever was checked. Both arms are whole SKILL.md files with frontmatter, as they would ship.
-- If the guard itself fails (a runner or sandbox error, or a result without rep counts), the run is written as `decision: "aborted"`, `reason: "regression_guard_failed"` with `regression_guard_exception`. The candidate is saved as `evolved_FAILED.md`, so a candidate never deploys without a verdict. A cost-ceiling abort inside the guard uses the cost-ceiling variant instead and carries no `regression_guard` block.
+- `artifact` is `"evolved"` or `"compiled_floor"`, whichever was checked. On the skill path both arms are whole SKILL.md files with frontmatter, as they would ship.
+- On the tool path `artifact` is always `"evolved"` (there is no compiled floor). Each arm is the target tool's description staged as a single-tool manifest and spliced into the live Hermes tool file (`--closed-loop-hermes-repo`); the validator backs the file up and restores it. Tool rejects save the candidate as `evolved_FAILED.json`.
+- If the guard itself fails (a runner or sandbox error, or a result without rep counts), the run is written as `decision: "aborted"`, `reason: "regression_guard_failed"` with `regression_guard_exception`. The candidate is saved as `evolved_FAILED.md` (`evolved_FAILED.json` on the tool path), so a candidate never deploys without a verdict. A cost-ceiling abort inside the guard uses the cost-ceiling variant instead and carries no `regression_guard` block.
 - The console warns when no task passed every baseline rep, because then the guard tested nothing.
 - **Partial drops** are guards the candidate passed on some reps. They are reported, not vetoed.
 - **Inconclusive** tasks had an abstained rep in either arm. They are never guards and never veto.
 - The suite is the whole file named by `--closed-loop-during-evolution`, even under `--compile-floor`.
-- The candidate is the body of what would ship, so it is the compiled floor when the floor deploys.
+- On the skill path the candidate is what would ship, so it is the compiled floor when the floor deploys.
 - `run_inputs.regression_guard` is `true` (with `regression_guard_reps`) on every outcome while the guard is on, `false` on every outcome of a suite run that opted out, and absent on a run without a suite.
 
 ### `run_inputs.closed_loop_artifact_format` (skill path)
