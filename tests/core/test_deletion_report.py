@@ -2,11 +2,14 @@
 
 import re
 
+import pytest
+
 from evolution.core.deletion_report import (
     PR_MAX_CHARS,
     PR_MAX_ITEM_CHARS,
     PR_MAX_ITEMS,
     _parse,
+    _sentences,
     build_deletion_report,
     console_summary,
     has_missing,
@@ -327,3 +330,109 @@ class TestRenderSection:
         lines = render_section(_report_with(prose), heading="## X")
         assert sum(1 for line in lines if line.startswith("unit ")) == 25
         assert not lines[-1].startswith("…")
+
+
+class TestSentenceSplitter:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Read a file. Write it back.", ["Read a file.", "Write it back."]),
+            ("Use e.g. API responses here.", ["Use e.g. API responses here."]),
+            ("Use i.e. JSON output.", ["Use i.e. JSON output."]),
+            ("Pass No. 5 to it.", ["Pass No. 5 to it."]),
+            ("Use (the old parser. It is slower) here.", ["Use (the old parser. It is slower) here."]),
+            ('Say "Stop." Then go.', ['Say "Stop."', "Then go."]),
+            ("Use `foo. Bar` literally.", ["Use `foo. Bar` literally."]),
+            ("See https://x.io/a.b for v1.2 in ./foo.py now.", ["See https://x.io/a.b for v1.2 in ./foo.py now."]),
+            ("Is it set? Yes! Go.", ["Is it set?", "Yes!", "Go."]),
+            ("Note: this is one.", ["Note: this is one."]),
+            ("Ends without a period", ["Ends without a period"]),
+            ("See [docs.] Next.", ["See [docs.]", "Next."]),
+            ("Ask J. Smith first.", ["Ask J. Smith first."]),
+            ("Use option a. Then retry.", ["Use option a.", "Then retry."]),
+            ("Lists files, dirs etc. and more.", ["Lists files, dirs etc. and more."]),
+            ('Say "e.g. foo" here. Bar.', ['Say "e.g. foo" here.', "Bar."]),
+        ],
+    )
+    def test_boundaries(self, text, expected):
+        assert _sentences(text) == expected
+
+
+class TestSentenceUnits:
+    def test_drops_one_sentence_of_a_paragraph(self):
+        base = "Search files by glob. Results are sorted by modification time. Hidden files are skipped."
+        cand = "Search files by glob. Hidden files are skipped."
+        report = build_deletion_report(base, cand, prose_units="sentence")
+        assert _missing(report, "prose") == ["Results are sorted by modification time."]
+        assert report["prose"]["baseline_total"] == 3
+
+    def test_candidate_is_split_too(self):
+        base = ("Rotate staging credentials after incident review because leaked tokens "
+                "stayed valid for weeks during outages.")
+        cand = ("Rotate staging credentials after incident review. Leaked tokens stayed valid "
+                "for weeks. During outages notify the owner.")
+        assert _missing(build_deletion_report(base, cand, prose_units="sentence"), "prose") == [base]
+        assert _missing(build_deletion_report(base, cand), "prose") == []
+
+    def test_list_items_split_and_tables_do_not(self):
+        base = "- Retry once. Then escalate to the owner.\n\n| Retry. Escalate. | Keep together. |\n"
+        cand = "- Retry once.\n\n| Retry. Escalate. | Keep together. |\n"
+        report = build_deletion_report(base, cand, prose_units="sentence")
+        assert _missing(report, "prose") == ["Then escalate to the owner."]
+        assert report["prose"]["baseline_total"] == 3
+
+    def test_blockquotes_stay_one_unit(self):
+        report = build_deletion_report(
+            "> First sentence here. Second sentence here.\n", "> First sentence here.\n",
+            prose_units="sentence",
+        )
+        assert _missing(report, "prose") == []
+        assert report["prose"]["baseline_total"] == 1
+
+    def test_merged_sentence_retains_both(self):
+        report = build_deletion_report(
+            "Rotate credentials now. Verify replication lag.",
+            "Rotate credentials now and verify replication lag.",
+            prose_units="sentence",
+        )
+        assert _missing(report, "prose") == []
+
+    @pytest.mark.parametrize(
+        ("base", "cand"),
+        [
+            ("Read a file. Write it back.", "Read a file and write it back."),
+            ("Returns JSON. Use for search.", "Returns JSON, use for search."),
+        ],
+    )
+    def test_joined_short_sentences_are_retained(self, base, cand):
+        assert _missing(build_deletion_report(base, cand, prose_units="sentence"), "prose") == []
+
+    def test_a_dropped_short_sentence_is_still_listed(self):
+        report = build_deletion_report("Read a file. Returns JSON.", "Read a file.", prose_units="sentence")
+        assert _missing(report, "prose") == ["Returns JSON."]
+
+    def test_long_input_splits_in_linear_time(self):
+        import time
+        text = "Word here. " * 20000
+        start = time.perf_counter()
+        assert len(_sentences(text)) == 20000
+        assert time.perf_counter() - start < 1.0
+
+    def test_unknown_mode_raises(self):
+        with pytest.raises(ValueError):
+            build_deletion_report("a", "b", prose_units="word")
+
+
+class TestParagraphModeUnchanged:
+    def test_multi_sentence_paragraph_is_one_unit(self):
+        report = build_deletion_report(
+            "First sentence says alpha. Second sentence says beta.", "First sentence says alpha.",
+        )
+        assert report["prose"]["baseline_total"] == 1
+        assert _missing(report, "prose") == []
+
+    def test_explicit_paragraph_mode_matches_the_default(self):
+        cand = "Use this skill when deploying the service.\n\nRun `make check`.\n"
+        assert build_deletion_report(_LESSON_BASELINE, cand) == build_deletion_report(
+            _LESSON_BASELINE, cand, prose_units="paragraph",
+        )
