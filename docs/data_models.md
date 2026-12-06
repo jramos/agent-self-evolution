@@ -224,6 +224,12 @@ class Task:
 
 `fixture_setup` is a `relative_path → file_content` map materialized into the task's per-task tmp dir before the agent runs. `user_message.format(fixture_dir=...)` substitutes the placeholder.
 
+Row rules (`task_from_dict`, applied by `TaskSuite.from_jsonl`; a violation raises `ValueError` naming `path:line` and the field):
+- each row is a JSON object; `task_id` and `user_message` are non-blank strings, and `task_id` is unique within the file;
+- `expected_tools`, `forbidden_tools`, `required_cmd_substr`, `forbidden_cmd_substr` are lists of non-blank strings (absent or `null` means empty; a bare string is rejected, never split into characters);
+- `command_tool` is a non-blank string (absent, `null` or `""` means `Bash`);
+- `fixture_setup` is an object (absent or `null` means empty) mapping relative POSIX paths that stay inside the fixture dir (no leading `/`, no `..`, no backslash) to string contents.
+
 Scoring rule (`score_task` in `report.py`) — returns `(passed: bool, abstained: bool)`; abstention if the runner errored (timeout, no session, parse failure), neither evidence for nor against the artifact. Otherwise the verdict mode is chosen by which fields are set, in priority order:
 - **`expected_action == "patch"`** (with `target_skill` + `stale_token`): pass iff the agent called `skill_manage(action in {patch, edit})` on `target_skill` and the call actually touched the stale token.
 - **`expected_action == "convention"`** (Claude convention suites; `_score_convention`): pass iff some `command_tool` call (default `Bash`) used one of `required_cmd_substr` (the agent used the repo wrapper) AND no such command used any of `forbidden_cmd_substr` (it didn't fall back to the default tool). Substring matching is trailing-boundary aware (forbidden `pytest` won't match `pytest.ini`). No LLM judge — reads only `tool_calls_with_args`, so the verdict is agent-backend-independent. A convention task must declare a non-empty `required_cmd_substr` (rejected at parse time otherwise — it could never pass).
