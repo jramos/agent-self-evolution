@@ -40,6 +40,7 @@ def build_lineage(
     seed_text: str,
     live_baseline_text: str,
     suite_sha256: str = "",
+    decision: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Reduce a GEPA detailed_results to a JSON-able lineage record, or None.
 
@@ -80,6 +81,9 @@ def build_lineage(
         "live_baseline_text": live_baseline_text,
         "selection": selection,
         "suite_sha256": suite_sha256,
+        # deployed_idx / is_deployed name the candidate that would ship; read
+        # them with this, which is "reject" when it did not.
+        "decision": decision,
         "candidates": records,
     }
 

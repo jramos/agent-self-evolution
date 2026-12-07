@@ -915,12 +915,17 @@ def evolve_prompt_section(
             seed_text=baseline_text,
             live_baseline_text=baseline_text,
             suite_sha256=suite.sha256,
+            decision=decision_payload["decision"],
         )
         if lineage is not None:
             (output_dir / LINEAGE_NAME).write_text(
                 json.dumps(lineage, indent=2) + "\n", encoding="utf-8"
             )
-            write_dossier(output_dir, lineage)
+            write_dossier(
+                output_dir, lineage,
+                shipped_text=deployed_text if choice == "floor" else None,
+                decision=decision_payload["decision"],
+            )
 
     cost_summary = COST_LEDGER.summary()
     n_uncaptured = cost_summary["n_cost_uncaptured"]

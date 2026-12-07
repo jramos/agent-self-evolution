@@ -160,3 +160,86 @@ def test_dossier_diffs_the_shipped_text_when_it_is_not_the_candidate():
 def test_write_dossier_passes_the_report(tmp_path):
     path = write_dossier(tmp_path, _one_candidate_lineage(), deletion_report=_missing(2))
     assert "unit 1" in path.read_text()
+
+
+# ---- decision-aware wording ----
+
+import pytest  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+_GOLDENS = Path(__file__).parents[1] / "fixtures" / "dossier_goldens"
+_GOLDEN_REPORT = {
+    "headings": {"baseline_total": 1, "not_found": []},
+    "prose": {"baseline_total": 2, "not_found": ["Always lint."]},
+    "code": {"baseline_total": 0, "not_found": []},
+}
+
+
+def _golden_lineage(seed, live, cand_text):
+    return _lineage(
+        deployed_idx=1, best_idx=1, seed_text=seed, live_baseline_text=live,
+        selection={"strategy": "val-argmax"},
+        candidates=[_cand(0, seed, None, 0.3), _cand(1, cand_text, [0], 0.7, disc=12,
+                                                     is_best=True, is_deployed=True)],
+    )
+
+
+_GOLDEN_CASES = {
+    "plain_deploy.md": (lambda: _golden_lineage("keep.", "keep.", "keep.\nnew rule."), {}),
+    "floor_deploy.md": (lambda: _golden_lineage("keep.", "keep.", "keep.\nnew rule."),
+                        {"deletion_report": _GOLDEN_REPORT, "shipped_text": "keep.\n\nfloor rule."}),
+    "drift_deploy.md": (lambda: _golden_lineage("seed.", "live.", "seed.\nnew rule."), {}),
+}
+
+
+@pytest.mark.parametrize("golden", sorted(_GOLDEN_CASES))
+@pytest.mark.parametrize("decision", [None, "deploy"])
+def test_deploy_dossier_is_byte_identical_to_before(golden, decision):
+    make_lineage, kwargs = _GOLDEN_CASES[golden]
+    lin = make_lineage()
+    report = kwargs.get("deletion_report")
+    out = render_dossier(lin, report, shipped_text=kwargs.get("shipped_text"), decision=decision)
+    assert out == (_GOLDENS / golden).read_text()
+
+
+def _assert_no_deploy_labels(out):
+    assert "## How the deployed candidate" not in out
+    assert "## Deploy diff" not in out
+    assert "+++ deployed" not in out
+
+
+def test_reject_dossier_says_rejected_candidate():
+    out = render_dossier(_golden_lineage("keep.", "keep.", "keep.\nnew rule."), decision="reject")
+    assert out.startswith("# Evolution dossier (maintainer-local review)\n\n"
+                          "**Decision: reject — this artifact was not deployed.**\n")
+    assert "## How the candidate was selected" in out
+    assert "## Diff (live baseline → rejected candidate)" in out
+    assert "+++ rejected" in out
+    _assert_no_deploy_labels(out)
+
+
+def test_reject_dossier_names_a_rejected_compiled_floor():
+    out = render_dossier(_golden_lineage("keep.", "keep.", "keep.\nnew rule."),
+                         shipped_text="keep.\n\nfloor rule.", decision="reject")
+    assert "## Diff (live baseline → rejected compiled floor)" in out
+    assert ("The compiled floor replaced candidate 1 as this run's artifact and was rejected "
+            "(saved as evolved_FAILED.md), so this diff is against the floor.") in out
+    assert "+floor rule." in out
+    _assert_no_deploy_labels(out)
+
+
+def test_reject_drift_sentence_does_not_say_deploy():
+    out = render_dossier(_golden_lineage("seed.", "live.", "seed.\nnew rule."), decision="reject")
+    assert "before trusting the diff." in out
+    assert "deploy diff" not in out
+
+
+@pytest.mark.parametrize("decision", ["aborted", "denied", "unknown"])
+def test_renderer_refuses_other_decisions(decision):
+    with pytest.raises(ValueError, match="decision"):
+        render_dossier(_one_candidate_lineage(), decision=decision)
+
+
+def test_write_dossier_passes_the_decision(tmp_path):
+    path = write_dossier(tmp_path, _one_candidate_lineage(), decision="reject")
+    assert "**Decision: reject" in path.read_text()

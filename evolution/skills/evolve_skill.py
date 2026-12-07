@@ -2095,6 +2095,7 @@ def evolve(
                     seed_text=skill["body"],
                     live_baseline_text=skill["body"],
                     suite_sha256="",
+                    decision=decision_payload["decision"],
                 )
                 if _lineage is not None:
                     (output_dir / LINEAGE_NAME).write_text(
@@ -2103,6 +2104,7 @@ def evolve(
                     write_dossier(
                         output_dir, _lineage, deletion_report,
                         shipped_text=deployed_body if floor_deployed else None,
+                        decision=decision_payload["decision"],
                     )
             if pr_created_block["status"] == "created":
                 console.print(

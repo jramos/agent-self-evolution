@@ -66,15 +66,21 @@ def render_dossier(
     deletion_report: dict[str, Any] | None = None,
     *,
     shipped_text: str | None = None,
+    decision: str | None = None,
 ) -> str:
     """Render the dossier markdown from a lineage record (see lineage.py).
 
     ``deletion_report`` (from ``deletion_report.build_deletion_report``) adds
     an uncapped list of baseline content the written artifact no longer has.
     ``shipped_text`` is the artifact's body when it is not a lineage candidate
-    (the compiled floor); the deploy diff then shows it instead of the
-    selected candidate.
+    (the compiled floor); the diff then shows it instead of the selected
+    candidate. ``decision`` is the run's ``"deploy"`` or ``"reject"``; a reject
+    is labelled as such instead of "deployed". Other decisions never reach a
+    dossier, so they raise.
     """
+    if decision not in (None, "deploy", "reject"):
+        raise ValueError(f"dossier decision must be 'deploy' or 'reject', got {decision!r}")
+    rejected = decision == "reject"
     by_idx = _record_by_idx(lineage)
     deployed_idx = lineage["deployed_idx"]
     best_idx = lineage["best_idx"]
@@ -86,9 +92,12 @@ def render_dossier(
     deployed_text = deployed.get("text") or ""
 
     lines: list[str] = ["# Evolution dossier (maintainer-local review)", ""]
+    if rejected:
+        lines += ["**Decision: reject — this artifact was not deployed.**", ""]
 
     # --- Selection rationale (from persisted data, no inference) ---
-    lines.append("## How the deployed candidate was selected")
+    lines.append("## How the candidate was selected" if rejected
+                 else "## How the deployed candidate was selected")
     dep_val = deployed.get("val_aggregate")
     root_val = root.get("val_aggregate")
     if dep_val is not None and root_val is not None:
@@ -113,7 +122,8 @@ def render_dossier(
     if live_baseline.strip() != seed_text.strip():
         lines.append("## ⚠ Pre-GEPA baseline drift")
         lines.append("The live baseline differs from GEPA's seed; the changes below "
-                     "are NOT from search. Reconcile before trusting the deploy diff.")
+                     "are NOT from search. Reconcile before trusting the "
+                     + ("diff." if rejected else "deploy diff."))
         lines.append("```diff")
         lines.append(_unified_diff(live_baseline, seed_text,
                                    fromfile="live_baseline", tofile="gepa_seed").rstrip("\n"))
@@ -121,15 +131,25 @@ def render_dossier(
         lines.append("")
 
     # --- The deploy diff ---
-    lines.append("## Deploy diff (live baseline → deployed)")
-    if shipped_text is not None and shipped_text != deployed_text:
-        lines.append(f"The compiled floor replaced candidate {deployed_idx} as this run's "
-                     "artifact (deployed, or saved as evolved_FAILED.md if a later check "
-                     "rejected it), so this diff is against the floor.")
+    floor = shipped_text is not None and shipped_text != deployed_text
+    if rejected:
+        artifact = "rejected compiled floor" if floor else "rejected candidate"
+        lines.append(f"## Diff (live baseline → {artifact})")
+    else:
+        lines.append("## Deploy diff (live baseline → deployed)")
+    if floor:
+        if rejected:
+            lines.append(f"The compiled floor replaced candidate {deployed_idx} as this run's "
+                         "artifact and was rejected (saved as evolved_FAILED.md), so this "
+                         "diff is against the floor.")
+        else:
+            lines.append(f"The compiled floor replaced candidate {deployed_idx} as this run's "
+                         "artifact (deployed, or saved as evolved_FAILED.md if a later check "
+                         "rejected it), so this diff is against the floor.")
         deployed_text = shipped_text
     lines.append("```diff")
-    body = _unified_diff(live_baseline, deployed_text,
-                         fromfile="live_baseline", tofile="deployed").rstrip("\n")
+    body = _unified_diff(live_baseline, deployed_text, fromfile="live_baseline",
+                         tofile="rejected" if rejected else "deployed").rstrip("\n")
     lines.append(body if body else "(no textual change)")
     lines.append("```")
     lines.append("")
@@ -153,10 +173,12 @@ def write_dossier(
     deletion_report: dict[str, Any] | None = None,
     *,
     shipped_text: str | None = None,
+    decision: str | None = None,
 ):
     from pathlib import Path
     path = Path(output_dir) / "dossier.md"
     path.write_text(
-        render_dossier(lineage, deletion_report, shipped_text=shipped_text), encoding="utf-8"
+        render_dossier(lineage, deletion_report, shipped_text=shipped_text, decision=decision),
+        encoding="utf-8",
     )
     return path
