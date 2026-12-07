@@ -1013,6 +1013,44 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   cache's suite hash (the bytes it scored, not a re-read). (4) The few-sessions warning claimed which rules
   would reject before the gate was known; it now names no rule. Parked: loading the suite once per run.
 
+- **2026-12-07** — #207 skill-routing probe, Stage 1 (pre-registered kill-gate) **run; outcome
+  INVALID-INFRASTRUCTURE by the rule, but KILL is excluded**. Setup: a 45-skill public catalog (30
+  `fullstack-dev-skills` skills chosen for confusable clusters + the 15 `superpowers` skills, whole
+  frontmatter) delivered through `claude -p --plugin-dir` with only the `Skill` tool; 14 built-in Claude Code
+  skills were also visible (several overlap the catalog, e.g. `code-review`, `security-review`); 48 hand-written
+  queries (24 natural, 16 vague, 8 negatives) labelled blind by a separate model, 95.8% exact agreement, the two
+  differences widened to the union; queries, labels, catalog and config hashed before the first run. Stage 0
+  confirmed all 45 skills listed by both models and the `Skill` input key. Rule (pre-registered): KILL if Sonnet's
+  positive first-selection accuracy (abstentions as failures) is ≥ 0.90 with a query-clustered 90% lower bound
+  ≥ 0.80; PROCEED if the upper bound < 0.90; INVALID if abstentions exceed 5% or a cost goes uncaptured. Run:
+  191 of 240 runs, $12.26 (Stage 0 ≈ $0.5). INVALID because (a) the session-limit stub detector matched "rate
+  limit" inside real answers to security/API questions (10 runs, 1–11k chars; a real stub is ~62 chars) and (b)
+  one 180 s timeout reported no cost. KILL is impossible under any completion: counting every flagged run and
+  every unrun Sonnet query as correct, Sonnet reaches at most 0.63. Post-hoc reclassification with the stub
+  rule bounded to short text (descriptive, not the registered outcome): Sonnet 0.51 [0.39, 0.63]; Haiku 0.03.
+  The decisive split: when Sonnet invokes a skill it picks a right one 92.5% of the time (49/53, incl. against
+  confusable neighbours and built-ins), but it invokes one on only 55% of the requests a skill fits (Haiku 3%) —
+  it answers directly instead. Negatives: no false triggers on either model. So description text is unlikely to
+  help *disambiguation*; the open question is whether text stating *when to use* a skill raises triggering.
+  Owner decision: record this and design a pre-registered Stage 2 on triggering (causal, with controls) for
+  separate approval. Probe code and data stay local (`spikes/skill_routing_probe/`).
+- **2026-12-07** — #207 Stage 2 (pre-registered, causal) **run; outcome INCONCLUSIVE on descriptions, and the
+  policy lever is large**. Sonnet, the same 40 positive queries + 16 negatives (8 new, blind-labelled "none"), 2 reps,
+  arms interleaved: A baseline; B — only the query's target skill description(s) rewritten by a separate model from
+  the SKILL.md body (blind to the queries, ≤ 130% length, no directives, `using-superpowers` untouched); D — baseline
+  plus one appended system-prompt sentence ("When the request fits a skill in the installed candidate catalog, invoke
+  the best-matching candidate skill before answering; otherwise do not invoke a candidate skill."). Everything each
+  arm saw was hashed before any run; exposure audits passed for every arm and an empty append reproduced A exactly.
+  Two Stage 1 instrument bugs were fixed and tested first (the stub detector only fires on short text; a timeout is an
+  abstention charged $0.25). 336 runs, no abstentions, $25.37 (audits and pilots $1.78). Correct first selection: A
+  0.475, B 0.575, D 0.938; when a skill was invoked it was right 97–100% of the time in every arm. B − A = +0.10
+  [+0.025, +0.175] (query-paired bootstrap, 90%) — the lower bound misses GREEN's +0.05, the upper misses RED's +0.10
+  — so INCONCLUSIVE; D − A = +0.46 [+0.35, +0.58], above the pre-registered +0.10 "policy is the lever" threshold,
+  at the cost of 2 false triggers in 32 unrelated requests (B and A: none). Reading, as fixed in advance: richer skill
+  descriptions buy at most a modest gain, while one policy sentence nearly closes the gap, so a skill-description
+  evolver is not worth building; the lever belongs to prompt-section evolution (follow-up row). Probe code, data and
+  results stay local (`spikes/skill_routing_probe/`).
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -1047,7 +1085,8 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (found under the frontmatter fix) | **Frontmatter split on any `---`** | `split_frontmatter`/`load_skill` split on the first two `---` anywhere in the file, so a quoted `---` inside a YAML value mis-parses the frontmatter. Shared by deploy and closed-loop alike, so it doesn't make them diverge, but it can corrupt a skill's metadata on reassembly. | `evolution/skills/skill_module.py` (`split_frontmatter`) | **DONE** — a header is a first line of `---` and the next line of `---`; `reassemble_skill` no longer strips the evolved body — see review log, 2026-12-04 | ✅ |
 | — (pilot follow-up) | **Regression guard on by default** | The pilot showed the guard vetoes a gutted candidate, passes a no-op and a legitimate compression, and costs ≈ $2.7 per guarded candidate; opt-in left the default path unprotected. | `evolution/skills/evolve_skill.py` (flag, `evolve()`), `evolution/core/run_inputs.py` | **DONE** — on whenever `--closed-loop-during-evolution` is given; `--no-closed-loop-regression-guard` opts out, recorded as `run_inputs.regression_guard: false` — see review log, 2026-12-05 | ✅ |
 | — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **DONE** — on by default with a closed-loop suite, same unanimity rule; each arm is spliced into the live Hermes tool file — see review log, 2026-12-06 | ✅ |
-| #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **INVESTIGATE** — kill-gate before any build | open |
+| #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **Investigated → don't build a description evolver** — routing headroom is triggering, not selection; richer target descriptions moved correct routing +0.10 [+0.025, +0.175] (INCONCLUSIVE) while one policy sentence moved it +0.46 [+0.35, +0.58]; follow-up row below — see review log, 2026-12-07 | ✅ |
+| — (#207 follow-up) | **Skill-use policy as a prompt-section target** | One appended system-prompt sentence raised Sonnet's correct skill routing from 0.48 to 0.94 (6% false triggers on unrelated requests); skill descriptions barely moved it. That is a prompt-section lever, which the Claude `CLAUDE.md` backend already evolves. | `evolution/prompts/` (Claude backend), a routing suite from `spikes/skill_routing_probe/` | **INVESTIGATE** — a routing task suite + whether evolution beats the one-line baseline without over-triggering | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
 | #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — both miners keep one copy per prompt before the split (the tool miner drops a prompt mined with two tools); `dataset.cross_split_duplicate_prompts` audits every dataset — see review log, 2026-12-04 | ✅ |
