@@ -21,7 +21,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import yaml
 from reportlab.lib.colors import HexColor, black, white
@@ -109,6 +109,15 @@ def _extract_prompt_section_data(gate: dict, run_dir: Path) -> dict[str, Any]:
     }
 
 
+def _optional_float(value: Any) -> Optional[float]:
+    return None if value is None else float(value)
+
+
+def _fmt_bound(value: Optional[float]) -> str:
+    """A bootstrap bound for the results table; ``N/A`` when there is no interval."""
+    return "N/A" if value is None else f"{value:+.3f}"
+
+
 def _extract_run_data(run_dir: Path) -> dict[str, Any]:
     """Pull all numbers the renderer needs from a run dir.
 
@@ -150,9 +159,17 @@ def _extract_run_data(run_dir: Path) -> dict[str, Any]:
     decision = gate["decision"]
     decision_rule = gate.get("decision_rule_used", "no_regression_only")
 
-    bootstrap_lower = float(bootstrap["lower_bound"])
-    bootstrap_upper = float(bootstrap["upper_bound"])
-    if bootstrap_lower > 0 and bootstrap_upper > 0:
+    # A grouped holdout with too few sessions has no interval (null bounds).
+    bootstrap_lower = _optional_float(bootstrap.get("lower_bound"))
+    bootstrap_upper = _optional_float(bootstrap.get("upper_bound"))
+    if bootstrap_lower is None or bootstrap_upper is None:
+        ci_zero_phrase = "not available"
+        bootstrap_interpretation = (
+            f"no interval: the holdout has only {bootstrap.get('n_groups')} independent "
+            f"sessions (at least {bootstrap.get('min_groups')} needed), so it can't show "
+            "the evolved skill is no worse"
+        )
+    elif bootstrap_lower > 0 and bootstrap_upper > 0:
         ci_zero_phrase = "excluding zero"
         bootstrap_interpretation = (
             "both ends positive, so we have ≥90% confidence the improvement is real, "
@@ -675,7 +692,7 @@ def _results(prose: dict, ctx: dict, styles) -> list:
         decision_cell = "DEPLOYED"
         if ctx.get("decision_signal") == "closed_loop":
             decision_note = "via closed-loop"
-        elif ctx["bootstrap_lower"] > 0:
+        elif ctx["bootstrap_lower"] is not None and ctx["bootstrap_lower"] > 0:
             decision_note = "CI excludes 0"
         else:
             decision_note = "non-inferiority"
@@ -707,8 +724,8 @@ def _results(prose: dict, ctx: dict, styles) -> list:
             [f'Avg holdout score (n={ctx["n_holdout"]})',
              f'{ctx["avg_baseline"]:.3f}', f'{ctx["avg_evolved"]:.3f}', f'{ctx["improvement"]:+.3f}'],
             ['Bootstrap mean diff', '—', f'{ctx["bootstrap_mean"]:+.3f}', '—'],
-            ['Bootstrap 90% CI lower', '—', f'{ctx["bootstrap_lower"]:+.3f}', '—'],
-            ['Bootstrap 90% CI upper', '—', f'{ctx["bootstrap_upper"]:+.3f}', '—'],
+            ['Bootstrap 90% CI lower', '—', _fmt_bound(ctx["bootstrap_lower"]), '—'],
+            ['Bootstrap 90% CI upper', '—', _fmt_bound(ctx["bootstrap_upper"]), '—'],
         ]
         # Phase 2: surface the closed-loop behavioral signal when the v5 schema
         # exposed it (absent on synthetic-only runs).

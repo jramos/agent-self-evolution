@@ -86,10 +86,13 @@ class EvolutionConfig:
     gate_mode: str = "no_regression"
     inferiority_tolerance: float = 0.0
     fitness_profile: str = "balanced"
-    # Basic (reverse percentile) bootstrap is the literature-recommended
-    # method when N is small. BCa is the upgrade path once N≥20 routinely.
+    # Plain percentile bootstrap; BCa is the upgrade path once N≥20 routinely.
     bootstrap_confidence: float = 0.90
     bootstrap_n_resamples: int = 2000
+    # Fewest sessions a grouped holdout needs for a session-resampled interval.
+    # In simulation (unequal sessions, within-session correlation 0.3) 15 was the
+    # smallest count reaching 85% coverage at a nominal 90%; 10 reached 83%.
+    min_holdout_groups: int = 15
 
     # Sized so the normalized 0.36/0.29/0.36 split lands ~54/43/53 — the
     # ~53-example holdout keeps the paired-bootstrap CI tight enough to
