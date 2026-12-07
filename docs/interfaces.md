@@ -41,7 +41,7 @@ The primary user-facing interface.
 | Flag | Default | Notes |
 |---|---|---|
 | `--quality-gate {strict,default,lenient,off,non-inferiority}` | `default` | Preset bundling free threshold + slope + abs ceiling + gate mode. `non-inferiority` ships variants statistically not-worse-than-baseline by more than `--inferiority-tolerance` (recommended for compression runs). `off` is misnamed — it disables the slope/ceiling but still enforces `mean >= 0`; emits a warning and recommends `non-inferiority` instead. |
-| `--inferiority-tolerance <float>` | (preset; `0.02` for `non-inferiority`) | Tolerance for the non-inferiority gate: pass when `bootstrap.lower_bound > -tolerance`. Only meaningful with `--quality-gate non-inferiority`. |
+| `--inferiority-tolerance <float>` | (preset; `0.05` for `non-inferiority`) | Tolerance for the non-inferiority gate: pass when `bootstrap.lower_bound >= -tolerance`. Only meaningful with `--quality-gate non-inferiority`. |
 | `--growth-free-threshold <float>` | (preset) | Override growth % below which no improvement justification required. |
 | `--growth-quality-slope <float>` | (preset) | Override linear coefficient on required improvement. |
 | `--max-absolute-chars <int>` | (preset) | Override absolute char ceiling. |
@@ -392,7 +392,7 @@ These are technically internal but tested directly because downstream calibratio
 - `gate_decision.json` schema fields — `tests/skills/test_evolve_skill_validation_flow.py:TestGrowthGateDecisionSchema` and `TestStaticValidationShortCircuitsBeforeHoldout` lock `schema_version="5"` plus the full key list. See [data_models.md](data_models.md).
 - `_dataset_payload(dataset)` — `size_total`, `size_train`, `size_val`, `size_holdout`, `sources` (per-source counter; "unknown" bucket for `source=""`), `cross_split_duplicate_prompts`, and `split_groups` when any row is grouped. Locked by `TestDatasetPayloadHelper`, `TestDatasetPayloadCrossSplit` and `TestDatasetPayloadSplitGroups`.
 - `_knee_point_payload(pick)` — applied/skipped shapes both locked by `TestKneePointPayloadHelper`.
-- `paired_bootstrap()` return shape — `mean`, `lower_bound`, `upper_bound`, `n_examples`, `n_resamples`, `confidence`. Calibration scripts depend on these key names.
+- `paired_bootstrap()` return shape — `mean`, `lower_bound`, `upper_bound`, `n_examples`, `n_resamples`, `confidence`, plus `resampled_by`, `n_groups`, `min_groups`, `session_mean_delta`, `interval_available` (and `reason`) on a grouped holdout, where the bounds can be `null`. Calibration scripts depend on these key names and keep session-resampled runs out of their row-interval strata.
 - `SyntheticDatasetBuilder` LM construction — `tests/core/test_dataset_builder.py:TestSyntheticGeneratorLMConfig` asserts `max_tokens=16000` (regression guard against the JSON-truncation bug at `eval_dataset_size=60`).
 
 ## Environment variables

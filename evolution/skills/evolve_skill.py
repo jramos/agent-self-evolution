@@ -80,6 +80,7 @@ from evolution.core.dataset_builder import (
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
     cross_split_warning,
+    holdout_group_index,
     holdout_group_warning,
     split_group_counts,
 )
@@ -157,6 +158,7 @@ def _dataset_payload(dataset: EvalDataset) -> dict[str, Any]:
     groups = split_group_counts(dataset)
     if groups is not None:
         payload["split_groups"] = groups
+        payload["holdout_group_index"] = holdout_group_index(dataset)
     return payload
 
 
@@ -996,7 +998,7 @@ def evolve(
                 sys.exit(1)
 
             console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
-            group_warning = holdout_group_warning(dataset, config.min_holdout_size)
+            group_warning = holdout_group_warning(dataset, config.min_holdout_groups)
             if group_warning is not None:
                 console.print(f"[yellow]⚠ {group_warning}[/yellow]")
             split_warning = cross_split_warning(dataset)
@@ -1711,6 +1713,11 @@ def evolve(
                 confidence=config.bootstrap_confidence,
                 n_resamples=config.bootstrap_n_resamples,
                 seed=config.seed,
+                groups=(
+                    [ex.split_group for ex in dataset.holdout]
+                    if split_group_counts(dataset) is not None else None
+                ),
+                min_groups=config.min_holdout_groups,
             )
             # Reported beside the decision, never fed into it: what this sample
             # size could not have detected is context for reading the verdict.
@@ -1725,6 +1732,8 @@ def evolve(
                     "cl_constraint" if use_cl_primary
                     else resolve_decision_rule(config, growth_pct)
                 ),
+                n_groups=bootstrap.get("n_groups"),
+                interval_available=bootstrap.get("interval_available", True),
             )
             if power_payload is not None:
                 console.print(format_power_line(power_payload))
@@ -2346,7 +2355,7 @@ def evolve(
     default=None,
     type=float,
     help="Tolerance for the non-inferiority gate: pass when bootstrap "
-    "lower bound > -tolerance. Only meaningful with "
+    "lower bound >= -tolerance. Only meaningful with "
     "--quality-gate non-inferiority (default tolerance there: 0.05).",
 )
 @click.option(

@@ -1145,6 +1145,19 @@ class TestDatasetPayloadSplitGroups:
         }
         json.dumps(payload)
 
+    def test_holdout_group_index_without_session_keys(self):
+        ds = EvalDataset(
+            train=_grouped_rows([("copilot:session:t-secret", 3)]),
+            holdout=_grouped_rows([("copilot:session:h-secret", 2)])
+            + [EvalExample(task_input="u", expected_behavior="e")],
+        )
+        payload = _dataset_payload(ds)
+        assert payload["holdout_group_index"] == [0, 0, 1]
+        assert "secret" not in json.dumps(payload)
+
+    def test_no_holdout_group_index_when_ungrouped(self):
+        assert "holdout_group_index" not in _dataset_payload(_fake_skill_dataset())
+
 
 class TestDatasetPayloadCrossSplit:
     def test_reports_prompts_shared_between_splits(self):

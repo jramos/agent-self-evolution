@@ -194,11 +194,23 @@ Both backends feed the **same** agnostic GEPA + `ClosedLoopValidator` + `score_t
 `BudgetAwareProposer` (`evolution/skills/budget_aware_proposer.py:87`) implements GEPA's `ProposalFn` protocol. It overrides DSPy's default `InstructionProposalSignature` so the reflection LM gets a length budget baked into its prompt every iteration. Necessary because `gepa.optimize`'s `reflection_prompt_template` kwarg is rejected whenever `DspyAdapter` is in use (`gepa/api.py:317-321`).
 
 ### 4. Paired-bootstrap deploy gate
-`paired_bootstrap()` (`evolution/core/stats.py`) runs the basic (reverse-percentile) bootstrap on per-example improvement vectors. The gate (`ConstraintValidator._check_growth_with_quality_gate`) requires both:
+`paired_bootstrap()` (`evolution/core/stats.py`) runs a plain percentile bootstrap on per-example improvement vectors. The gate (`ConstraintValidator._check_growth_with_quality_gate`) requires both:
 - Sample mean ≥ continuous required threshold (zero below `growth_free_threshold`)
 - Bootstrap lower bound > 0 (no-regression)
 
 When growth is below the free threshold, the gate degrades to "no-regression only" (mean ≥ 0) — the optimizer doesn't need to justify a shorter artifact.
+
+**Session-mined holdouts.** Rows mined from one session are correlated, so on a grouped holdout (`--eval-source sessiondb`) the bootstrap resamples sessions instead of rows: each resample draws as many sessions as there are, with replacement, and averages every delta in the drawn sessions, so the point estimate stays the row mean. With fewer than `min_holdout_groups` (15) sessions there is no interval, and the rules that read the lower bound (non-inferiority, growth above the free threshold) reject; the mean-only rule is unaffected. The minimum comes from a simulation fixed before the code shipped (53 rows, within-session correlation 0.3, nominal 90%):
+
+| Sessions | Row bootstrap coverage (unequal sessions) | Session bootstrap coverage (unequal) | Session (equal sizes) |
+|---|---|---|---|
+| 5 | 0.594 | 0.790 | 0.800 |
+| 10 | 0.662 | 0.828 | 0.846 |
+| 15 | 0.715 | 0.862 | 0.871 |
+| 20 | 0.717 | 0.863 | 0.868 |
+| 30 | 0.746 | 0.866 | 0.892 |
+
+15 is the smallest count where the session interval reaches 0.85 while the row interval stays below it. Ungrouped holdouts (synthetic, golden) resample rows exactly as before.
 
 ### 5. Candidate selection (static-validation, optional parsimony)
 `select_knee_point()` (`evolution/skills/knee_point.py:48`) consumes `DspyGEPAResult.candidates` + `val_aggregate_scores`. The default `val-best` path returns GEPA's argmax candidate after static-validating it (size/structure), falling back to GEPA's next choice if it fails — calibration found the ε-band walk re-picks argmax at this scale, so the default skips it ([reports/calibration_findings.md](../reports/calibration_findings.md)). The opt-in `--knee-point-strategy smallest` walks the ε = 1/n_val band by ascending body size for explicit compression at iso-quality.
@@ -286,7 +298,7 @@ The framework's deploy decisions rest on three calibrated knobs in `EvolutionCon
 | `bootstrap_n_resamples` | 2000 | Bootstrap iterations |
 | `eval_dataset_size` | 150 | Total synthetic examples (≈ 54 train / 43 val / 53 holdout) |
 | `min_holdout_size` | 10 | Hard refuse-to-gate threshold |
-| `gate_mode` | `"no_regression"` | Decision rule for the required==0 branch. `"non_inferiority"` switches to `lower_bound > -inferiority_tolerance`. |
+| `gate_mode` | `"no_regression"` | Decision rule for the required==0 branch. `"non_inferiority"` switches to `lower_bound >= -inferiority_tolerance`. |
 | `inferiority_tolerance` | 0.0 | Tolerance for the non-inferiority gate; only meaningful when `gate_mode == "non_inferiority"`. |
 
 At N=150 the holdout sits ~53 examples — under the GEPA paper's n=300 but enough that ±2% effects are detectable on the bootstrap CI. Smaller N produces CIs too wide to detect small effects on previously-unevolved skills.

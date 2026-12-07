@@ -223,6 +223,10 @@ def analyze(all_runs: list[dict[str, Any]], *, n_skipped: int = 0) -> dict[str, 
         and g.get("bootstrap")
         and g.get("decision_signal") != "closed_loop"
     ]
+    # A session-resampled interval answers a different question from a row
+    # interval; mixing them would blur every lower-bound statistic below.
+    session_resampled = [g for g in pool if g["bootstrap"].get("resampled_by") == "group"]
+    pool = [g for g in pool if g["bootstrap"].get("resampled_by") != "group"]
     homogeneous = [g for g in pool if _is_homogeneous(g)]
     off_profile = [g for g in pool if not _is_homogeneous(g)]
 
@@ -245,6 +249,7 @@ def analyze(all_runs: list[dict[str, Any]], *, n_skipped: int = 0) -> dict[str, 
         "n_skipped_unparseable": n_skipped,
         "n_paired_pool": len(pool),
         "n_closed_loop_excluded": n_closed_loop,
+        "n_session_resampled_excluded": len(session_resampled),
         "n_homogeneous": len(homogeneous),
         "n_off_profile": len(off_profile),
         "schema_versions": schema_versions,

@@ -17,6 +17,7 @@ from evolution.core.dataset_builder import (
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
     cross_split_warning,
+    holdout_group_index,
     holdout_group_warning,
     mined_split_group,
     split_examples,
@@ -657,9 +658,15 @@ class TestSplitGroupCounts:
         ds = EvalDataset(train=_rows(5), holdout=_grouped([("a", 7), ("b", 7)]))
         assert holdout_group_warning(ds, 10) == (
             "Holdout has 14 rows from only 2 independent groups (a mined session "
-            "counts once); the bootstrap treats them as 14 independent observations, "
-            "so the interval is narrower than the evidence supports."
+            "counts once); a session interval needs at least 10, so non-inferiority "
+            "and growth above the free threshold will reject."
         )
+
+    def test_warning_boundary_at_min_groups(self):
+        just_below = EvalDataset(holdout=_grouped([(f"g{i}", 2) for i in range(14)]))
+        at_min = EvalDataset(holdout=_grouped([(f"g{i}", 2) for i in range(15)]))
+        assert holdout_group_warning(just_below, 15) is not None
+        assert holdout_group_warning(at_min, 15) is None
 
     def test_no_warning_when_every_holdout_row_is_its_own_group(self):
         ds = EvalDataset(holdout=_grouped([(f"g{i}", 1) for i in range(5)]))
@@ -682,6 +689,48 @@ class TestSplitGroupCounts:
 
     def test_no_warning_when_ungrouped(self):
         assert holdout_group_warning(EvalDataset(holdout=_rows(3)), 10) is None
+
+
+class TestHoldoutGroupIndex:
+    """Per-row session ordinals, in the order the session bootstrap resamples
+    them, so passing them back as groups reproduces the recorded interval
+    exactly, without storing any session key."""
+
+    def test_none_when_ungrouped(self):
+        assert holdout_group_index(EvalDataset(train=_rows(2), holdout=_rows(3))) is None
+
+    def test_named_sessions_are_ranked_by_key(self):
+        holdout = _grouped([("b", 2)]) + _grouped([("a", 1)]) + _grouped([("b", 1)])
+        assert holdout_group_index(EvalDataset(holdout=holdout)) == [1, 1, 0, 1]
+
+    def test_ordinals_replay_the_recorded_interval_exactly(self):
+        import random
+
+        from evolution.core.stats import paired_bootstrap
+        rng = random.Random(4)
+        keys = [f"copilot:session:{rng.getrandbits(48):x}" for _ in range(18)]
+        holdout = [EvalExample(task_input=f"r{i}", expected_behavior="e",
+                               split_group=keys[i // 3]) for i in range(54)]
+        holdout += _rows(3)
+        b = [rng.random() for _ in holdout]
+        e = [rng.random() for _ in holdout]
+        recorded = paired_bootstrap(b, e, groups=[ex.split_group for ex in holdout])
+        replayed = paired_bootstrap(b, e, groups=holdout_group_index(EvalDataset(holdout=holdout)))
+        assert replayed == recorded
+
+    def test_ungrouped_rows_get_their_own_ordinals(self):
+        holdout = _grouped([("a", 2)]) + _rows(2) + _grouped([("a", 1)])
+        assert holdout_group_index(EvalDataset(holdout=holdout)) == [0, 0, 1, 2, 0]
+
+    def test_grouped_elsewhere_still_indexes_the_holdout(self):
+        ds = EvalDataset(train=_grouped([("t", 2)]), holdout=_rows(2))
+        assert holdout_group_index(ds) == [0, 1]
+
+    def test_only_ints(self):
+        holdout = _grouped([("copilot:session:secret", 3)])
+        index = holdout_group_index(EvalDataset(holdout=holdout))
+        assert all(type(i) is int for i in index)
+        assert "secret" not in json.dumps(index)
 
 
 class TestGenerateRowPolicy:

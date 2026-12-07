@@ -147,7 +147,7 @@ class ConstraintValidator:
             decrease in length, only that the candidate doesn't regress on
             average.
           - ``non_inferiority`` (required == 0, gate_mode="non_inferiority"):
-            pass when bootstrap.lower_bound > -inferiority_tolerance — i.e.
+            pass when bootstrap.lower_bound >= -inferiority_tolerance — i.e.
             we have ``confidence`` confidence the evolved isn't worse than
             baseline by more than ``inferiority_tolerance``. Necessary at
             small N where the bootstrap CI swamps tiny effects.
@@ -164,9 +164,20 @@ class ConstraintValidator:
         lower = bootstrap_result["lower_bound"]
         n = bootstrap_result["n_examples"]
         conf = bootstrap_result["confidence"]
+        n_groups = bootstrap_result.get("n_groups")
+        sessions = f" from {n_groups} independent sessions" if n_groups is not None else ""
+        no_interval = (
+            f"Growth {growth:+.1%}: no interval: only {n_groups} independent sessions "
+            f"(at least {bootstrap_result.get('min_groups')} needed), so the lower bound "
+            f"can't show the candidate is safe (n={n})"
+        )
 
         if rule == "non_inferiority":
             tol = self.config.inferiority_tolerance
+            if lower is None:
+                return ConstraintResult(
+                    passed=False, constraint_name="growth_quality_gate", message=no_interval,
+                )
             if lower >= -tol:
                 return ConstraintResult(
                     passed=True,
@@ -192,14 +203,14 @@ class ConstraintValidator:
                     constraint_name="growth_quality_gate",
                     message=(
                         f"Growth {growth:+.1%}: no improvement required; "
-                        f"mean {mean:+.3f} ≥ 0 (n={n})"
+                        f"mean {mean:+.3f} ≥ 0 (n={n}{sessions})"
                     ),
                 )
             return ConstraintResult(
                 passed=False,
                 constraint_name="growth_quality_gate",
                 message=(
-                    f"Growth {growth:+.1%}: regression — mean {mean:+.3f} < 0 (n={n})"
+                    f"Growth {growth:+.1%}: regression — mean {mean:+.3f} < 0 (n={n}{sessions})"
                 ),
             )
 
@@ -209,7 +220,11 @@ class ConstraintValidator:
             self.config.growth_quality_slope * (growth - self.config.growth_free_threshold),
         )
         mean_ok = mean >= required
-        lower_ok = lower > 0.0
+        if lower is None and mean_ok:
+            return ConstraintResult(
+                passed=False, constraint_name="growth_quality_gate", message=no_interval,
+            )
+        lower_ok = lower is not None and lower > 0.0
 
         if mean_ok and lower_ok:
             return ConstraintResult(

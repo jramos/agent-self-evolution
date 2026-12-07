@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from statistics import NormalDist
+from typing import Optional
 
 import numpy as np
 
@@ -15,14 +17,24 @@ def paired_bootstrap(
     confidence: float = 0.90,
     n_resamples: int = 2000,
     seed: int = 42,
+    groups: Optional[Sequence[Optional[str]]] = None,
+    min_groups: int = 15,
 ) -> dict:
     """Paired bootstrap on per-example score differences.
 
     Resamples the per-example improvement vector (evolved - baseline)
     `n_resamples` times and returns mean + lower/upper percentile bounds
-    at the given two-sided confidence level. Uses the basic (reverse-
-    percentile) method, which is the literature-recommended choice when
-    sample size is small (≤20). BCa is the upgrade path once N≥20.
+    at the given two-sided confidence level (plain percentile interval).
+
+    When ``groups`` puts more than one row in some group (rows mined from
+    one session are correlated), sessions are resampled instead of rows:
+    each resample draws as many sessions as there are, with replacement,
+    and takes the mean of every delta in the drawn sessions, so the point
+    estimate stays the row mean. With fewer than ``min_groups`` sessions
+    there is no interval (``lower_bound``/``upper_bound`` are ``None``):
+    a session interval over so few sessions undercovers. ``None`` group
+    entries are their own sessions; with no repeated group the row
+    resampling runs exactly as without ``groups``.
 
     Args:
         baseline_scores: per-example scores of the baseline candidate.
@@ -34,10 +46,15 @@ def paired_bootstrap(
             bootstrap distribution.
         n_resamples: number of bootstrap iterations.
         seed: RNG seed for reproducibility.
+        groups: optional session key per example (same length).
+        min_groups: fewest sessions that still get an interval.
 
     Returns:
         Dict with mean (sample mean of improvements), lower_bound,
-        upper_bound, n_examples, n_resamples, confidence.
+        upper_bound, n_examples, n_resamples, confidence; for session
+        resampling also resampled_by, n_groups, min_groups,
+        session_mean_delta, interval_available and, without an interval,
+        reason.
     """
     if len(baseline_scores) != len(evolved_scores):
         raise ValueError(
@@ -47,8 +64,18 @@ def paired_bootstrap(
     n = len(baseline_scores)
     if n == 0:
         raise ValueError("paired bootstrap requires non-empty score arrays")
+    if groups is not None and len(groups) != n:
+        raise ValueError(
+            f"paired bootstrap groups must match the scores; got {len(groups)} groups for {n} scores"
+        )
 
     diffs = np.asarray(evolved_scores, dtype=float) - np.asarray(baseline_scores, dtype=float)
+    named = [g for g in groups if g is not None] if groups is not None else []
+    if len(set(named)) < len(named):
+        return _session_bootstrap(
+            diffs, list(groups), confidence=confidence, n_resamples=n_resamples,
+            seed=seed, min_groups=min_groups,
+        )
     rng = np.random.default_rng(seed)
     indices = rng.integers(0, n, size=(n_resamples, n))
     resample_means = diffs[indices].mean(axis=1)
@@ -61,6 +88,56 @@ def paired_bootstrap(
         "n_resamples": n_resamples,
         "confidence": confidence,
     }
+
+
+def _session_bootstrap(
+    diffs: np.ndarray,
+    groups: list[Optional[str]],
+    *,
+    confidence: float,
+    n_resamples: int,
+    seed: int,
+    min_groups: int,
+) -> dict:
+    """Resample sessions; sessions are ordered by sorted key, then ungrouped
+    rows in row order, so permuting rows among named sessions changes nothing."""
+    keys = sorted({g for g in groups if g is not None})
+    index = {k: i for i, k in enumerate(keys)}
+    session_of = []
+    n_named = len(keys)
+    for g in groups:
+        if g is None:
+            session_of.append(n_named)
+            n_named += 1
+        else:
+            session_of.append(index[g])
+    n_groups = n_named
+    session_of = np.asarray(session_of)
+    sums = np.bincount(session_of, weights=diffs, minlength=n_groups)
+    counts = np.bincount(session_of, minlength=n_groups).astype(float)
+    result = {
+        "mean": float(diffs.mean()),
+        "lower_bound": None,
+        "upper_bound": None,
+        "n_examples": len(diffs),
+        "n_resamples": n_resamples,
+        "confidence": confidence,
+        "resampled_by": "group",
+        "n_groups": n_groups,
+        "min_groups": min_groups,
+        "session_mean_delta": float((sums / counts).mean()),
+        "interval_available": n_groups >= min_groups,
+    }
+    if n_groups < min_groups:
+        result["reason"] = "too_few_groups"
+        return result
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, n_groups, size=(n_resamples, n_groups))
+    resample_means = sums[draws].sum(axis=1) / counts[draws].sum(axis=1)
+    alpha = (1.0 - confidence) / 2.0
+    result["lower_bound"] = float(np.quantile(resample_means, alpha))
+    result["upper_bound"] = float(np.quantile(resample_means, 1.0 - alpha))
+    return result
 
 
 def _z(p: float) -> float:

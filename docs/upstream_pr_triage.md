@@ -981,6 +981,25 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   above): an object nested inside a reply whose outer container never closes can be recovered as a
   candidate; it must still pass the schema and the category's exact shape to be kept.
 
+- **2026-12-06** — session-level (cluster) bootstrap (the #211 follow-up) **done**. Evidence first: 0 of 498
+  recorded runs had a grouped holdout (all synthetic), so no past decision changes and the within-session
+  correlation could not be estimated; and the default `no_regression` rule reads only the mean, so only
+  session-mined runs under non-inferiority or growth above the free threshold can see a different verdict.
+  Built anyway at $0 (owner decision): `paired_bootstrap` takes per-row groups and, when some session holds
+  more than one row, resamples sessions (pooled row mean, so the point estimate is unchanged; the mean of
+  session means is recorded as a sensitivity number). Codex's design review showed a session interval
+  over few sessions also undercovers, so a minimum was set by a simulation pre-registered before any code
+  (53 rows, within-session correlation 0.3, one session holding ~25% of rows, nominal 90%): the smallest G in
+  {10, 15, 20, 30} with session coverage ≥ 0.85 while the row interval stays below it. Result: 15 (session
+  0.862, row 0.715; at 10 sessions the session interval reached only 0.828). Below 15 sessions there is no
+  interval (`null` bounds) and those rules fail closed with the session count (owner decision). Ungrouped
+  runs are unchanged, pinned by an oracle test against a verbatim copy of the old function and by a
+  serialized-payload check. Also: `dataset.holdout_group_index` (per-row session ordinals, no keys) makes a
+  grouped run replayable; the power diagnostic says it treats rows as independent; `calibrate_saturation`
+  keeps session-resampled runs out of its row-interval strata; `generate_report` renders a missing
+  interval as N/A; docs now say percentile (not "basic"), `>=` for non-inferiority, and the 0.05 preset.
+  Parked: the PR body's dead CI line.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -1019,9 +1038,11 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
 | #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — both miners keep one copy per prompt before the split (the tool miner drops a prompt mined with two tools); `dataset.cross_split_duplicate_prompts` audits every dataset — see review log, 2026-12-04 | ✅ |
-| #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **INVESTIGATE** — a gate-semantics change; needs group ids past the split | open |
+| #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **DONE** — grouped holdouts resample sessions; below 15 sessions there is no interval and the interval rules reject — see review log, 2026-12-06 | ✅ |
 
 ## Optional / low-value (parked)
+
+- **The `--create-pr` body omits the bootstrap interval** (found while adding the session bootstrap) — `pr_automation` looks for `ci_low` / `ci_high`, keys `paired_bootstrap` never returned, so the CI line never renders. Should print `lower_bound` / `upper_bound`, and `N/A` when a grouped holdout had no interval.
 
 - **Reject-path dossiers say "deployed"** (found while porting the regression guard) — both evolvers write `lineage.json` and the dossier on every main-path decision, rejects included, and the dossier's headings call the candidate "deployed"; tool lineage also records `suite_sha256: ""` even when a suite ran. Cosmetic for now (a reject's dossier still shows the right diff); fix the wording or write them only on deploy.
 
