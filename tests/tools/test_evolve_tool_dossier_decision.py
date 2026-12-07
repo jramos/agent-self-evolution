@@ -49,6 +49,20 @@ def test_deploy_passes_deploy(manifest, tmp_path):
     assert "## Deploy diff" in dossier
 
 
+def test_lineage_records_the_suite_hash_the_cache_loaded(manifest, tmp_path):
+    cache = MagicMock()
+    cache.suite_sha256 = "abc123"
+    with _patch_stack(sat_report=_healthy_report(), fake_cache=cache), \
+            patch("evolution.tools.evolve_tool.build_lineage", return_value=_LINEAGE) as lineage:
+        _run_evolve(manifest_path=manifest, output_dir=tmp_path / "run")
+    assert lineage.call_args.kwargs["suite_sha256"] == "abc123"
+
+
+def test_lineage_suite_hash_is_empty_without_a_suite(manifest, tmp_path):
+    _, lineage, _ = _run(manifest, tmp_path / "run", extra={"closed_loop_suite_path": None})
+    assert lineage.call_args.kwargs["suite_sha256"] == ""
+
+
 def test_reject_passes_reject(manifest, tmp_path):
     payload, lineage, dossier = _run(manifest, tmp_path / "run", extra={"max_absolute_chars": 50},
                                      evolved_description=_LONG)

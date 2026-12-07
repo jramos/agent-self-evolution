@@ -667,3 +667,18 @@ class TestIsCached:
         cache.force_run("cand-a")
         assert cache.is_cached("cand-a") is True
         assert cache.is_cached("cand-b") is False
+
+
+class TestSuiteSha256:
+    def test_is_the_hash_of_the_suite_the_cache_loaded(self, tmp_path):
+        suite = _build_suite(tmp_path)
+        cache = ClosedLoopFeedbackCache(
+            validator=MagicMock(), suite=suite, artifact_name="write_file",
+            baseline_artifact_text="baseline desc",
+        )
+        original = suite.sha256
+        (tmp_path / "suite.jsonl").write_text(
+            '{"task_id": "t9", "user_message": "edited later", "expected_tools": ["patch"]}\n'
+        )
+        assert cache.suite_sha256 == original
+        assert cache.suite_sha256 != TaskSuite.from_jsonl(tmp_path / "suite.jsonl").sha256

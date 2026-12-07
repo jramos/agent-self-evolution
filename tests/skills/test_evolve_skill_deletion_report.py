@@ -372,6 +372,19 @@ class TestDossierDecision:
         assert payload["decision"] == lineage_decision == "reject"
         assert "## Diff (live baseline → rejected candidate)" in dossier
 
+    def test_lineage_records_the_suite_hash_the_cache_loaded(self, rich_skill_dir, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        cache = MagicMock()
+        cache.suite_sha256 = "abc123"
+        with _patch_stack(sat_report=_healthy_report(), fake_cache=cache,
+                          evolved_body=_GUTTED_BODY, holdout_evolved_mean=0.5), \
+                patch("evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+                      return_value=(0.5, [0.5] * 10)), \
+                patch("evolution.skills.evolve_skill.build_lineage",
+                      return_value=_DOSSIER_LINEAGE) as lineage:
+            _run_evolve(skill_dir=rich_skill_dir)
+        assert lineage.call_args.kwargs["suite_sha256"] == "abc123"
+
     def test_floor_rejected_by_the_benchmark(self, rich_skill_dir, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
 

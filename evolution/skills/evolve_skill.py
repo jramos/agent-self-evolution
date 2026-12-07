@@ -2094,7 +2094,9 @@ def evolve(
                     selection=knee_payload,
                     seed_text=skill["body"],
                     live_baseline_text=skill["body"],
-                    suite_sha256="",
+                    suite_sha256=(
+                        closed_loop_cache.suite_sha256 if closed_loop_cache is not None else ""
+                    ),
                     decision=decision_payload["decision"],
                 )
                 if _lineage is not None:
