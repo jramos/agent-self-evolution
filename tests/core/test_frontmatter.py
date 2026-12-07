@@ -36,6 +36,7 @@ CASES = [
     "---x\nname: a\n---\nBody\n",
     "---\nname: a\n--- not a closer\n",
     "---\nname: a\n  ---\nBody\n",
+    "\n  ---\nname: a\nnever closed\n",
     "",
 ]
 
