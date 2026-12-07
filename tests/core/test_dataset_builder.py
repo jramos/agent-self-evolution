@@ -658,8 +658,8 @@ class TestSplitGroupCounts:
         ds = EvalDataset(train=_rows(5), holdout=_grouped([("a", 7), ("b", 7)]))
         assert holdout_group_warning(ds, 10) == (
             "Holdout has 14 rows from only 2 independent groups (a mined session "
-            "counts once); a session interval needs at least 10, so non-inferiority "
-            "and growth above the free threshold will reject."
+            "counts once); a session interval needs at least 10, and rules that require "
+            "the interval reject when it is unavailable."
         )
 
     def test_warning_boundary_at_min_groups(self):

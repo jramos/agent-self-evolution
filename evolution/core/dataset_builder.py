@@ -319,8 +319,9 @@ def split_group_counts(dataset: EvalDataset) -> Optional[dict[str, int]]:
 def holdout_group_warning(dataset: EvalDataset, min_groups: int) -> Optional[str]:
     """A warning when a grouped holdout has fewer independent groups than a
     session interval needs and more rows than groups: the paired bootstrap then
-    has no interval, so the rules that read its lower bound reject. An
-    ungrouped row is its own independent group."""
+    has no interval, so the rules that read its lower bound reject. It is
+    printed before the gate is known (the closed-loop gate doesn't read the
+    interval), so it names no rule. An ungrouped row is its own group."""
     counts = split_group_counts(dataset)
     if counts is None:
         return None
@@ -329,8 +330,8 @@ def holdout_group_warning(dataset: EvalDataset, min_groups: int) -> Optional[str
         return None
     return (
         f"Holdout has {n_rows} rows from only {n_groups} independent groups (a mined "
-        f"session counts once); a session interval needs at least {min_groups}, so "
-        f"non-inferiority and growth above the free threshold will reject."
+        f"session counts once); a session interval needs at least {min_groups}, and "
+        f"rules that require the interval reject when it is unavailable."
     )
 
 
