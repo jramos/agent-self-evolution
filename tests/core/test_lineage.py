@@ -79,3 +79,12 @@ def test_write_lineage_skips_on_no_details(tmp_path):
         selection={}, seed_text="", live_baseline_text="",
     ) is None
     assert not (tmp_path / LINEAGE_NAME).exists()
+
+
+def test_lineage_records_the_decision():
+    details = _details(texts=["seed", "v1"], parents=[None, [0]], val_agg=[0.2, 0.5],
+                       val_sub=None, disc=None, best_idx=1)
+    kwargs = dict(extract_text=_extract, deployed_idx=1, selection={},
+                  seed_text="seed", live_baseline_text="seed")
+    assert build_lineage(details, **kwargs, decision="reject")["decision"] == "reject"
+    assert build_lineage(details, **kwargs)["decision"] is None

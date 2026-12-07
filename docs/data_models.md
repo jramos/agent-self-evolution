@@ -978,7 +978,7 @@ Sentinel scan output (`evolution/monitor/queue.py`); `--attempt-top` annotates r
 {
   "schema_version": "1", "deployed_idx": 2, "best_idx": 1, "n_candidates": 3,
   "seed_text": "…", "live_baseline_text": "…",
-  "selection": {"method": "knee_point"}, "suite_sha256": "…",
+  "selection": {"method": "knee_point"}, "suite_sha256": "…", "decision": "deploy",
   "candidates": [
     {"idx": 2, "parents": [0], "val_aggregate": 0.65, "val_subscores": [0.7, 0.6],
      "discovery_eval_count": 8, "text": "…", "is_best": false, "is_deployed": true}
@@ -986,7 +986,7 @@ Sentinel scan output (`evolution/monitor/queue.py`); `--attempt-top` annotates r
 }
 ```
 
-`deployed_idx` is explicit because the knee-point selector may pick a candidate other than GEPA's `best_idx`; `seed_text` vs `live_baseline_text` separates pre-GEPA drift from search changes. `dossier.md` (`evolution/core/dossier.py`) renders that lineage as a maintainer-local review: selection rationale (val_aggregate vs seed, candidate position, discovery count, lineage depth), an optional pre-GEPA-drift diff (when `seed_text != live_baseline_text`), and the live-baseline → deployed diff. Local artifact only — never a PR body, no per-hunk attribution.
+`deployed_idx` is explicit because the knee-point selector may pick a candidate other than GEPA's `best_idx`; `seed_text` vs `live_baseline_text` separates pre-GEPA drift from search changes. Both files are written on rejects too: `decision` is the run's `"deploy"` or `"reject"` (absent in older files); `deployed_idx` / `is_deployed` name GEPA's selected candidate, so read them with `decision`, and on a compiled-floor run the floor replaced that candidate as the artifact (see `dossier.md`). `suite_sha256` is the hash of the closed-loop suite file the run loaded (`""` without one); under `--compile-floor` the gate scores that file's holdout split, which the file and the run's seed determine. `dossier.md` (`evolution/core/dossier.py`) renders that lineage as a maintainer-local review: selection rationale (val_aggregate vs seed, candidate position, discovery count, lineage depth), an optional pre-GEPA-drift diff (when `seed_text != live_baseline_text`), and the live-baseline → deployed diff. On a reject it opens with "Decision: reject — this artifact was not deployed" and labels the diff "rejected candidate" (or "rejected compiled floor"). Local artifact only — never a PR body, no per-hunk attribution.
 
 ### Suite sidecars: `<suite>.jsonl.noise.json` / `.discrimination.json`
 

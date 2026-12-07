@@ -137,6 +137,30 @@ def _atomic_copy(src: Path, dst: Path) -> None:
     os.replace(tmp_path, dst)
 
 
+def _bootstrap_interval_lines(bootstrap: dict[str, Any], gate_decision: dict[str, Any]) -> list[str]:
+    """The interval, and whether the decision rule actually read it: under the
+    mean-only rule and the closed-loop gate it is context, not evidence."""
+    confidence = bootstrap.get("confidence")
+    label = f"{(confidence if confidence is not None else 0.90):.0%} interval"
+    lower, upper = bootstrap.get("lower_bound"), bootstrap.get("upper_bound")
+    if isinstance(lower, (int, float)) and isinstance(upper, (int, float)):
+        value = f"`[{lower:+.3f}, {upper:+.3f}]`"
+    elif bootstrap.get("n_groups") is not None:
+        value = (f"N/A (only {bootstrap['n_groups']} independent sessions; "
+                 f"at least {bootstrap.get('min_groups')} needed)")
+    else:
+        value = "N/A"
+    lines = ["### Bootstrap interval", f"- {label}: {value}"]
+    rule = gate_decision.get("decision_rule_used")
+    if gate_decision.get("decision_signal") == "closed_loop":
+        lines.append("- informational: the gate decided on closed-loop task gain")
+    elif rule == "no_regression_only":
+        lines.append("- informational: the gate decided on the mean")
+    elif rule in ("non_inferiority", "dual_check"):
+        lines.append(f"- used by the gate ({rule})")
+    return lines + [""]
+
+
 def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> str:
     decision = gate_decision.get("decision", "unknown")
     signal = gate_decision.get("decision_signal", "synthetic")
@@ -175,12 +199,8 @@ def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> s
         ]
 
     bootstrap = gate_decision.get("bootstrap")
-    if isinstance(bootstrap, dict) and "ci_low" in bootstrap and "ci_high" in bootstrap:
-        lines += [
-            "### Bootstrap CI",
-            f"- 95% CI: `[{bootstrap['ci_low']:.3f}, {bootstrap['ci_high']:.3f}]`",
-            "",
-        ]
+    if isinstance(bootstrap, dict) and "lower_bound" in bootstrap:
+        lines += _bootstrap_interval_lines(bootstrap, gate_decision)
 
     baseline_chars = gate_decision.get("baseline_chars")
     evolved_chars = gate_decision.get("evolved_chars")

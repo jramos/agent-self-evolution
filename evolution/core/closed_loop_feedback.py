@@ -230,6 +230,12 @@ class ClosedLoopFeedbackCache:
             self._iters_since_last_run = self.min_iters
             return report
 
+    @property
+    def suite_sha256(self) -> str:
+        """Hash of the suite this cache loaded (and scores against), not of the
+        file as it is now."""
+        return self._suite.sha256
+
     def is_cached(self, candidate_text: str) -> bool:
         """Report whether ``candidate_text`` already has a cached report.
 

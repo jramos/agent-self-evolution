@@ -1000,6 +1000,19 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   interval as N/A; docs now say percentile (not "basic"), `>=` for non-inferiority, and the 0.05 preset.
   Parked: the PR body's dead CI line.
 
+- **2026-12-06** — reviewer-surface cleanup (parked items from this cycle) **done**. (1) The `--create-pr`
+  body's interval section looked for keys `paired_bootstrap` never returned, so it never rendered; it now
+  shows the bounds with the decision's confidence, `N/A` with the session counts when a grouped holdout had
+  no interval, and whether the decision read it (used by non-inferiority / growth above the free threshold;
+  informational under the mean-only rule and the closed-loop gate — Codex's review added the label).
+  (2) Reject dossiers on all three evolvers said "deployed"; `write_dossier` now takes the decision and
+  labels a reject "rejected candidate" or "rejected compiled floor" (a floor the benchmark or guard
+  rejected), deploy dossiers stay byte-identical (goldens), and `lineage.json` records `decision`. Also
+  fixed: the prompt-section floor deploy's dossier diffed the GEPA candidate instead of baseline + floor.
+  (3) Skill and tool lineage recorded `suite_sha256: ""` even with a suite; it now records the feedback
+  cache's suite hash (the bytes it scored, not a re-read). (4) The few-sessions warning claimed which rules
+  would reject before the gate was known; it now names no rule. Parked: loading the suite once per run.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -1042,9 +1055,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 
 ## Optional / low-value (parked)
 
-- **The `--create-pr` body omits the bootstrap interval** (found while adding the session bootstrap) — `pr_automation` looks for `ci_low` / `ci_high`, keys `paired_bootstrap` never returned, so the CI line never renders. Should print `lower_bound` / `upper_bound`, and `N/A` when a grouped holdout had no interval.
-
-- **Reject-path dossiers say "deployed"** (found while porting the regression guard) — both evolvers write `lineage.json` and the dossier on every main-path decision, rejects included, and the dossier's headings call the candidate "deployed"; tool lineage also records `suite_sha256: ""` even when a suite ran. Cosmetic for now (a reject's dossier still shows the right diff); fix the wording or write them only on deploy.
+- **Load the closed-loop suite once per run** (found while fixing the lineage suite hash) — the skill evolver's feedback cache, compiled-floor split and regression guard each read the suite file separately, so a file edited mid-run could be scored with different bytes in different phases. Lineage now records the cache's hash and the guard records its own, so drift is detectable after the fact; loading once and passing the `TaskSuite` around would prevent it.
 
 - **Quoted tokens as code units in the deletion report** (tool-path follow-up) — a removed parameter name or example token inside a kept sentence (`'@e5'`) is listed only 38% of the time, at either granularity, because only backticked spans count as code. Needs its own false-positive check before it ships.
 

@@ -1467,13 +1467,17 @@ def evolve(
                     selection={"strategy": "val-argmax"},
                     seed_text=baseline_description,
                     live_baseline_text=baseline_description,
-                    suite_sha256="",
+                    suite_sha256=(
+                        closed_loop_cache.suite_sha256 if closed_loop_cache is not None else ""
+                    ),
+                    decision=decision_payload["decision"],
                 )
                 if _lineage is not None:
                     (output_dir / LINEAGE_NAME).write_text(
                         json.dumps(_lineage, indent=2) + "\n", encoding="utf-8"
                     )
-                    write_dossier(output_dir, _lineage, deletion_report)
+                    write_dossier(output_dir, _lineage, deletion_report,
+                                  decision=decision_payload["decision"])
             if pr_created_block["status"] == "created":
                 console.print(
                     f"  [green]✓ PR opened: {pr_created_block['url']}[/green]"

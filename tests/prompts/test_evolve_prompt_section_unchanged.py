@@ -267,3 +267,36 @@ class TestChangedPromptSection:
             "--apply skipped: gate rejected (decision: reject, reason: closed_loop_gate)"
             in capsys.readouterr().err
         )
+
+
+_PROMPT_LINEAGE = {
+    "deployed_idx": 0, "best_idx": 0, "n_candidates": 1,
+    "seed_text": _BASELINE, "live_baseline_text": _BASELINE, "selection": {},
+    "candidates": [{"idx": 0, "parents": None, "val_aggregate": 1.0, "text": _BASELINE}],
+}
+
+
+class TestDossierDecision:
+    """The prompt-section evolver passes its decision to build_lineage and
+    write_dossier, and a floor deploy's dossier diffs the section that shipped."""
+
+    def _run(self, tmp_path, evolved, reports, **kwargs):
+        with patch(f"{_MOD}.build_lineage", return_value=_PROMPT_LINEAGE) as lineage, \
+                patch(f"{_MOD}.write_dossier") as dossier:
+            _, gate, _, _ = _run_hermes(tmp_path, evolved, reports, **kwargs)
+        return gate, lineage.call_args.kwargs, dossier.call_args.kwargs
+
+    def test_floor_deploy_passes_the_full_shipped_section(self, tmp_path):
+        gate, lineage, dossier = self._run(
+            tmp_path, _BASELINE, [_report("pass", wins=1), _report("pass")], floor_text="FLOOR",
+        )
+        assert gate["decision"] == lineage["decision"] == dossier["decision"] == "deploy"
+        assert dossier["shipped_text"] == _BASELINE + "\n\n" + "FLOOR"
+
+    def test_changed_candidate_reject_passes_reject(self, tmp_path):
+        gate, lineage, dossier = self._run(
+            tmp_path, "Save durable facts about the user, always.",
+            [_report("regression", losses=1)],
+        )
+        assert gate["decision"] == lineage["decision"] == dossier["decision"] == "reject"
+        assert dossier["shipped_text"] is None

@@ -334,3 +334,71 @@ class TestConsoleLine:
         monkeypatch.chdir(tmp_path)
         _run_healthy(rich_skill_dir, _RICH_BODY + "\n\nAlso check the dashboards after deploying.")
         assert "Not found in the candidate" not in capsys.readouterr().out
+
+
+_DOSSIER_LINEAGE = {
+    "deployed_idx": 1, "best_idx": 1, "n_candidates": 2,
+    "seed_text": _RICH_BODY, "live_baseline_text": _RICH_BODY, "selection": {},
+    "candidates": [
+        {"idx": 0, "parents": None, "val_aggregate": 0.5, "text": _RICH_BODY},
+        {"idx": 1, "parents": [0], "val_aggregate": 0.6, "text": _GUTTED_BODY},
+    ],
+}
+
+
+class TestDossierDecision:
+    """build_lineage and write_dossier both get the run's real decision, and a
+    reject dossier names what was rejected."""
+
+    def _decisions(self, tmp_path, run):
+        with patch("evolution.skills.evolve_skill.build_lineage",
+                   return_value=_DOSSIER_LINEAGE) as lineage:
+            run()
+        payload = _latest_gate_decision(tmp_path)
+        dossier = (_latest_run_dir(tmp_path) / "dossier.md").read_text()
+        return payload, lineage.call_args.kwargs["decision"], dossier
+
+    def test_deploy(self, rich_skill_dir, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        payload, lineage_decision, dossier = self._decisions(
+            tmp_path, lambda: _run_healthy(rich_skill_dir, _GUTTED_BODY))
+        assert payload["decision"] == lineage_decision == "deploy"
+        assert "## Deploy diff" in dossier and "**Decision: reject" not in dossier
+
+    def test_growth_gate_reject(self, rich_skill_dir, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        payload, lineage_decision, dossier = self._decisions(
+            tmp_path, lambda: _run_healthy(rich_skill_dir, _GUTTED_BODY, evolved_mean=0.0))
+        assert payload["decision"] == lineage_decision == "reject"
+        assert "## Diff (live baseline → rejected candidate)" in dossier
+
+    def test_lineage_records_the_suite_hash_the_cache_loaded(self, rich_skill_dir, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        cache = MagicMock()
+        cache.suite_sha256 = "abc123"
+        with _patch_stack(sat_report=_healthy_report(), fake_cache=cache,
+                          evolved_body=_GUTTED_BODY, holdout_evolved_mean=0.5), \
+                patch("evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+                      return_value=(0.5, [0.5] * 10)), \
+                patch("evolution.skills.evolve_skill.build_lineage",
+                      return_value=_DOSSIER_LINEAGE) as lineage:
+            _run_evolve(skill_dir=rich_skill_dir)
+        assert lineage.call_args.kwargs["suite_sha256"] == "abc123"
+
+    def test_floor_rejected_by_the_benchmark(self, rich_skill_dir, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+
+        def run():
+            with _patch_stack(
+                sat_report=_floor_report([1.0] * 7),
+                fake_cache=_cl_cache([True, True, True, True, True, False, False]),
+                evolved_body=_GUTTED_BODY,
+            ), _compiled_floor():
+                _run_evolve(skill_dir=rich_skill_dir,
+                            extra_kwargs={"compile_floor": True, "benchmark_cmd": "false"})
+
+        payload, lineage_decision, dossier = self._decisions(tmp_path, run)
+        assert payload["decision"] == lineage_decision == "reject"
+        assert payload["reason"] == "benchmark_failed"
+        assert "## Diff (live baseline → rejected compiled floor)" in dossier
+        assert f"+{_FLOOR_TEXT}" in dossier
