@@ -460,3 +460,33 @@ class TestValidateGrowthWithQuality:
         # drives the rejection (e.g., dropping the static-floor backstop)
         # gets caught here.
         assert "5000" in ceiling_result.message
+
+
+class TestSkillStructureClosedHeader:
+    """The static check uses the loader's header rule: a header must be closed,
+    and name/description must be lines inside it."""
+
+    def test_unterminated_header_fails(self, validator):
+        result = validator._check_skill_structure("---\nname: x\ndescription: y\n\n# Body\n")
+        assert not result.passed
+        assert "closing --- line" in result.message
+
+    def test_description_only_in_the_body_fails(self, validator):
+        result = validator._check_skill_structure("---\nname: x\n---\n\ndescription: not a header key\n")
+        assert not result.passed and "description field" in result.message
+
+    def test_keys_past_500_chars_inside_a_closed_header_pass(self, validator):
+        text = "---\n# " + "padding " * 80 + "\nname: x\ndescription: y\n---\nBody\n"
+        assert validator._check_skill_structure(text).passed
+
+    @pytest.mark.parametrize("text", [
+        "---\n  name: x\n  description: y\n---\nBody\n",
+        "---\r\nname: x\r\ndescription: y\r\n---\r\nBody\r\n",
+        "---\nname: x\ndescription: >\n  folded text\n---\nBody\n",
+        "---\n# a comment\nname: x\ndescription: y\n---\nBody\n",
+    ], ids=["indented", "crlf", "folded", "comment"])
+    def test_lenient_header_forms_pass(self, validator, text):
+        assert validator._check_skill_structure(text).passed
+
+    def test_bom_prefixed_file_still_fails(self, validator):
+        assert not validator._check_skill_structure("﻿---\nname: x\ndescription: y\n---\nB\n").passed

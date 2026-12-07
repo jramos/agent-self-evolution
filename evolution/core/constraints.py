@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.frontmatter import parse_frontmatter
 
 
 @dataclass
@@ -308,10 +309,14 @@ class ConstraintValidator:
         )
 
     def _check_skill_structure(self, text: str) -> ConstraintResult:
-        """Check that a skill file has valid YAML frontmatter and markdown body."""
-        has_frontmatter = text.strip().startswith("---")
-        has_name = "name:" in text[:500] if has_frontmatter else False
-        has_description = "description:" in text[:500] if has_frontmatter else False
+        """Check that a skill file has a closed ``---`` header holding name and
+        description lines — the same header rule the skill loader uses, so a
+        file it would read as headerless fails here too."""
+        parts = parse_frontmatter(text)
+        header_lines = [line.strip() for line in parts.frontmatter.split("\n")]
+        has_frontmatter = parts.has_opening and parts.has_closing
+        has_name = any(line.startswith("name:") for line in header_lines)
+        has_description = any(line.startswith("description:") for line in header_lines)
 
         if has_frontmatter and has_name and has_description:
             return ConstraintResult(
@@ -321,8 +326,10 @@ class ConstraintValidator:
             )
         else:
             missing = []
-            if not has_frontmatter:
+            if not parts.has_opening:
                 missing.append("YAML frontmatter (---)")
+            elif not parts.has_closing:
+                missing.append("closing --- line")
             if not has_name:
                 missing.append("name field")
             if not has_description:
