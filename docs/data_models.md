@@ -128,9 +128,10 @@ Composite is what GEPA's metric returns as `score`. Length penalty ramps from 0 
 class ConstraintResult:
     passed: bool
     constraint_name: str    # "size_limit" | "non_empty" | "skill_structure" |
-                            # "growth_quality_gate" | "absolute_char_ceiling" | "test_suite"
+                            # "no_new_credentials" | "growth_quality_gate" |
+                            # "absolute_char_ceiling" | "test_suite"
     message: str            # human-readable summary
-    details: Optional[str] = None
+    details: Optional[Any] = None  # no_new_credentials: {"kinds": {kind: count}}
 ```
 
 Constraint names are stable strings — tests assert against them, and `gate_decision.json.failed_constraints` is a list of these names.
@@ -352,7 +353,7 @@ The structured deploy-gate decision, written to `output/<skill>/<timestamp>/gate
 
 ### Static-failure variant
 
-Written when any `validate_static` check fails on the evolved artifact (short-circuits before holdout):
+Written when any candidate static check (`validate_candidate_static`: the `validate_static` checks plus `no_new_credentials`) fails on the evolved artifact (short-circuits before holdout). A `no_new_credentials` message lists credential kinds and a count, never the key itself:
 
 ```json
 {
@@ -803,7 +804,7 @@ You are reviewing a pull request. For each changed file:
 3. ...
 ```
 
-`load_skill()` parses the frontmatter into `name` + `description` strings (other fields are preserved verbatim in the `frontmatter` string but not parsed). `reassemble_skill()` rejoins frontmatter + evolved body. Skills missing frontmatter, `name:`, or `description:` fail the `skill_structure` constraint.
+`load_skill()` parses the frontmatter into `name` + `description` strings (other fields are preserved verbatim in the `frontmatter` string but not parsed). `reassemble_skill()` rejoins frontmatter + evolved body. `load_skill()` also accepts a skill directory and reads its `SKILL.md`. Skills whose header has no opening or closing `---` line, or lacks `name:` or `description:` inside the header, fail the `skill_structure` constraint.
 
 ## paired_bootstrap return dict (`evolution/core/stats.py`)
 
