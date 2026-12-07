@@ -1096,16 +1096,21 @@ def evolve(
             # derived from — never in-sample. The cache's suite becomes the
             # holdout; GEPA's behavioral examples come from train only.
             floor_text: Optional[str] = None
-            cl_holdout_suite = None
-            cl_train_suite = None
-            if compile_floor and closed_loop_suite_path is not None:
+            closed_loop_suite = None
+            if closed_loop_suite_path is not None:
+                from evolution.validation.task import TaskSuite
+
+                closed_loop_suite = TaskSuite.from_jsonl(closed_loop_suite_path)
+            cl_holdout_suite = closed_loop_suite
+            cl_train_suite = closed_loop_suite
+            if compile_floor and closed_loop_suite is not None:
                 from evolution.validation.suite_compiler import (
                     assert_no_holdout_leakage,
                     compile_suite_floor,
                 )
-                from evolution.validation.task import TaskSuite, split_train_holdout
+                from evolution.validation.task import split_train_holdout
 
-                _cl_suite = TaskSuite.from_jsonl(closed_loop_suite_path)
+                _cl_suite = closed_loop_suite
                 _cl_train, _cl_holdout = split_train_holdout(
                     _cl_suite.tasks, holdout_ratio=config.holdout_ratio, seed=config.seed
                 )
@@ -1811,7 +1816,7 @@ def evolve(
                             )
                             regression_guard_block = run_regression_guard(
                                 validator=guard_validator,
-                                suite_path=closed_loop_suite_path,
+                                suite=closed_loop_suite,
                                 artifact_name=skill_name,
                                 baseline_text=skill["raw"],
                                 candidate_text=deployed_full,

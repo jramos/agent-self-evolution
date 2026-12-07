@@ -352,7 +352,7 @@ def _augment_feedback_with_closed_loop(
     # build site; the cache parameter is what gates this import.
     from evolution.core.closed_loop_feedback import render_feedback_block
 
-    block = render_feedback_block(report)
+    block = render_feedback_block(report, task_messages=closed_loop_cache.task_messages)
     return base_feedback + "\n\n" + block
 
 

@@ -682,3 +682,40 @@ class TestSuiteSha256:
         )
         assert cache.suite_sha256 == original
         assert cache.suite_sha256 != TaskSuite.from_jsonl(tmp_path / "suite.jsonl").sha256
+
+
+class TestTaskMessages:
+    def _changed_report(self, suite_path: str) -> ValidationReport:
+        return _build_report(
+            decision="regression", pass_rate_change=-0.50, suite_path=suite_path,
+            evolved_tasks=[
+                TaskResult("t1", False, False, ["patch"], 1.0, "stub", None),
+                TaskResult("t2", True, False, ["patch"], 1.0, "stub", None),
+            ],
+            n_losses=1, n_ties=1,
+        )
+
+    def test_cache_exposes_its_suite_messages_by_task_id(self, tmp_path):
+        cache = ClosedLoopFeedbackCache(
+            validator=MagicMock(), suite=_build_suite(tmp_path),
+            artifact_name="write_file", baseline_artifact_text="baseline",
+        )
+        assert cache.task_messages == {"t1": "do X", "t2": "do Y"}
+
+    def test_render_uses_the_map_without_reading_the_suite_file(self, tmp_path, monkeypatch):
+        import evolution.core.closed_loop_feedback as clf
+
+        def _no_read(_path):
+            raise AssertionError("suite file re-read")
+
+        monkeypatch.setattr(clf, "_load_suite_task_messages", _no_read)
+        rendered = render_feedback_block(
+            self._changed_report(str(tmp_path / "suite.jsonl")), task_messages={"t1": "from the map"},
+        )
+        assert "from the map" in rendered
+
+    def test_a_non_mapping_falls_back_to_the_suite_file(self, tmp_path):
+        suite_path = tmp_path / "suite.jsonl"
+        suite_path.write_text('{"task_id": "t1", "user_message": "from disk"}\n')
+        rendered = render_feedback_block(self._changed_report(str(suite_path)), task_messages=MagicMock())
+        assert "from disk" in rendered

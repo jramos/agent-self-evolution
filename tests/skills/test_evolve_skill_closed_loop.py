@@ -460,11 +460,11 @@ class TestArtifactFormatProvenance:
         return _latest_gate_decision(tmp_path)
 
     def test_recorded_on_the_main_path(self, tmp_path, monkeypatch):
-        payload = self._run(tmp_path, monkeypatch, "Do X carefully.", Path("/fake/suite.jsonl"))
+        payload = self._run(tmp_path, monkeypatch, "Do X carefully.", _SUITE_FIXTURE)
         assert payload["run_inputs"]["closed_loop_artifact_format"] == "whole_file"
 
     def test_recorded_on_an_early_reject(self, tmp_path, monkeypatch):
-        payload = self._run(tmp_path, monkeypatch, "Do X.", Path("/fake/suite.jsonl"))
+        payload = self._run(tmp_path, monkeypatch, "Do X.", _SUITE_FIXTURE)
         assert payload["reason"] == "unchanged_candidate"
         assert payload["run_inputs"]["closed_loop_artifact_format"] == "whole_file"
 

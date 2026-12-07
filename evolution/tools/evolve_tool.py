@@ -14,13 +14,16 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import click
 import dspy
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+
+if TYPE_CHECKING:
+    from evolution.validation.task import TaskSuite
 
 from evolution.core.config import EvolutionConfig
 from evolution.core.auth_check import preflight as _preflight_lm_credentials
@@ -334,12 +337,14 @@ def _maybe_build_closed_loop_cache(
     gate_mode: str = "sampled",
     agent_model: Optional[str] = None,
     agent_timeout_seconds: Optional[int] = None,
+    suite: Optional[TaskSuite] = None,
 ):
     """Build a ClosedLoopFeedbackCache when the user opted in, else None.
 
     Local imports keep the validation stack out of the cold path — this
     module's tests + CLI smoke don't need the hermes_runner / validator
-    imports unless the flag was set.
+    imports unless the flag was set. ``suite`` is the run's already-loaded
+    suite; without it the suite is read from ``suite_path``.
     """
     if suite_path is None:
         return None
@@ -358,7 +363,8 @@ def _maybe_build_closed_loop_cache(
         agent_model=agent_model,
         agent_timeout_seconds=agent_timeout_seconds,
     )
-    suite = TaskSuite.from_jsonl(suite_path)
+    if suite is None:
+        suite = TaskSuite.from_jsonl(suite_path)
     return ClosedLoopFeedbackCache(
         validator=validator,
         suite=suite,
@@ -371,13 +377,16 @@ def _maybe_build_closed_loop_cache(
     )
 
 
-def _load_behavioral_examples_from_suite(suite_path: Path) -> list:
-    """Build behavioral dspy.Examples from a suite file. Local-import path
-    so the validation stack isn't pulled in unless the user opted in."""
+def _load_behavioral_examples_from_suite(
+    suite_path: Path, *, suite: Optional[TaskSuite] = None
+) -> list:
+    """Build behavioral dspy.Examples from the run's loaded ``suite``, or from
+    ``suite_path`` when none is given. Local-import path so the validation
+    stack isn't pulled in unless the user opted in."""
     from evolution.core.behavioral_example import build_behavioral_examples
     from evolution.validation.task import TaskSuite
 
-    return build_behavioral_examples(TaskSuite.from_jsonl(suite_path))
+    return build_behavioral_examples(suite if suite is not None else TaskSuite.from_jsonl(suite_path))
 
 
 def _manifest_to_dict(manifest: ToolManifest) -> dict[str, Any]:
@@ -697,10 +706,16 @@ def evolve(
             cache_gate_mode = (
                 "always" if closed_loop_mode in ("trainset", "both") else "sampled"
             )
+            closed_loop_suite = None
+            if closed_loop_suite_path is not None:
+                from evolution.validation.task import TaskSuite
+
+                closed_loop_suite = TaskSuite.from_jsonl(closed_loop_suite_path)
             closed_loop_cache = _maybe_build_closed_loop_cache(
                 tool_name=tool_name,
                 baseline_description=baseline_description,
                 suite_path=closed_loop_suite_path,
+                suite=closed_loop_suite,
                 hermes_repo=closed_loop_hermes_repo,
                 saturation_threshold=closed_loop_saturation_threshold,
                 min_iters=closed_loop_min_iters,
@@ -748,7 +763,7 @@ def evolve(
                         "--closed-loop-during-evolution to be set"
                     )
                 behavioral_examples = _load_behavioral_examples_from_suite(
-                    closed_loop_suite_path
+                    closed_loop_suite_path, suite=closed_loop_suite
                 )
                 trainset = trainset + behavioral_examples
                 if closed_loop_in_valset:
@@ -1211,7 +1226,7 @@ def evolve(
                         )
                         regression_guard_block = run_regression_guard(
                             validator=guard_validator,
-                            suite_path=closed_loop_suite_path,
+                            suite=closed_loop_suite,
                             artifact_name=tool_name,
                             baseline_text=baseline_description,
                             candidate_text=evolved_description,

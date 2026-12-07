@@ -28,6 +28,7 @@ import shutil
 import tempfile
 import threading
 import weakref
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
@@ -138,6 +139,11 @@ class ClosedLoopFeedbackCache:
         # for downstream get_or_run callers; see force_run's docstring.
         self._iters_since_last_run = self.min_iters
         self._lock = threading.Lock()
+
+    @property
+    def task_messages(self) -> dict[str, str]:
+        """The suite's raw ``user_message`` per ``task_id``, for feedback rendering."""
+        return {task.task_id: task.user_message for task in self._suite.tasks}
 
     def record_judge_score(self, score: float) -> None:
         """Track judge scores so the saturation gate can read recent history."""
@@ -277,7 +283,9 @@ class ClosedLoopFeedbackCache:
         return hasher.hexdigest()
 
 
-def render_feedback_block(report: ValidationReport) -> str:
+def render_feedback_block(
+    report: ValidationReport, task_messages: Optional[Mapping[str, str]] = None,
+) -> str:
     """Render a deterministic ``[CLOSED_LOOP]`` block from a ValidationReport.
 
     The reflection LM reads this string verbatim. Determinism matters —
@@ -288,6 +296,10 @@ def render_feedback_block(report: ValidationReport) -> str:
     Marks the block ``[CLOSED_LOOP-NOISY]`` when ``|Δpass_rate|`` is within
     the documented LM non-determinism floor — see
     ``ClosedLoopValidator``'s class docstring on that floor.
+
+    ``task_messages`` (a cache's ``task_messages``) supplies each task's
+    user message; without a mapping the suite file is re-read from
+    ``report.task_suite_path``.
     """
     delta = report.delta
     is_noisy = abs(delta.pass_rate_change) < _NOISE_FLOOR
@@ -305,7 +317,10 @@ def render_feedback_block(report: ValidationReport) -> str:
 
     # Index baseline tasks by id so we can pair with evolved tasks.
     baseline_by_id = {t.task_id: t for t in report.baseline.tasks}
-    suite_tasks_by_id = _load_suite_task_messages(report.task_suite_path)
+    suite_tasks_by_id = (
+        task_messages if isinstance(task_messages, Mapping)
+        else _load_suite_task_messages(report.task_suite_path)
+    )
 
     for ev in report.evolved.tasks:
         b = baseline_by_id.get(ev.task_id)
