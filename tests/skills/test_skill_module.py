@@ -67,6 +67,28 @@ class TestLoadSkill:
 
         assert skill["path"] == skill_file
 
+    def test_a_skill_directory_loads_its_skill_md(self, tmp_path):
+        (tmp_path / "SKILL.md").write_text(SAMPLE_SKILL)
+        skill = load_skill(tmp_path)
+        assert skill["name"] == "test-skill"
+        assert skill["path"] == tmp_path / "SKILL.md"
+
+    def test_a_directory_without_skill_md_names_the_path(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="SKILL.md"):
+            load_skill(tmp_path)
+
+    def test_a_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="nope.md"):
+            load_skill(tmp_path / "nope.md")
+
+    def test_a_symlinked_directory_keeps_the_given_path(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        (real / "SKILL.md").write_text(SAMPLE_SKILL)
+        link = tmp_path / "link"
+        link.symlink_to(real, target_is_directory=True)
+        assert load_skill(link)["path"] == link / "SKILL.md"
+
 
 class TestSplitFrontmatter:
     @pytest.mark.parametrize(

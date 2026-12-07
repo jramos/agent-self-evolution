@@ -25,7 +25,14 @@ def load_skill(skill_path: Path) -> dict:
             "name": str,
             "description": str,
         }
+
+    A skill directory is accepted and read through its ``SKILL.md``.
     """
+    skill_path = Path(skill_path)
+    if skill_path.is_dir():
+        skill_path = skill_path / "SKILL.md"
+        if not skill_path.is_file():
+            raise FileNotFoundError(f"no SKILL.md at {skill_path}")
     raw = skill_path.read_text()
     frontmatter, body = split_frontmatter(raw)
 
