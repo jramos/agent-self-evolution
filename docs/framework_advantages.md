@@ -20,9 +20,11 @@ Stock GEPA returns a winner; this framework asks "is the winner provably not wor
 
 - `dual_check` — both the bootstrap mean and the lower CI bound must clear thresholds tied to skill-size growth. The default for runs that grow the skill body.
 - `no_regression` — bootstrap mean must be ≥ 0.
-- `non_inferiority` — Decagon-style; bootstrap lower CI bound must be > -tolerance. Ships variants that are statistically not-worse than baseline by more than the configured tolerance.
+- `non_inferiority` — Decagon-style; bootstrap lower CI bound must be ≥ -tolerance. Ships variants that are statistically not-worse than baseline by more than the configured tolerance.
 
 The non-inferiority option is the right call for compression-focused runs: at small N the bootstrap CI is too wide to detect tiny improvements, but a tight lower bound on "not worse" is exactly what a compression decision needs.
+
+On a session-mined holdout the bootstrap resamples sessions rather than rows, because rows from one session are correlated; with fewer than 15 sessions there is no interval and the interval rules reject rather than trust one.
 
 File: `evolution/core/constraints.py` — see `_check_growth_with_quality_gate` and `resolve_decision_rule`.
 

@@ -617,7 +617,7 @@ Records the inputs to the run so a third party with the artifact alone can repro
 
 ### Decision rule mapping
 - `decision_rule_used == "no_regression_only"` ⟺ `required_improvement == 0.0` AND `gate_mode == "no_regression"` (default). Pass requires `bootstrap.mean >= 0`.
-- `decision_rule_used == "non_inferiority"` ⟺ `required_improvement == 0.0` AND `gate_mode == "non_inferiority"`. Pass requires `bootstrap.lower_bound > -inferiority_tolerance` (Decagon-style; recommended for compression-focused runs at small N).
+- `decision_rule_used == "non_inferiority"` ⟺ `required_improvement == 0.0` AND `gate_mode == "non_inferiority"`. Pass requires `bootstrap.lower_bound >= -inferiority_tolerance` (inclusive; a `null` lower bound rejects) (Decagon-style; recommended for compression-focused runs at small N).
 - `decision_rule_used == "dual_check"` ⟺ `required_improvement > 0`. Pass requires `bootstrap.mean ≥ required_improvement` AND `bootstrap.lower_bound > 0`.
 
 ### Knee-point applied/skipped
@@ -656,7 +656,8 @@ Runs of `evolution.tools.evolve_tool` write the same schema with four extra top-
 
 | Field | Type | Notes |
 |---|---|---|
-| `dataset.split_groups` | `{"train": int, "val": int, "holdout": int}` | Present only when some example carries a `split_group` (today: `--eval-source sessiondb` on either path). Counts **distinct** groups per split, an ungrouped row counting as one. Compare `split_groups.holdout` with `size_holdout`: many rows from few sessions means the paired bootstrap, which resamples rows as independent, reports a narrower interval than the evidence supports — the run also prints a warning when `split_groups.holdout` is below `min_holdout_size` and smaller than `size_holdout`. A grouped dataset whose split leaves val empty exits before optimization on the skill path (the tool path's holdout exit already catches it). |
+| `dataset.holdout_group_index` | `list[int]` | Present with `split_groups`. Per holdout row, in holdout order (the order of `baseline_per_example` / `evolved_per_example`), the 0-based ordinal of its session in first-seen order; an ungrouped row gets its own ordinal. Enough to replay the session bootstrap from the recorded scores; no session key is stored. |
+| `dataset.split_groups` | `{"train": int, "val": int, "holdout": int}` | Present only when some example carries a `split_group` (today: `--eval-source sessiondb` on either path). Counts **distinct** groups per split, an ungrouped row counting as one. When some session holds more than one holdout row, the paired bootstrap resamples sessions (see the `paired_bootstrap` return dict); with fewer than `min_holdout_groups` (15) holdout sessions it has no interval, and the run prints a warning saying so. A grouped dataset whose split leaves val empty exits before optimization on the skill path (the tool path's holdout exit already catches it). |
 
 ### Schema v5 additions
 
@@ -814,8 +815,17 @@ You are reviewing a pull request. For each changed file:
     "n_examples":   int,      # len(baseline_scores)
     "n_resamples":  int,      # bootstrap iterations (default 2000)
     "confidence":   float,    # two-sided confidence level (default 0.90)
+    # Only when the holdout is grouped and some session holds more than one row:
+    "resampled_by": "group",
+    "n_groups":     int,      # independent sessions (an ungrouped row counts as one)
+    "min_groups":   int,      # EvolutionConfig.min_holdout_groups (15)
+    "session_mean_delta": float,  # mean of per-session mean deltas (sensitivity number)
+    "interval_available": bool,   # False below min_groups: lower/upper_bound are null
+    "reason":       "too_few_groups",  # only when there is no interval
 }
 ```
+
+`lower_bound` / `upper_bound` are percentile bounds of the bootstrap means (plain percentile). On a grouped holdout they come from resampling sessions, and below `min_groups` sessions they are `null`, which makes non-inferiority and `dual_check` reject. Without groups, or when no session holds more than one row, the dict is exactly the row-resampling one above.
 
 This dict is consumed verbatim by `validate_growth_with_quality()` and serialized into `gate_decision.json` under `bootstrap`. Calibration scripts depend on these key names.
 
