@@ -895,7 +895,9 @@ def evolve(
                 evolved_description = optimized_module.description_text
 
             console.print("\n[bold]Validating evolved description (static checks)[/bold]")
-            static_constraints = validator.validate_static(evolved_description, "tool_description")
+            static_constraints = validator.validate_candidate_static(
+                evolved_description, "tool_description", baseline=baseline_description,
+            )
             static_pass = True
             for c in static_constraints:
                 icon = "✓" if c.passed else "✗"

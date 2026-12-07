@@ -1337,8 +1337,8 @@ def evolve(
                         candidates=details.candidates,
                         val_aggregate_scores=details.val_aggregate_scores,
                         n_val=len(valset),
-                        static_validator=lambda txt: validator.validate_static(
-                            reassemble_skill(skill["frontmatter"], txt), "skill",
+                        static_validator=lambda txt: validator.validate_candidate_static(
+                            reassemble_skill(skill["frontmatter"], txt), "skill", baseline=skill["raw"],
                         ),
                         gepa_default_idx=details.best_idx,
                         epsilon=knee_point_epsilon,
@@ -1428,7 +1428,7 @@ def evolve(
             # Fail-fast on broken artifacts before spending judge-call budget on
             # the holdout. Growth-with-quality is checked after the holdout.
             console.print("\n[bold]Validating evolved skill (static checks)[/bold]")
-            static_constraints = validator.validate_static(evolved_full, "skill")
+            static_constraints = validator.validate_candidate_static(evolved_full, "skill", baseline=skill["raw"])
             static_pass = True
             for c in static_constraints:
                 icon = "✓" if c.passed else "✗"
@@ -1668,7 +1668,7 @@ def evolve(
                         growth_pct=floor_growth_pct,
                         noise_floor_passes=cl_noise_floor_passes,
                     )
-                    _floor_static = validator.validate_static(floor_full, "skill")
+                    _floor_static = validator.validate_candidate_static(floor_full, "skill", baseline=skill["raw"])
                     _floor_ceiling = validator._check_absolute_chars(floor_full, baseline_chars)
                     _floor_static_failures = [c for c in _floor_static if not c.passed]
                     _floor_ok = (

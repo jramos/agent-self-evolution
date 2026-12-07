@@ -5,9 +5,10 @@ considered valid. Failed constraints = immediate rejection.
 """
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.credentials import find_credentials
 from evolution.core.frontmatter import parse_frontmatter
 
 
@@ -17,7 +18,7 @@ class ConstraintResult:
     passed: bool
     constraint_name: str
     message: str
-    details: Optional[str] = None
+    details: Optional[Any] = None
 
 
 # How much the absolute-char ceiling scales with baseline size. The
@@ -77,6 +78,38 @@ class ConstraintValidator:
         if artifact_type == "tool_description":
             results.append(self._check_no_leading_whitespace(artifact_text))
         return results
+
+    def validate_candidate_static(
+        self,
+        candidate_text: str,
+        artifact_type: str,
+        baseline: str,
+    ) -> list[ConstraintResult]:
+        """``validate_static`` plus checks that compare an evolved candidate with
+        its baseline (today: no newly introduced credential)."""
+        return self.validate_static(candidate_text, artifact_type) + [
+            self._check_no_new_credentials(candidate_text, baseline)
+        ]
+
+    def _check_no_new_credentials(self, candidate: str, baseline: str) -> ConstraintResult:
+        """Fail when the candidate holds a credential-shaped string the baseline
+        doesn't (moving or repeating a baseline one passes). Reports kinds and
+        counts only, never the matched text."""
+        known = {token for _, token in find_credentials(baseline)}
+        new = sorted((kind, token) for kind, token in find_credentials(candidate) if token not in known)
+        if not new:
+            return ConstraintResult(
+                passed=True, constraint_name="no_new_credentials",
+                message="No new credential-shaped strings",
+            )
+        kinds: dict[str, int] = {}
+        for kind, _ in new:
+            kinds[kind] = kinds.get(kind, 0) + 1
+        return ConstraintResult(
+            passed=False, constraint_name="no_new_credentials",
+            message=f"Candidate adds {len(new)} credential-shaped string(s): kinds={sorted(kinds)}",
+            details={"kinds": kinds},
+        )
 
     def validate_growth_with_quality(
         self,
