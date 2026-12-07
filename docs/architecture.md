@@ -298,7 +298,7 @@ The framework's deploy decisions rest on three calibrated knobs in `EvolutionCon
 | `bootstrap_n_resamples` | 2000 | Bootstrap iterations |
 | `eval_dataset_size` | 150 | Total synthetic examples (≈ 54 train / 43 val / 53 holdout) |
 | `min_holdout_size` | 10 | Hard refuse-to-gate threshold |
-| `gate_mode` | `"no_regression"` | Decision rule for the required==0 branch. `"non_inferiority"` switches to `lower_bound > -inferiority_tolerance`. |
+| `gate_mode` | `"no_regression"` | Decision rule for the required==0 branch. `"non_inferiority"` switches to `lower_bound >= -inferiority_tolerance`. |
 | `inferiority_tolerance` | 0.0 | Tolerance for the non-inferiority gate; only meaningful when `gate_mode == "non_inferiority"`. |
 
 At N=150 the holdout sits ~53 examples — under the GEPA paper's n=300 but enough that ±2% effects are detectable on the bootstrap CI. Smaller N produces CIs too wide to detect small effects on previously-unevolved skills.

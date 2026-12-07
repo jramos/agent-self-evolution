@@ -656,7 +656,7 @@ Runs of `evolution.tools.evolve_tool` write the same schema with four extra top-
 
 | Field | Type | Notes |
 |---|---|---|
-| `dataset.holdout_group_index` | `list[int]` | Present with `split_groups`. Per holdout row, in holdout order (the order of `baseline_per_example` / `evolved_per_example`), the 0-based ordinal of its session in first-seen order; an ungrouped row gets its own ordinal. Enough to replay the session bootstrap from the recorded scores; no session key is stored. |
+| `dataset.holdout_group_index` | `list[int]` | Present with `split_groups`. Per holdout row, in holdout order (the order of `baseline_per_example` / `evolved_per_example`), a 0-based session ordinal: named sessions numbered by sorted key, then each ungrouped row its own ordinal in row order — the order the session bootstrap resamples them in. Passing these ordinals to `paired_bootstrap` as `groups` with the recorded per-row scores reproduces the recorded `bootstrap` block exactly; no session key is stored. |
 | `dataset.split_groups` | `{"train": int, "val": int, "holdout": int}` | Present only when some example carries a `split_group` (today: `--eval-source sessiondb` on either path). Counts **distinct** groups per split, an ungrouped row counting as one. When some session holds more than one holdout row, the paired bootstrap resamples sessions (see the `paired_bootstrap` return dict); with fewer than `min_holdout_groups` (15) holdout sessions it has no interval, and the run prints a warning saying so. A grouped dataset whose split leaves val empty exits before optimization on the skill path (the tool path's holdout exit already catches it). |
 
 ### Schema v5 additions

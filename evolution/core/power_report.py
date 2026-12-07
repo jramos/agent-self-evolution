@@ -111,6 +111,9 @@ def format_power_line(payload: dict) -> str:
     n_groups = payload.get("n_groups")
     if n_groups is None:
         return line
+    if payload.get("decision_rule") not in (None, "non_inferiority", "dual_check"):
+        # The mean-only and closed-loop rules never read the interval.
+        return f"{line}; power diagnostic treats rows as independent ({n_groups} sessions)"
     if payload.get("session_interval_available", True):
         return f"{line}; power diagnostic treats rows as independent, the gate resamples {n_groups} sessions"
     return f"{line}; power diagnostic treats rows as independent; no session interval with {n_groups} sessions"

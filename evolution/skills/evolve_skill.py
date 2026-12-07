@@ -80,8 +80,8 @@ from evolution.core.dataset_builder import (
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
     cross_split_warning,
-    holdout_group_warning,
     holdout_group_index,
+    holdout_group_warning,
     split_group_counts,
 )
 from evolution.core.external_importers import build_dataset_from_external
@@ -2355,7 +2355,7 @@ def evolve(
     default=None,
     type=float,
     help="Tolerance for the non-inferiority gate: pass when bootstrap "
-    "lower bound > -tolerance. Only meaningful with "
+    "lower bound >= -tolerance. Only meaningful with "
     "--quality-gate non-inferiority (default tolerance there: 0.05).",
 )
 @click.option(

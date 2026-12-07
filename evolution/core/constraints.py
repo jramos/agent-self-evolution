@@ -147,7 +147,7 @@ class ConstraintValidator:
             decrease in length, only that the candidate doesn't regress on
             average.
           - ``non_inferiority`` (required == 0, gate_mode="non_inferiority"):
-            pass when bootstrap.lower_bound > -inferiority_tolerance — i.e.
+            pass when bootstrap.lower_bound >= -inferiority_tolerance — i.e.
             we have ``confidence`` confidence the evolved isn't worse than
             baseline by more than ``inferiority_tolerance``. Necessary at
             small N where the bootstrap CI swamps tiny effects.
@@ -220,11 +220,11 @@ class ConstraintValidator:
             self.config.growth_quality_slope * (growth - self.config.growth_free_threshold),
         )
         mean_ok = mean >= required
-        if lower is None:
+        if lower is None and mean_ok:
             return ConstraintResult(
                 passed=False, constraint_name="growth_quality_gate", message=no_interval,
             )
-        lower_ok = lower > 0.0
+        lower_ok = lower is not None and lower > 0.0
 
         if mean_ok and lower_ok:
             return ConstraintResult(

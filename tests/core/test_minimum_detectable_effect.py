@@ -334,6 +334,15 @@ class TestGroupedHoldoutLabel:
             "; power diagnostic treats rows as independent; no session interval with 9 sessions"
         )
 
+    def test_mean_only_rule_does_not_claim_session_resampling(self):
+        from evolution.core.power_report import build_power_diagnostics, format_power_line
+
+        payload = build_power_diagnostics(self._B, self._E, n_groups=20, interval_available=True,
+                                          decision_rule="no_regression_only")
+        line = format_power_line(payload)
+        assert "resamples" not in line
+        assert line.endswith("; power diagnostic treats rows as independent (20 sessions)")
+
     def test_writer_passes_the_label_through(self, tmp_path):
         from evolution.core.power_report import write_power_diagnostics
 

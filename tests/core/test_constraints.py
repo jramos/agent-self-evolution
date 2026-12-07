@@ -40,6 +40,12 @@ class TestNoIntervalFailsClosed:
         assert not result.passed
         assert "no interval: only 9 independent sessions (at least 15 needed)" in result.message
 
+    def test_dual_check_reports_a_short_mean_before_a_missing_interval(self):
+        v = ConstraintValidator(EvolutionConfig())
+        result = v._check_growth_with_quality_gate("x" * 3000, "x" * 1000, _no_interval(0.0))
+        assert not result.passed
+        assert "< required" in result.message
+
     def test_no_regression_ignores_missing_interval_and_names_sessions(self):
         v = ConstraintValidator(EvolutionConfig())
         result = v._check_growth_with_quality_gate("x" * 900, "x" * 1000, _no_interval(0.01))

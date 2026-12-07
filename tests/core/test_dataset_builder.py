@@ -692,15 +692,31 @@ class TestSplitGroupCounts:
 
 
 class TestHoldoutGroupIndex:
-    """Per-row session ordinals let a grouped run's bootstrap be replayed from
-    gate_decision.json without storing any session key."""
+    """Per-row session ordinals, in the order the session bootstrap resamples
+    them, so passing them back as groups reproduces the recorded interval
+    exactly, without storing any session key."""
 
     def test_none_when_ungrouped(self):
         assert holdout_group_index(EvalDataset(train=_rows(2), holdout=_rows(3))) is None
 
-    def test_first_seen_ordinals_in_holdout_order(self):
+    def test_named_sessions_are_ranked_by_key(self):
         holdout = _grouped([("b", 2)]) + _grouped([("a", 1)]) + _grouped([("b", 1)])
-        assert holdout_group_index(EvalDataset(holdout=holdout)) == [0, 0, 1, 0]
+        assert holdout_group_index(EvalDataset(holdout=holdout)) == [1, 1, 0, 1]
+
+    def test_ordinals_replay_the_recorded_interval_exactly(self):
+        import random
+
+        from evolution.core.stats import paired_bootstrap
+        rng = random.Random(4)
+        keys = [f"copilot:session:{rng.getrandbits(48):x}" for _ in range(18)]
+        holdout = [EvalExample(task_input=f"r{i}", expected_behavior="e",
+                               split_group=keys[i // 3]) for i in range(54)]
+        holdout += _rows(3)
+        b = [rng.random() for _ in holdout]
+        e = [rng.random() for _ in holdout]
+        recorded = paired_bootstrap(b, e, groups=[ex.split_group for ex in holdout])
+        replayed = paired_bootstrap(b, e, groups=holdout_group_index(EvalDataset(holdout=holdout)))
+        assert replayed == recorded
 
     def test_ungrouped_rows_get_their_own_ordinals(self):
         holdout = _grouped([("a", 2)]) + _rows(2) + _grouped([("a", 1)])

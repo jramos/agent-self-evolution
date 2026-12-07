@@ -79,7 +79,7 @@ class EvolutionConfig:
     max_absolute_chars: int = 5000
     # Decision rule when required_improvement == 0 (growth ≤ free threshold).
     # "no_regression": pass when bootstrap.mean ≥ 0 (default; safer).
-    # "non_inferiority": pass when bootstrap.lower_bound > -inferiority_tolerance
+    # "non_inferiority": pass when bootstrap.lower_bound >= -inferiority_tolerance
     # (Decagon-style; ships variants statistically not-worse-than-baseline by
     # more than the tolerance — necessary at small N where bootstrap CI swamps
     # tiny effects).

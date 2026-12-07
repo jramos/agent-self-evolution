@@ -322,7 +322,16 @@ def _fmt(template: str, ctx: dict[str, Any]) -> str:
         def __missing__(self, key: str) -> str:
             return "{" + key + "}"
 
-    return template.format_map(_Safe(ctx))
+    class _NotAvailable:
+        """A ``None`` value (e.g. a bootstrap bound when there was no interval)
+        renders as ``N/A`` under any format spec instead of raising."""
+
+        def __format__(self, spec: str) -> str:
+            return "N/A"
+
+    return template.format_map(
+        _Safe({k: (_NotAvailable() if v is None else v) for k, v in ctx.items()})
+    )
 
 
 def _styles() -> Any:

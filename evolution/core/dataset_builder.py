@@ -335,23 +335,23 @@ def holdout_group_warning(dataset: EvalDataset, min_groups: int) -> Optional[str
 
 
 def holdout_group_index(dataset: EvalDataset) -> Optional[list[int]]:
-    """Per holdout row, the 0-based ordinal of its group in first-seen holdout
-    order (an ungrouped row gets its own), or ``None`` when no row carries a
-    group. Lets a grouped run's bootstrap be replayed from the recorded per-row
-    scores without storing any session key."""
+    """Per holdout row, a 0-based session ordinal, or ``None`` when no row
+    carries a group. Named sessions are numbered by sorted key, then each
+    ungrouped row gets the next ordinal in row order — the order the session
+    bootstrap resamples them in — so passing these ordinals back to
+    ``paired_bootstrap`` as ``groups`` with the recorded per-row scores
+    reproduces the recorded interval exactly, without storing any key."""
     if split_group_counts(dataset) is None:
         return None
-    ordinal: dict[str, int] = {}
+    named = sorted({ex.split_group for ex in dataset.holdout if ex.split_group is not None})
+    ordinal = {key: i for i, key in enumerate(named)}
     index: list[int] = []
-    next_ordinal = 0
+    next_ordinal = len(named)
     for ex in dataset.holdout:
         if ex.split_group is None:
             index.append(next_ordinal)
             next_ordinal += 1
         else:
-            if ex.split_group not in ordinal:
-                ordinal[ex.split_group] = next_ordinal
-                next_ordinal += 1
             index.append(ordinal[ex.split_group])
     return index
 

@@ -76,7 +76,9 @@ class TestSkillSessionBootstrap:
         assert payload["bootstrap"]["resampled_by"] == "group"
         assert payload["bootstrap"]["n_groups"] == 16
         assert payload["decision"] == "reject"
-        assert payload["dataset"]["holdout_group_index"] == [i // 3 for i in range(48)]
+        index = payload["dataset"]["holdout_group_index"]
+        b, e, _ = _scores(16)
+        assert paired_bootstrap(b, e, groups=index) == payload["bootstrap"]
         assert "copilot:session" not in json.dumps(payload)
 
     def test_too_few_sessions_has_no_interval_and_rejects(self, tmp_path, monkeypatch, skill_dir, capsys):  # noqa: F811
