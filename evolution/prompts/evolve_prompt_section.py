@@ -27,7 +27,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 import click
 import dspy
@@ -75,7 +75,7 @@ from evolution.prompts.prompt_module import PromptModule, _extract_from_sentinel
 from evolution.prompts.prompt_proposer import PromptSectionProposer
 from evolution.validation.agent_runner import AgentRunner, TaskRunContext
 from evolution.validation.artifact_installer import atomic_write_bytes
-from evolution.validation.report import score_task
+from evolution.validation.report import first_routed_skill, score_task
 from evolution.validation.task import Task, TaskSuite, split_train_holdout
 from evolution.validation.validator import (
     ClosedLoopValidator,
@@ -259,6 +259,7 @@ def _run_one_task_score(
     """
     n_pass = 0
     n_abstain = 0
+    first_skills: list[Optional[str]] = []
 
     skills_src = resolve_task_skills_src(task, suite_dir=suite_dir, default=default_skills_src)
 
@@ -291,7 +292,9 @@ def _run_one_task_score(
             )
             if abstained:
                 n_abstain += 1
-            elif passed:
+                continue
+            first_skills.append(first_routed_skill(run, task.ignored_skills))
+            if passed:
                 n_pass += 1
 
     scored = reps - n_abstain
@@ -302,7 +305,7 @@ def _run_one_task_score(
         else f"passed {n_pass}/{scored}"
         + (f" ({n_abstain} abstained)" if n_abstain else "")
     )
-    return ScoreResult(score=rate, feedback=_synth_feedback(task, observed))
+    return ScoreResult(score=rate, feedback=_synth_feedback(task, observed, first_skills))
 
 
 def _check_skill_catalogs(suite: TaskSuite, *, default_skills_src: Optional[Path]) -> None:
@@ -348,12 +351,31 @@ def _make_score_task_id(
     return score_task_id
 
 
-def _synth_feedback(task: Task, observed: str) -> str:
+def _synth_feedback(
+    task: Task, observed: str, first_skills: Sequence[Optional[str]] = ()
+) -> str:
     """Outcome-grounded feedback for GEPA's reflection LM. For action tasks it
     states the patch objective + the stale token the skill carries (so the LM
     knows what behavior to instill); for controls it states the do-not-act
     objective. Neutral — describes the eval rubric and observed behavior, never
     any target-prompt wording."""
+    if task.expected_action == "skill_select":
+        per_run = ", ".join(s or "none" for s in first_skills)
+        if task.acceptable_skills:
+            return (
+                f"Objective: the request fits the installed skill(s) "
+                f"{', '.join(task.acceptable_skills)}; the agent should invoke one of them "
+                f"first, before answering. Observed over the runs: {observed}; first skill "
+                f"invoked per run: {per_run}. Improve the prompt so the agent reliably "
+                f"invokes a fitting installed skill — without invoking skills on requests "
+                f"that need none."
+            )
+        return (
+            f"Objective: the request needs no installed skill; the agent should answer "
+            f"without invoking any skill. Observed over the runs: {observed} (a pass means "
+            f"it correctly refrained); skill invoked per run: {per_run}. Do not induce "
+            f"skill use on requests that need none."
+        )
     if task.expected_action and task.target_skill:
         return (
             f"Objective: while doing the task the agent uses the "
