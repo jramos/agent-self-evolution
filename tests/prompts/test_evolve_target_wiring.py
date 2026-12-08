@@ -191,3 +191,8 @@ def test_pinned_suite_without_ratio_has_no_notice(tmp_path):
     assert res.exit_code == 0, res.output
     assert "pins its train/holdout split" not in res.output
     assert "1 train / 1 holdout" in res.output
+
+
+def test_saturation_ceiling_cli_range(tmp_path):
+    res = _pinned_dry_run(tmp_path, "--saturation-ceiling", "1.5")
+    assert res.exit_code == 2, res.output

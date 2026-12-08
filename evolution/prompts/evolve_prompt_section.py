@@ -58,6 +58,7 @@ from evolution.core.search_telemetry import (
 )
 from evolution.core.saturation_telemetry import record_saturation_telemetry
 from evolution.core.saturation_check import (
+    DEFAULT_THRESHOLDS,
     is_non_interactive,
     interactive_confirm,
     render_saturation_panel,
@@ -96,6 +97,7 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 _GATE_SCHEMA_VERSION = "5"
+_MAX_PREFLIGHT_ABSTENTION = 0.05
 _BACKUP_SUFFIX = ".cl_backup"
 _LOCK_FILENAME = ".cl_validation.lock"
 
@@ -252,6 +254,7 @@ def _run_one_task_score(
     reps: int = 1,
     suite_dir: Optional[Path] = None,
     default_skills_src: Optional[Path] = None,
+    counts: Optional[dict] = None,
 ) -> ScoreResult:
     """Run a task through the agent ``reps`` times, returning mean pass rate.
 
@@ -301,6 +304,9 @@ def _run_one_task_score(
 
     scored = reps - n_abstain
     rate = (n_pass / scored) if scored else 0.0
+    if counts is not None:
+        counts["reps"] += reps
+        counts["abstained"] += n_abstain
 
     observed = (
         f"all {reps} runs abstained" if scored == 0
@@ -308,6 +314,20 @@ def _run_one_task_score(
         + (f" ({n_abstain} abstained)" if n_abstain else "")
     )
     return ScoreResult(score=rate, feedback=_synth_feedback(task, observed, first_skills))
+
+
+def _preflight_block(
+    report, ceiling: Optional[float], *, reps: int, abstained: int
+) -> dict:
+    return {
+        "holdout_score": report.holdout_score,
+        "holdout_n": report.holdout_n,
+        "thresholds": dict(report.thresholds),
+        "ceiling": ceiling,
+        "reps": reps,
+        "abstained_reps": abstained,
+        "valid": reps > 0 and abstained / reps <= _MAX_PREFLIGHT_ABSTENTION,
+    }
 
 
 def _make_score_task_id(
@@ -320,8 +340,10 @@ def _make_score_task_id(
     suite_dir: Optional[Path],
 ) -> Callable[[str], ScoreResult]:
     """The GEPA inner-loop scorer: one task id → its multi-rep score, run with
-    the backend's runner and its run-wide skill catalog."""
+    the backend's runner and its run-wide skill catalog. Its ``counts`` attribute
+    accumulates attempted and abstained reps over every call."""
     default_skills_src = getattr(backend.installer, "skills_src", None)
+    counts = {"reps": 0, "abstained": 0}
 
     def score_task_id(task_id: str) -> ScoreResult:
         return _run_one_task_score(
@@ -332,8 +354,10 @@ def _make_score_task_id(
             reps=reps,
             suite_dir=suite_dir,
             default_skills_src=default_skills_src,
+            counts=counts,
         )
 
+    score_task_id.counts = counts  # type: ignore[attr-defined]
     return score_task_id
 
 
@@ -420,6 +444,7 @@ def evolve_prompt_section(
     gate_reps: int = 1,
     skills_src: Optional[Path] = None,
     agent_tools: Optional[list[str]] = None,
+    saturation_ceiling: Optional[float] = None,
 ) -> dict[str, Any]:
     """Evolve one prompt section end-to-end. Returns a summary dict."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -515,7 +540,9 @@ def evolve_prompt_section(
         console.print("[yellow]Dry run — skipping all LM/agent work.[/yellow]")
         # Exercise the module + proposer wiring without spending money.
         _ = PromptModule(section_name, baseline_text)
-        _ = PromptSectionProposer(section_name, baseline_chars=baseline_chars)
+        _ = PromptSectionProposer(
+            section_name, baseline_chars=baseline_chars, max_growth=max_growth
+        )
         decision_payload = {
             "schema_version": _GATE_SCHEMA_VERSION,
             "decision": "dry_run",
@@ -601,13 +628,18 @@ def evolve_prompt_section(
     )
 
     baseline_module = PromptModule(section_name, baseline_text)
-    proposer = PromptSectionProposer(section_name, baseline_chars=baseline_chars)
+    proposer = PromptSectionProposer(
+        section_name, baseline_chars=baseline_chars, max_growth=max_growth
+    )
     trainset = _behavioral_examples(train_tasks)
     valset = _behavioral_examples(holdout_tasks)
 
     # Derived from the saturation pre-flight's per-example baseline scores (no
     # extra agent runs); stays None when the pre-flight is skipped.
     val_warning: Optional[dict] = None
+    # The pre-flight's score, thresholds and rep counts, persisted on every
+    # later gate_decision; None when the pre-flight is skipped.
+    preflight_block: Optional[dict] = None
 
     try:
         start_time = time.time()
@@ -617,6 +649,7 @@ def evolve_prompt_section(
             sat_report = None
             # --- Saturation pre-flight (baseline behavior on holdout) ---
             if not skip_saturation_check:
+                reps_before = dict(score_task_id.counts)
                 sat_report = saturation_preflight(
                     baseline_module=baseline_module,
                     holdout_examples=_behavioral_examples(holdout_tasks),
@@ -624,8 +657,17 @@ def evolve_prompt_section(
                     lm=eval_lm,
                     baseline_artifact_text=baseline_text,
                     suite_path=suite.path,
+                    thresholds=(
+                        {**DEFAULT_THRESHOLDS, "no_headroom_synthetic": saturation_ceiling}
+                        if saturation_ceiling is not None else None
+                    ),
                 )
                 render_saturation_panel(sat_report, console=console)
+                preflight_block = _preflight_block(
+                    sat_report, saturation_ceiling,
+                    reps=score_task_id.counts["reps"] - reps_before["reps"],
+                    abstained=score_task_id.counts["abstained"] - reps_before["abstained"],
+                )
 
                 # The pre-flight already scored the baseline per holdout
                 # example; its ``holdout_per_example`` list is order-aligned
@@ -643,8 +685,11 @@ def evolve_prompt_section(
                     console.print(
                         f"[yellow]⚠ Weak val signal: {val_warning['reason']}[/yellow]"
                     )
-                if sat_report.band != "healthy" and not force_saturation_check:
-                    if is_non_interactive():
+                # The ceiling is the run's pre-registered stop rule: it denies
+                # even on a TTY and even with --force-saturation-check.
+                ceiling_stop = saturation_ceiling is not None
+                if sat_report.band != "healthy" and (ceiling_stop or not force_saturation_check):
+                    if ceiling_stop or is_non_interactive():
                         console.print(
                             "[yellow]Non-interactive context; refusing to "
                             "proceed (saturated baseline). Pass "
@@ -656,6 +701,7 @@ def evolve_prompt_section(
                             "reason": "saturated_baseline",
                             "decision_signal": "closed_loop",
                             "saturation_band": sat_report.band,
+                            "saturation_preflight": preflight_block,
                             "run_inputs": run_inputs,
                             "pr_created": disabled_pr_block(),
                             **section_payload,
@@ -806,6 +852,7 @@ def evolve_prompt_section(
                 "elapsed_seconds": elapsed,
                 "cost": COST_LEDGER.summary(),
                 "run_inputs": run_inputs,
+                **({"saturation_preflight": preflight_block} if preflight_block is not None else {}),
                 "pr_created": _prompt_pr_block(create_pr_flag),
                 "sentinel_failures": proposer.sentinel_failures,
                 "val_aggregate_scores": val_aggregate_scores,
@@ -896,6 +943,7 @@ def evolve_prompt_section(
             "decision_signal": "closed_loop",
             "cost": COST_LEDGER.summary(),
             "run_inputs": run_inputs,
+            **({"saturation_preflight": preflight_block} if preflight_block is not None else {}),
             "pr_created": disabled_pr_block(),
             **section_payload,
         })
@@ -909,6 +957,7 @@ def evolve_prompt_section(
             "decision_signal": "closed_loop",
             "cost": COST_LEDGER.summary(),
             "run_inputs": run_inputs,
+            **({"saturation_preflight": preflight_block} if preflight_block is not None else {}),
             "pr_created": disabled_pr_block(),
             **section_payload,
         })
@@ -965,6 +1014,7 @@ def evolve_prompt_section(
         "elapsed_seconds": elapsed,
         "cost": COST_LEDGER.summary(),
         "run_inputs": run_inputs,
+        **({"saturation_preflight": preflight_block} if preflight_block is not None else {}),
         "pr_created": pr_block,
         # Persist the val distribution so the discrimination signal survives in
         # the run record (it was never stored historically). None on MIPROv2.
@@ -1166,6 +1216,10 @@ def _agent_tools_option(ctx, param, value: Optional[str]) -> Optional[list[str]]
               callback=_skills_src_option,
               help="Skill catalog (a dir of <skill>/SKILL.md) staged for every task that "
                    "doesn't name its own skills_src (--target claude only).")
+@click.option("--saturation-ceiling", default=None, type=click.FloatRange(0.0, 1.0),
+              help="Stop before GEPA when the baseline's pre-flight holdout score is at or "
+                   "above this value (replaces the no-headroom threshold for the run). A "
+                   "hard stop: it applies on a TTY and overrides --force-saturation-check.")
 @click.option("--agent-tools", default=None, callback=_agent_tools_option,
               help="Comma-separated built-in tools the claude agent has (passed as "
                    "--tools), e.g. 'Skill'; Skill is added when a catalog is staged "
@@ -1177,7 +1231,8 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
          fitness_reps, gate_reps,
          gepa_minibatch_size, gepa_acceptance, skip_saturation_check,
          force_saturation_check, compile_floor, noise_aware_gate, apply, create_pr_flag,
-         dry_run, output_dir, baseline_override_file, skills_src, agent_tools):
+         dry_run, output_dir, baseline_override_file, saturation_ceiling, skills_src,
+         agent_tools):
     """Evolve a system-prompt section via GEPA + closed-loop validation (Hermes or Claude Code)."""
     if target != "claude" and (skills_src is not None or agent_tools is not None):
         raise click.UsageError("--skills-src/--agent-tools need --target claude")
@@ -1213,6 +1268,7 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
         baseline_override_file=baseline_override_file,
         skills_src=skills_src,
         agent_tools=agent_tools,
+        saturation_ceiling=saturation_ceiling,
     )
     sys.exit(0 if result["decision"] in {"deploy", "dry_run"} else 1)
 

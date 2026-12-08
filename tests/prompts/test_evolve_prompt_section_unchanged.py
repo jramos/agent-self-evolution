@@ -167,7 +167,8 @@ def _run_claude_routing(tmp_path: Path, reports: Optional[list] = None, **kwargs
         evolve_prompt_section(
             section_name="POLICY", hermes_repo=None, tasks_path=suite, target="claude",
             claude_md=tmp_path / "CLAUDE.md", baseline_override_file=policy,
-            skills_src=catalog, output_dir=out, skip_saturation_check=True, iterations=1,
+            skills_src=catalog, output_dir=out,
+            skip_saturation_check=kwargs.pop("skip_saturation_check", True), iterations=1,
             **kwargs,
         )
     return out, _gate(out)
@@ -374,3 +375,129 @@ class TestDossierDecision:
         )
         assert gate["decision"] == lineage["decision"] == dossier["decision"] == "reject"
         assert dossier["shipped_text"] is None
+
+
+class TestPreflightCeilingAndGrowth:
+    """The saturation ceiling is a hard stop, pre-flight abstentions are counted
+    through the real scorer, and --max-growth reaches both proposer sites."""
+
+    @staticmethod
+    def _fake_preflight(seen: dict, score: float):
+        from evolution.core.saturation_check import (
+            DEFAULT_THRESHOLDS,
+            SaturationReport,
+            _classify_band,
+        )
+
+        def fake(*, holdout_examples, thresholds=None, **kwargs):
+            seen["thresholds"] = thresholds
+            th = thresholds or dict(DEFAULT_THRESHOLDS)
+            band, _ = _classify_band(holdout_score=score, closed_loop_score=None, thresholds=th)
+            n = len(holdout_examples)
+            return SaturationReport(band=band, holdout_score=score, holdout_n=n,
+                                    holdout_per_example=[score] * n, thresholds=dict(th))
+
+        return fake
+
+    def test_ceiling_denies_at_equal_score_even_on_tty(self, tmp_path):
+        seen = {}
+        with patch(f"{_MOD}.saturation_preflight", new=self._fake_preflight(seen, 0.85)), \
+                patch(f"{_MOD}.is_non_interactive", return_value=False), \
+                patch(f"{_MOD}.interactive_confirm",
+                      side_effect=AssertionError("ceiling must not prompt")):
+            out, gate = _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                            saturation_ceiling=0.85)
+        assert gate["decision"] == "denied" and gate["reason"] == "saturated_baseline"
+        assert gate["saturation_preflight"]["ceiling"] == 0.85
+        assert gate["saturation_preflight"]["thresholds"]["no_headroom_synthetic"] == 0.85
+        assert gate["saturation_preflight"]["holdout_score"] == 0.85
+        assert _FakeValidator.calls == []
+
+    def test_ceiling_overrides_force_flag(self, tmp_path):
+        seen = {}
+        with patch(f"{_MOD}.saturation_preflight", new=self._fake_preflight(seen, 0.9)):
+            out, gate = _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                            saturation_ceiling=0.85,
+                                            force_saturation_check=True)
+        assert gate["decision"] == "denied"
+
+    @pytest.mark.parametrize("ceiling,expected", [(0.7, 0.7), (None, None)])
+    def test_ceiling_passes_thresholds_to_preflight(self, tmp_path, ceiling, expected):
+        seen = {}
+        with patch(f"{_MOD}.saturation_preflight", new=self._fake_preflight(seen, 0.5)):
+            _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                saturation_ceiling=ceiling)
+        if expected is None:
+            assert seen["thresholds"] is None
+        else:
+            assert seen["thresholds"]["no_headroom_synthetic"] == expected
+
+    def test_preflight_counts_persisted_through_real_scorer(self, tmp_path):
+        import dataclasses
+
+        import evolution.prompts.evolve_prompt_section as eps
+        from evolution.validation.agent_runner import AgentRunResult
+
+        class _Runner:
+            supports_skill_routing = True
+
+            def __init__(self):
+                self.n = 0
+
+            def run(self, ctx):
+                self.n += 1
+                return AgentRunResult(tool_calls_seq=[], final_text_tail="ok",
+                                      duration_seconds=0.0,
+                                      error="timed out" if self.n == 2 else None)
+
+        real_build = eps.build_backend
+
+        def build(target, **kwargs):
+            return dataclasses.replace(real_build(target, **kwargs), runner=_Runner())
+
+        def preflight(*, baseline_module, holdout_examples, metric, **kwargs):
+            per = []
+            for ex in holdout_examples:
+                pred = SimpleNamespace(_closed_loop_task_id=ex.closed_loop_task_id,
+                                       _candidate_text=_POLICY)
+                per.append(float(metric(ex, pred).score))
+            return self._report_from(per)
+
+        with patch(f"{_MOD}.build_backend", new=build), \
+                patch(f"{_MOD}.saturation_preflight", new=preflight):
+            out, gate = _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                            fitness_reps=3)
+        assert gate["saturation_preflight"]["reps"] == 6
+        assert gate["saturation_preflight"]["abstained_reps"] == 1
+        assert gate["saturation_preflight"]["valid"] is False
+
+    @staticmethod
+    def _report_from(per):
+        from evolution.core.saturation_check import (
+            DEFAULT_THRESHOLDS,
+            SaturationReport,
+            _classify_band,
+        )
+
+        score = sum(per) / len(per)
+        band, _ = _classify_band(holdout_score=score, closed_loop_score=None,
+                                 thresholds=dict(DEFAULT_THRESHOLDS))
+        return SaturationReport(band=band, holdout_score=score, holdout_n=len(per),
+                                holdout_per_example=per, thresholds=dict(DEFAULT_THRESHOLDS))
+
+    def test_both_proposer_sites_get_max_growth(self, tmp_path):
+        from evolution.prompts.prompt_proposer import PromptSectionProposer
+
+        calls = []
+
+        class _Recorder(PromptSectionProposer):
+            def __init__(self, *args, **kwargs):
+                calls.append(kwargs.get("max_growth"))
+                super().__init__(*args, **kwargs)
+
+        (tmp_path / "dry").mkdir()
+        (tmp_path / "full").mkdir()
+        with patch(f"{_MOD}.PromptSectionProposer", new=_Recorder):
+            _run_claude_routing(tmp_path / "dry", dry_run=True, max_growth=2.0)
+            _run_claude_routing(tmp_path / "full", max_growth=2.0)
+        assert calls == [2.0, 2.0]
