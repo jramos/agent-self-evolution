@@ -65,7 +65,7 @@ def build_backend(
     task_timeout_seconds: Optional[int],
     baseline_override_file: Optional[Path],
     skills_src: Optional[Path] = None,
-    allowed_tools: Optional[list[str]] = None,
+    tools: Optional[list[str]] = None,
 ) -> PromptBackend:
     """Construct the backend for ``target``. The sole per-target branch site.
 
@@ -75,8 +75,8 @@ def build_backend(
     if target == "hermes":
         if hermes_repo is None:
             raise ValueError("--hermes-repo is required for --target hermes")
-        if skills_src is not None or allowed_tools is not None:
-            raise ValueError("--skills-src/--agent-allowed-tools need --target claude")
+        if skills_src is not None or tools is not None:
+            raise ValueError("--skills-src/--agent-tools need --target claude")
         resolved_repo = Path(hermes_repo).resolve()
         source: PromptSource = HermesPromptSource(resolved_repo)
         timeout = task_timeout_seconds or DEFAULT_TASK_TIMEOUT_SECONDS
@@ -120,7 +120,7 @@ def build_backend(
             append_prompt_file=installer.target_path,
             model=agent_model or "sonnet",
             timeout_seconds=timeout,
-            allowed_tools=allowed_tools,
+            tools=tools,
         )
         deploy_target = Path(claude_md)  # type: ignore[arg-type]  # non-None for claude
 

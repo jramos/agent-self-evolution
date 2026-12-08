@@ -104,19 +104,19 @@ def test_claude_backend_carries_catalog_and_tools(tmp_path):
     cat.mkdir()
     b = build_backend("claude", **_kw(section_name="CONV", claude_md=_claude_md(tmp_path),
                                       output_dir=tmp_path, skills_src=cat,
-                                      allowed_tools=["Skill"]))
+                                      tools=["Skill"]))
     assert b.installer.skills_src == cat
-    assert b.runner.allowed_tools == ["Skill"]
+    assert b.runner.tools == ["Skill"]
 
 
 def test_claude_backend_defaults_unchanged(tmp_path):
     b = build_backend("claude", **_kw(section_name="CONV", claude_md=_claude_md(tmp_path),
                                       output_dir=tmp_path))
     assert b.installer.skills_src is None
-    assert b.runner.allowed_tools == ["Read", "Edit", "Write", "Bash", "Glob", "Grep"]
+    assert b.runner.tools is None
 
 
-@pytest.mark.parametrize("extra", [{"skills_src": Path("/x")}, {"allowed_tools": ["Skill"]}])
+@pytest.mark.parametrize("extra", [{"skills_src": Path("/x")}, {"tools": ["Skill"]}])
 def test_hermes_rejects_catalog_and_tools(tmp_path, extra):
     repo = _hermes_repo(tmp_path)
     with pytest.raises(ValueError, match="--target claude"):

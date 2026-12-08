@@ -695,3 +695,79 @@ class TestRoutingObservation:
         assert data["skill_calls_per_rep"] == [[]]
         assert data["n_abstained"] == 0
         json.dumps(data)
+
+
+class TestSkillRoutingChecks:
+    """Every ClosedLoopValidator caller gets the routing checks before any run."""
+
+    class _Runner:
+        supports_skill_routing = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, ctx):
+            self.calls += 1
+            return AgentRunResult(tool_calls_seq=[], final_text_tail="ok", duration_seconds=0.1)
+
+    class _NoRoutingRunner(_Runner):
+        supports_skill_routing = False
+
+    @staticmethod
+    def _catalog(tmp_path, *names):
+        cat = tmp_path / "cat"
+        for name in names:
+            (cat / name).mkdir(parents=True)
+            (cat / name / "SKILL.md").write_text(f"---\nname: {name}\n---\nbody\n")
+        return cat
+
+    @staticmethod
+    def _suite(tmp_path, acceptable):
+        rows = [
+            {"task_id": "p", "user_message": "m", "expected_action": "skill_select",
+             "acceptable_skills": acceptable},
+            {"task_id": "n", "user_message": "m", "expected_action": "skill_select",
+             "acceptable_skills": []},
+        ]
+        return _write_suite(tmp_path, rows)
+
+    def _validate(self, tmp_path, runner, *, catalog, acceptable):
+        target = tmp_path / "artifact.txt"
+        target.write_text("x")
+        baseline = tmp_path / "b.txt"
+        baseline.write_text("b")
+        evolved = tmp_path / "e.txt"
+        evolved.write_text("e")
+        installer = _StubInstaller(target)
+        installer.skills_src = catalog
+        return ClosedLoopValidator(installer, runner).validate(ValidationInputs(
+            tool_name="t", suite=self._suite(tmp_path, acceptable),
+            baseline_artifact=baseline, evolved_artifact=evolved,
+        ))
+
+    def test_runner_without_skill_routing_rejected(self, tmp_path):
+        runner = self._NoRoutingRunner()
+        with pytest.raises(ValueError, match="skill routing"):
+            self._validate(tmp_path, runner, catalog=self._catalog(tmp_path, "a"),
+                           acceptable=["a"])
+        assert runner.calls == 0
+
+    def test_missing_catalog_rejected_before_any_run(self, tmp_path):
+        runner = self._Runner()
+        with pytest.raises(ValueError, match="skill catalog"):
+            self._validate(tmp_path, runner, catalog=None, acceptable=["a"])
+        assert runner.calls == 0
+
+    def test_acceptable_skill_missing_from_catalog_rejected(self, tmp_path):
+        runner = self._Runner()
+        with pytest.raises(ValueError, match="'b'"):
+            self._validate(tmp_path, runner, catalog=self._catalog(tmp_path, "a"),
+                           acceptable=["b"])
+        assert runner.calls == 0
+
+    def test_valid_routing_suite_runs(self, tmp_path):
+        runner = self._Runner()
+        report = self._validate(tmp_path, runner, catalog=self._catalog(tmp_path, "a"),
+                                acceptable=["a"])
+        assert runner.calls == 4
+        assert report.decision in {"pass", "regression"}

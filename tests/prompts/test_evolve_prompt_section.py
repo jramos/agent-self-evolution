@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import textwrap
+from unittest.mock import MagicMock
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -484,3 +485,60 @@ def test_synth_feedback_generic_membership_task():
     task = Task(task_id="mem", user_message="x", expected_tools=("memory",))
     fb = _synth_feedback(task, "passed 3/4")
     assert "memory" in fb and "objective" in fb
+
+
+def test_rate_limited_agent_aborts_the_run(tmp_path, monkeypatch):
+    import json
+
+    import evolution.prompts.evolve_prompt_section as eps
+    from evolution.prompts.backend import PromptBackend
+    from evolution.validation.agent_runner import AgentRateLimited
+    from evolution.validation.artifact_installer import ClaudeAppendPromptInstaller
+
+    class _LimitedRunner:
+        supports_skill_routing = True
+
+        def run(self, ctx):
+            raise AgentRateLimited("3 consecutive usage-limit/overload stubs")
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    def fake_build_backend(target, **kwargs):
+        return PromptBackend(
+            source=MagicMock(),
+            installer=ClaudeAppendPromptInstaller(workdir=workdir, baseline_text="seed"),
+            runner=_LimitedRunner(),
+            baseline_text="seed",
+            deploy_target=tmp_path / "CLAUDE.md",
+        )
+
+    class _FakeGEPA:
+        """Calls the closed-loop metric once — no LM call, straight to the runner."""
+
+        def __init__(self, *, metric, **kwargs):
+            self.metric = metric
+
+        def compile(self, student, *, trainset, valset):
+            from types import SimpleNamespace
+
+            example = trainset[0]
+            pred = SimpleNamespace(_closed_loop_task_id=example.closed_loop_task_id,
+                                   _candidate_text="seed")
+            self.metric(example, pred)
+
+    monkeypatch.setattr(eps, "build_backend", fake_build_backend)
+    monkeypatch.setattr(eps.dspy, "GEPA", _FakeGEPA)
+    suite = tmp_path / "s.jsonl"
+    suite.write_text(
+        '{"task_id":"a","expected_tools":["Read"],"user_message":"x"}\n'
+        '{"task_id":"b","expected_tools":["Read"],"user_message":"y"}\n'
+    )
+    out = tmp_path / "out"
+    result = eps.evolve_prompt_section("S", None, suite, target="claude",
+                                       claude_md=tmp_path / "CLAUDE.md",
+                                       skip_saturation_check=True, output_dir=out)
+    assert result == {"decision": "aborted", "reason": "agent_rate_limited"}
+    gate = json.loads((out / "gate_decision.json").read_text())
+    assert gate["decision"] == "aborted"
+    assert gate["reason"] == "agent_rate_limited"

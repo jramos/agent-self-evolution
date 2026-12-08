@@ -93,3 +93,30 @@ class TestHelpers:
         run = _run("cl-candidate:using-superpowers", "cl-candidate:a")
         assert first_routed_skill(run, ("using-superpowers",)) == "a"
         assert first_routed_skill(_run(), ()) is None
+
+
+class TestFromStream:
+    def test_stream_json_skill_call_routes(self):
+        import json
+
+        from evolution.validation.claude_runner import _parse_stream_json
+
+        events = [
+            {"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "x"}}]}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "using a skill"},
+                {"type": "tool_use", "name": "Skill",
+                 "input": {"skill": "cl-candidate:using-superpowers"}}]}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Skill",
+                 "input": {"skill": "cl-candidate:a", "args": ""}}]}},
+            {"type": "result", "subtype": "success", "is_error": False, "result": "done",
+             "total_cost_usd": 0.01, "usage": {"input_tokens": 10, "output_tokens": 5}},
+        ]
+        run = _parse_stream_json("\n".join(json.dumps(e) for e in events),
+                                 duration_seconds=1.0)
+        assert skill_calls(run) == ["cl-candidate:using-superpowers", "cl-candidate:a"]
+        assert _score(run, ("a",), ("using-superpowers",)) == (True, False)
+        assert _score(run, (), ("using-superpowers",)) == (False, False)

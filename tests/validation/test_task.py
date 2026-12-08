@@ -477,3 +477,14 @@ class TestSkillSelectRows:
         task = self._load({"task_id": "p", "user_message": "m", "expected_tools": ["Read"]})
         assert task.acceptable_skills is None
         assert task.ignored_skills == ()
+
+
+class TestSkillSelectNames:
+    @pytest.mark.parametrize("field", ["acceptable_skills", "ignored_skills"])
+    def test_prefixed_or_namespaced_name_rejected(self, field):
+        from evolution.validation.task import task_from_dict
+
+        row = {"task_id": "p", "user_message": "m", "expected_action": "skill_select",
+               "acceptable_skills": ["a"], field: ["cl-candidate:b"]}
+        with pytest.raises(ValueError, match="bare skill name"):
+            task_from_dict(row, source="t:1")

@@ -67,3 +67,25 @@ def test_non_routing_feedback_unchanged():
     result = _run_one_task_score(task, runner=_ReadRunner(), layer2_factory=lambda t: None,
                                  layer2_threshold=0.7, reps=1)
     assert result.feedback == "passed 1/1; objective: expected=['Read'], forbidden=[]"
+
+
+def test_abstained_reps_not_listed_in_feedback():
+    class _Runner:
+        def __init__(self):
+            self.runs = [
+                AgentRunResult(tool_calls_seq=["Skill"], final_text_tail="ok",
+                               duration_seconds=0.1,
+                               tool_calls_with_args=[{"name": "Skill",
+                                                      "arguments": {"skill": "cl-candidate:a"}}]),
+                AgentRunResult(tool_calls_seq=[], final_text_tail="", duration_seconds=0.1,
+                               error="stub"),
+                AgentRunResult(tool_calls_seq=[], final_text_tail="ok", duration_seconds=0.1),
+            ]
+
+        def run(self, ctx):
+            return self.runs.pop(0)
+
+    result = _run_one_task_score(_routing_task(("a",)), runner=_Runner(),
+                                 layer2_factory=lambda t: None, layer2_threshold=0.7, reps=3)
+    assert "first skill invoked per run: a, none." in result.feedback
+    assert "passed 1/2 (1 abstained)" in result.feedback

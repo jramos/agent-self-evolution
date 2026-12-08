@@ -100,11 +100,11 @@ def test_skills_src_without_skill_md_is_usage_error(tmp_path):
 
 def test_allowed_tools_empty_item_is_usage_error(tmp_path):
     claude_md, suite = _routing_setup(tmp_path)
-    res = _invoke(tmp_path, claude_md, suite, "--agent-allowed-tools", "Read,,Skill")
+    res = _invoke(tmp_path, claude_md, suite, "--agent-tools", "Read,,Skill")
     assert res.exit_code == 2, res.output
 
 
-@pytest.mark.parametrize("flag", ["--skills-src", "--agent-allowed-tools"])
+@pytest.mark.parametrize("flag", ["--skills-src", "--agent-tools"])
 def test_hermes_target_with_routing_flags_is_usage_error(tmp_path, flag):
     claude_md, suite = _routing_setup(tmp_path)
     value = str(_catalog(tmp_path)) if flag == "--skills-src" else "Skill"
@@ -129,10 +129,10 @@ def test_flags_reach_backend(tmp_path, monkeypatch):
     claude_md, suite = _routing_setup(tmp_path)
     cat = _catalog(tmp_path)
     res = _invoke(tmp_path, claude_md, suite, "--skills-src", str(cat),
-                  "--agent-allowed-tools", "Skill")
+                  "--agent-tools", "Skill")
     assert isinstance(res.exception, _Stop)
     assert seen["skills_src"] == cat
-    assert seen["allowed_tools"] == ["Skill"]
+    assert seen["tools"] == ["Skill"]
 
 
 def test_skill_select_row_without_catalog_fails_before_spend(tmp_path):
@@ -157,5 +157,5 @@ def test_row_catalog_without_skill_md_fails_before_spend(tmp_path):
 def test_routing_suite_with_catalog_dry_runs(tmp_path):
     claude_md, suite = _routing_setup(tmp_path)
     res = _invoke(tmp_path, claude_md, suite, "--skills-src", str(_catalog(tmp_path)),
-                  "--agent-allowed-tools", "Skill")
+                  "--agent-tools", "Skill")
     assert res.exit_code == 0, res.output

@@ -20,8 +20,9 @@ class Task:
     by that dir's absolute path so the task can reference the fixture
     files unambiguously.
 
-    Two verdict mechanisms are supported, depending on what the suite
-    is validating:
+    The verdict mode is chosen by the row's fields (``score_task`` in
+    ``report.py`` lists them in priority order): ``expected_action`` selects
+    ``skill_select`` (skill routing), ``patch`` or ``convention``; otherwise:
 
     - ``expected_tools`` / ``forbidden_tools`` (tool-side): pass iff at
       least one expected tool was invoked AND no forbidden tool was
@@ -263,7 +264,9 @@ def _skill_select_fields(
     """Validate the routing fields; return (acceptable_skills, ignored_skills).
 
     A skill_select row is judged only on which skill the agent invoked first, so
-    any other verdict field in the row would be silently ignored — reject it."""
+    any other verdict-selecting field in the row would be silently ignored —
+    reject it. Names are bare: the scorer strips the catalog prefix from the
+    agent's calls, so a prefixed name here could never match."""
     if expected_action != "skill_select":
         for name in ("acceptable_skills", "ignored_skills"):
             if name in obj:
@@ -283,6 +286,12 @@ def _skill_select_fields(
     if obj["acceptable_skills"] is None:
         raise ValueError(f"{source}: acceptable_skills must be a list of non-blank strings")
     ignored = _string_list(obj, "ignored_skills", source)
+    for name in acceptable + ignored:
+        if ":" in name:
+            raise ValueError(
+                f"{source}: {name!r} must be a bare skill name (the catalog's "
+                "'<plugin>:' prefix is stripped from the agent's calls, not written here)"
+            )
     overlap = sorted(set(acceptable) & set(ignored))
     if overlap:
         raise ValueError(

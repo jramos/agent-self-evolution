@@ -36,7 +36,8 @@ class TaskResult:
     # when the result wasn't produced by the validator's rep loop.
     n_passed: Optional[int] = None
     n_scored: Optional[int] = None
-    # Skill calls (as the agent named them) for each scored rep, in order.
+    # Skill calls (as the agent named them) for each scored rep, in order; and the
+    # abstained-rep count (reps - n_scored), None outside the validator's rep loop.
     skill_calls_per_rep: list[list[str]] = field(default_factory=list)
     n_abstained: Optional[int] = None
 
@@ -466,7 +467,18 @@ def decide(
     ``aggregate_tolerance`` defaults to 0.0 (strict, legacy behavior); when set
     from the A/A noise floor, an aggregate dip smaller than the floor isn't
     scored as a regression.
+
+    A phase with no scored task (every task abstained) decides ``no_evidence``:
+    0 vs 0 would otherwise read as a tie and pass a candidate nothing measured.
     """
+    empty = [
+        name for name, phase in (("baseline", baseline), ("evolved", evolved))
+        if phase.n_passed + phase.n_failed == 0
+    ]
+    if empty:
+        return "no_evidence", [
+            f"{name} phase has no scored task (every task abstained)" for name in empty
+        ]
     reasons: list[str] = []
     aggregate_ok = evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance
     tol_note = (

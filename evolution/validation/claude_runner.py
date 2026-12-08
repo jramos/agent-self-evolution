@@ -26,6 +26,7 @@ executing an unconfined agent — set ``require_sandbox=False`` to override deli
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -51,27 +52,41 @@ from evolution.core.sandbox import (  # noqa: F401 — re-exported at its histor
 )
 from evolution.validation.agent_runner import (
     CANDIDATE_PLUGIN_NAME,
+    AgentRateLimited,
     AgentRunResult,
     TaskRunContext,
 )
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_CLAUDE_TIMEOUT_SECONDS = 300
 _DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Bash", "Glob", "Grep"]
-# Deliberately narrow, anchored shapes: a real answer that merely discusses rate
-# limits or HTTP 429 must still be scored.
+# The whole reply must be one of these one-line shapes, and any trailing text must
+# follow a separator ("· resets 3pm"), so a real answer that opens "If you hit
+# your rate limit, …" or "Rate limit reached means …" is still scored.
+_STUB_TAIL = r"(?:\s*[·∙|,.…:;!-][^\n]{0,80})?"
 _LIMIT_STUB_RE = re.compile(
-    r"\A(?:api error: (?:429|529)\b"
-    r"|.{0,80}\bhit your (?:\w+ )?limit\b"
-    r"|claude ai usage limit reached"
-    r"|overloaded(?:_error)?\s*\Z)",
-    re.IGNORECASE | re.DOTALL,
+    r"\A(?:"
+    r"api error:[^\n]{0,400}"
+    r"|(?:you'?ve|you have) hit your (?:[\w-]+ )?limit" + _STUB_TAIL +
+    r"|(?:[\w-]+ ){0,2}limit reached" + _STUB_TAIL +
+    r"|claude ai usage limit reached" + _STUB_TAIL +
+    r"|credit balance is too low" + _STUB_TAIL +
+    r"|invalid api key" + _STUB_TAIL +
+    r"|overloaded(?:_error)?\.?"
+    r")\s*\Z",
+    re.IGNORECASE,
 )
-# Temp roots the agent (and claude itself) legitimately writes to, beyond the
-# fixture dir + per-run HOME. macOS canonicalizes /tmp and /var/folders under /private.
+# Stubs in a row mean the backend is rate-limited; every further run would abstain.
+_MAX_CONSECUTIVE_STUBS = 3
+_STUB_ERROR_PREFIX = "claude returned a usage-limit/overload stub"
 
 
 class ClaudeCodeAgentRunner:
     """Invoke ``claude -p`` (OS-sandboxed) and parse the resulting stream-json."""
+
+    # The skill_select verdict reads ``Skill`` tool calls, which only this backend emits.
+    supports_skill_routing = True
 
     def __init__(
         self,
@@ -80,10 +95,17 @@ class ClaudeCodeAgentRunner:
         model: str = "sonnet",
         timeout_seconds: int = DEFAULT_CLAUDE_TIMEOUT_SECONDS,
         allowed_tools: Optional[list[str]] = None,
+        tools: Optional[list[str]] = None,
         claude_command: str = "claude",
         cost_ledger: CostLedger = COST_LEDGER,
         require_sandbox: bool = True,
     ) -> None:
+        # ``tools`` limits which built-in tools exist (``--tools``) and pre-approves
+        # them. ``allowed_tools`` is only a permission allowlist, which
+        # --permission-mode bypassPermissions makes moot: every default tool stays
+        # available unless ``tools`` is given.
+        self.tools = list(tools) if tools is not None else None
+        self._consecutive_stubs = 0
         # The installer owns ``append_prompt_file``; ``claude`` reads it via
         # --append-system-prompt-file each run, so re-installing a new candidate
         # is picked up without reconstructing the runner. Resolve to absolute:
@@ -112,9 +134,9 @@ class ClaudeCodeAgentRunner:
             }
             # Candidate skill delivery: a fresh-HOME `claude -p` does NOT discover
             # personal ~/.claude/skills; skills are delivered as a plugin via
-            # --plugin-dir (verified). Wrap the installer's skills_src dir in a
+            # --plugin-dir (verified). Wrap ctx.skills_src in a
             # minimal plugin and enable the Skill tool so the agent can invoke it.
-            allowed_tools = list(self.allowed_tools)
+            allowed_tools = list(self.tools if self.tools is not None else self.allowed_tools)
             plugin_dir = self._stage_skill_plugin(home, ctx.skills_src)
             if plugin_dir is not None and "Skill" not in allowed_tools:
                 allowed_tools.append("Skill")
@@ -128,6 +150,8 @@ class ClaudeCodeAgentRunner:
                 "--add-dir", str(ctx.fixture_dir),
                 "--allowedTools", ",".join(allowed_tools),
             ]
+            if self.tools is not None:
+                claude_argv += ["--tools", ",".join(allowed_tools)]
             if plugin_dir is not None:
                 claude_argv += ["--plugin-dir", str(plugin_dir)]
             if self.append_prompt_file is not None:
@@ -168,11 +192,25 @@ class ClaudeCodeAgentRunner:
         state = self.cost_ledger.get_abort_state()
         if state is not None:
             raise CostCeilingExceeded(*state)
+        self._track_stubs(result)
         return result
 
+    def _track_stubs(self, result: AgentRunResult) -> None:
+        if not (result.error or "").startswith(_STUB_ERROR_PREFIX):
+            self._consecutive_stubs = 0
+            return
+        self._consecutive_stubs += 1
+        logger.warning("claude -p abstained on a stub reply: %s", result.error)
+        if self._consecutive_stubs >= _MAX_CONSECUTIVE_STUBS:
+            raise AgentRateLimited(
+                f"{self._consecutive_stubs} consecutive usage-limit/overload stub replies; "
+                "the backend is rate-limited, so further runs would only abstain"
+            )
+
     def _stage_skill_plugin(self, home: Path, skills_src: Optional[Path]) -> Optional[Path]:
-        """Wrap the installer's ``skills/`` dir as a Claude Code plugin so a
-        fresh-HOME ``claude -p`` discovers the candidate skill via --plugin-dir.
+        """Wrap a skill dir (a candidate skill or a multi-skill routing catalog)
+        as a Claude Code plugin so a fresh-HOME ``claude -p`` discovers its skills
+        via --plugin-dir.
 
         Returns the plugin dir (under HOME, a sandbox write-root), or None when
         no skill is being tested. The personal ``~/.claude/skills`` path is NOT
@@ -188,7 +226,7 @@ class ClaudeCodeAgentRunner:
             json.dumps(
                 {
                     "name": CANDIDATE_PLUGIN_NAME,
-                    "description": "Closed-loop candidate skill under evaluation.",
+                    "description": "Skills staged for closed-loop evaluation.",
                     "version": "0.0.1",
                 }
             )
@@ -308,7 +346,7 @@ def _parse_stream_json(
     # A usage-limit or overload reply is a normal-looking result with no tool calls;
     # scored as-is it fails every positive and passes every negative routing task.
     if err is None and not tool_calls_seq and _LIMIT_STUB_RE.search(final_text.strip()):
-        err = f"claude returned a usage-limit/overload stub: {final_text.strip()[:120]}"
+        err = f"{_STUB_ERROR_PREFIX}: {final_text.strip()[:120]}"
 
     if cost is not None and cost > 0:
         agent_cost, source = cost, "actual"

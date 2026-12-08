@@ -663,3 +663,35 @@ class TestValidationReportJson:
         assert loaded["evolved"]["pass_rate"] == 1.0
         assert loaded["delta"]["n_wins"] == 1
         assert loaded["delta"]["n_losses"] == 0
+
+
+class TestNoEvidence:
+    """A phase with no scored task carries no evidence; the gate must not pass it."""
+
+    @staticmethod
+    def _all_abstained(n: int = 3):
+        return summarize_phase([_tr(f"t{i}", passed=False, abstained=True) for i in range(n)])
+
+    @staticmethod
+    def _scored(passes: int, n: int = 3):
+        return summarize_phase([_tr(f"t{i}", passed=(i < passes)) for i in range(n)])
+
+    def test_all_abstained_baseline_is_no_evidence(self):
+        b, e = self._all_abstained(), self._scored(2)
+        decision, reasons = decide(b, e, compute_win_loss(b, e))
+        assert decision == "no_evidence"
+        assert any("baseline" in r for r in reasons)
+
+    def test_all_abstained_evolved_is_no_evidence(self):
+        b, e = self._scored(2), self._all_abstained()
+        decision, reasons = decide(b, e, compute_win_loss(b, e))
+        assert decision == "no_evidence"
+        assert any("evolved" in r for r in reasons)
+
+    def test_both_abstained_is_no_evidence(self):
+        b, e = self._all_abstained(), self._all_abstained()
+        assert decide(b, e, compute_win_loss(b, e))[0] == "no_evidence"
+
+    def test_scored_phases_unchanged(self):
+        b, e = self._scored(2), self._scored(2)
+        assert decide(b, e, compute_win_loss(b, e))[0] == "pass"
