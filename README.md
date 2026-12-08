@@ -64,7 +64,7 @@ uv run python -m evolution.prompts.evolve_prompt_section \
     --tasks evolution/validation/suites/skill_routing.jsonl \
     --skills-src evolution/validation/suites/skill_routing_catalog \
     --agent-model sonnet --fitness-reps 3 --gate-reps 5 --max-growth 2.0 \
-    --saturation-ceiling 0.85
+    --saturation-ceiling 0.85 --max-cost-usd 200
 ```
 
 Full usage guide for every target (tools, prompts, session-history evals, tuning, shipping) → **[docs/usage.md](docs/usage.md)** · all CLI flags → **[docs/interfaces.md](docs/interfaces.md)** · or run `--help` on any command.

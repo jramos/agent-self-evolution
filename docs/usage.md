@@ -102,7 +102,7 @@ uv run python -m evolution.prompts.evolve_prompt_section \
     --tasks evolution/validation/suites/skill_routing.jsonl \
     --skills-src evolution/validation/suites/skill_routing_catalog \
     --agent-model sonnet --fitness-reps 3 --gate-reps 5 --max-growth 2.0 \
-    --saturation-ceiling 0.85
+    --saturation-ceiling 0.85 --max-cost-usd 200
 ```
 
 `--saturation-ceiling` stops the run before GEPA if the baseline already scores 0.85 or more on the holdout; the `routing` block in `gate_decision.json` carries the paired accuracy and false-trigger intervals. During evolution the candidate is injected via `--append-system-prompt` inside an OS sandbox (filesystem confined to the task fixture), so your real `CLAUDE.md` is touched only by `--apply`.

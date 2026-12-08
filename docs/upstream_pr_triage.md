@@ -1099,7 +1099,11 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   Holdout labels: 112 drafts frozen before labelling; author, blind Opus and blind Codex exact-set agreement on
   107/112 (disagreements: two two-skill bug rows, three creative negatives sent to `brainstorming`); 5 agreed rows
   dropped as near-duplicates of probe rows (three were near-identical — same-model priors, caught by the check),
-  replaced by the next agreed rows in draft order.
+  replaced by the next agreed rows in draft order. Review fixes: a pre-flight that scored fewer reps than expected
+  (`dspy.Evaluate` scores a raising task 0.0 silently) is invalid, and with the ceiling an invalid pre-flight
+  stops the run; the ceiling can't be combined with `--skip-saturation-check`; a pinned suite's holdout is no
+  longer GEPA's valset (selection on it would bias the gate's measurement); row-level catalogs are hashed too;
+  the tree hash follows symlinked skill dirs; a class with no paired task is invalid.
 
 ## Action items (open)
 
