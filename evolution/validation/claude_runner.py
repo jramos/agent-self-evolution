@@ -48,7 +48,11 @@ from evolution.core.sandbox import (  # noqa: F401 — re-exported at its histor
     sandbox_available,
     wrap_argv,
 )
-from evolution.validation.agent_runner import AgentRunResult, TaskRunContext
+from evolution.validation.agent_runner import (
+    CANDIDATE_PLUGIN_NAME,
+    AgentRunResult,
+    TaskRunContext,
+)
 
 DEFAULT_CLAUDE_TIMEOUT_SECONDS = 300
 _DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Bash", "Glob", "Grep"]
@@ -173,7 +177,7 @@ class ClaudeCodeAgentRunner:
         (plugin_dir / ".claude-plugin" / "plugin.json").write_text(
             json.dumps(
                 {
-                    "name": "cl-candidate",
+                    "name": CANDIDATE_PLUGIN_NAME,
                     "description": "Closed-loop candidate skill under evaluation.",
                     "version": "0.0.1",
                 }

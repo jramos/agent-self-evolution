@@ -287,6 +287,8 @@ def _run_one_task_score(
                 required_cmd_substr=task.required_cmd_substr,
                 forbidden_cmd_substr=task.forbidden_cmd_substr,
                 command_tool=task.command_tool,
+                acceptable_skills=task.acceptable_skills,
+                ignored_skills=task.ignored_skills,
             )
             if abstained:
                 n_abstain += 1

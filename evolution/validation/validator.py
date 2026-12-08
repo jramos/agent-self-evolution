@@ -36,6 +36,7 @@ from evolution.validation.report import (
     compute_win_loss,
     decide,
     score_task,
+    skill_calls,
     summarize_phase,
 )
 from evolution.validation.task import Task, TaskSuite
@@ -250,6 +251,7 @@ class ClosedLoopValidator:
         n_pass = 0
         n_abstain = 0
         last_run = None
+        skill_calls_per_rep: list[list[str]] = []
         for _ in range(self.reps):
             with tempfile.TemporaryDirectory(prefix="cl_fixture_") as fixture_tmp:
                 fixture_dir = Path(fixture_tmp)
@@ -274,11 +276,15 @@ class ClosedLoopValidator:
                     required_cmd_substr=task.required_cmd_substr,
                     forbidden_cmd_substr=task.forbidden_cmd_substr,
                     command_tool=task.command_tool,
+                    acceptable_skills=task.acceptable_skills,
+                    ignored_skills=task.ignored_skills,
                 )
             last_run = run
             if abstained:
                 n_abstain += 1
-            elif passed:
+                continue
+            skill_calls_per_rep.append(skill_calls(run))
+            if passed:
                 n_pass += 1
 
         n_scored = self.reps - n_abstain
@@ -296,6 +302,8 @@ class ClosedLoopValidator:
             error=last_run.error,
             n_passed=n_pass,
             n_scored=n_scored,
+            skill_calls_per_rep=skill_calls_per_rep,
+            n_abstained=n_abstain,
         )
 
 

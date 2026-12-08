@@ -627,3 +627,71 @@ class TestNoiseAwareTolerances:
         v = self._validator(tmp_path, noise_aware=True, noise_tolerance_multiplier=2.0)
         per_task, aggregate = v._resolve_noise_tolerances(self._suite(tmp_path))
         assert per_task == {"a": pytest.approx(0.4)} and aggregate == pytest.approx(0.4)
+
+
+class TestRoutingObservation:
+    class _SequenceRunner:
+        """Returns one scripted run per call, in order."""
+
+        def __init__(self, runs):
+            self.runs = list(runs)
+
+        def run(self, ctx):
+            return self.runs.pop(0)
+
+    @staticmethod
+    def _skill_run(name=None, error=None):
+        calls = [] if name is None else [{"name": "Skill", "arguments": {"skill": name}}]
+        return AgentRunResult(
+            tool_calls_seq=[c["name"] for c in calls], final_text_tail="ok",
+            duration_seconds=0.1, error=error, tool_calls_with_args=calls,
+        )
+
+    def _validator(self, tmp_path, runs, reps):
+        installer = _StubInstaller(tmp_path / "artifact.txt")
+        return ClosedLoopValidator(installer, self._SequenceRunner(runs), reps=reps)
+
+    def test_skill_calls_per_rep_records_scored_reps(self, tmp_path):
+        from evolution.validation.task import Task
+
+        task = Task(task_id="t", user_message="m", expected_action="skill_select",
+                    acceptable_skills=("a",))
+        runs = [
+            self._skill_run("cl-candidate:a"),
+            self._skill_run(error="timed out"),
+            self._skill_run("cl-candidate:b"),
+        ]
+        result = self._validator(tmp_path, runs, reps=3)._run_one_task(task)
+        assert result.skill_calls_per_rep == [["cl-candidate:a"], ["cl-candidate:b"]]
+        assert result.n_abstained == 1
+        assert result.n_passed == 1
+        assert result.n_scored == 2
+
+    def test_non_routing_task_still_records_calls(self, tmp_path):
+        from evolution.validation.task import Task
+
+        task = Task(task_id="t", user_message="m", expected_tools=("Read",))
+        runs = [self._skill_run(), self._skill_run()]
+        result = self._validator(tmp_path, runs, reps=2)._run_one_task(task)
+        assert result.skill_calls_per_rep == [[], []]
+        assert result.n_abstained == 0
+
+    def test_report_json_is_additive(self, tmp_path):
+        from dataclasses import asdict
+
+        from evolution.validation.task import Task
+
+        task = Task(task_id="t", user_message="m", expected_tools=("Read",))
+        result = self._validator(tmp_path, [self._skill_run()], reps=1)._run_one_task(task)
+        data = asdict(result)
+        assert {k: data[k] for k in (
+            "task_id", "passed", "abstained", "tool_calls_seq", "duration_seconds",
+            "model_name", "error", "pass_rate", "n_passed", "n_scored",
+        )} == {
+            "task_id": "t", "passed": False, "abstained": False, "tool_calls_seq": [],
+            "duration_seconds": 0.1, "model_name": None, "error": None, "pass_rate": 0.0,
+            "n_passed": 0, "n_scored": 1,
+        }
+        assert data["skill_calls_per_rep"] == [[]]
+        assert data["n_abstained"] == 0
+        json.dumps(data)

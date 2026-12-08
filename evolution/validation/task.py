@@ -54,6 +54,8 @@ class Task:
     required_cmd_substr: tuple[str, ...] = ()
     forbidden_cmd_substr: tuple[str, ...] = ()
     command_tool: str = "Bash"
+    acceptable_skills: Optional[tuple[str, ...]] = None
+    ignored_skills: tuple[str, ...] = ()
 
     def render_message(self, fixture_dir: Path) -> str:
         """Substitute ``{fixture_dir}`` in the message with the resolved path.
@@ -228,6 +230,7 @@ def task_from_dict(obj: object, *, source: str) -> Task:
             f"{source}: a convention task must declare a non-empty "
             f"'required_cmd_substr' (else the verdict always fails)."
         )
+    acceptable_skills, ignored_skills = _skill_select_fields(obj, expected_action, source)
     return Task(
         task_id=obj["task_id"],
         user_message=obj["user_message"],
@@ -243,4 +246,46 @@ def task_from_dict(obj: object, *, source: str) -> Task:
         required_cmd_substr=required_cmd_substr,
         forbidden_cmd_substr=forbidden_cmd_substr,
         command_tool=command_tool,
+        acceptable_skills=acceptable_skills,
+        ignored_skills=ignored_skills,
     )
+
+
+_OTHER_VERDICT_FIELDS = (
+    "expected_tools", "forbidden_tools", "test_command", "required_cmd_substr",
+    "forbidden_cmd_substr", "stale_token", "target_skill", "expected_save_content",
+)
+
+
+def _skill_select_fields(
+    obj: dict, expected_action: Optional[str], source: str
+) -> tuple[Optional[tuple[str, ...]], tuple[str, ...]]:
+    """Validate the routing fields; return (acceptable_skills, ignored_skills).
+
+    A skill_select row is judged only on which skill the agent invoked first, so
+    any other verdict field in the row would be silently ignored — reject it."""
+    if expected_action != "skill_select":
+        for name in ("acceptable_skills", "ignored_skills"):
+            if name in obj:
+                raise ValueError(
+                    f"{source}: {name} is only valid with expected_action 'skill_select'"
+                )
+        return None, ()
+    if "acceptable_skills" not in obj:
+        raise ValueError(
+            f"{source}: a skill_select task must declare 'acceptable_skills' "
+            "(an empty list means no skill should be invoked)"
+        )
+    for name in _OTHER_VERDICT_FIELDS:
+        if name in obj:
+            raise ValueError(f"{source}: a skill_select task must not set {name}")
+    acceptable = _string_list(obj, "acceptable_skills", source)
+    if obj["acceptable_skills"] is None:
+        raise ValueError(f"{source}: acceptable_skills must be a list of non-blank strings")
+    ignored = _string_list(obj, "ignored_skills", source)
+    overlap = sorted(set(acceptable) & set(ignored))
+    if overlap:
+        raise ValueError(
+            f"{source}: {overlap} appear in both acceptable_skills and ignored_skills"
+        )
+    return acceptable, ignored

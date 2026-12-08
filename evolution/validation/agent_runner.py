@@ -14,6 +14,10 @@ from typing import Literal, Optional, Protocol, TypedDict
 
 AgentCostSource = Literal["actual", "computed", "estimated", "uncaptured"]
 
+# Plugin name a runner stages a task's skill catalog under; the agent then
+# invokes those skills as ``<name>:<skill>``.
+CANDIDATE_PLUGIN_NAME = "cl-candidate"
+
 
 class AgentTokens(TypedDict, total=False):
     input_tokens: int
