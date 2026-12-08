@@ -160,3 +160,135 @@ class TestValidity:
         v = routing_summary(tasks, report)["validity"]
         assert v == {"valid": True, "reasons": [], "max_abstention_rate": 0.05,
                      "max_unpaired_fraction": 0.10}
+
+
+class TestValidityEdges:
+    def test_exactly_at_thresholds_is_valid(self):
+        tasks = [_pos(f"p{i}") for i in range(40)]
+        base = [_tr(f"p{i}", passed=5, scored=5) for i in range(36)]
+        base += [_tr(f"p{i}", passed=0, scored=0, abstained=5) for i in range(36, 38)]
+        base += [_tr(f"p{i}", passed=5, scored=5) for i in range(38, 40)]
+        evo = [_tr(f"p{i}", passed=5, scored=5) for i in range(36)]
+        evo += [_tr(f"p{i}", passed=5, scored=5) for i in range(36, 38)]
+        evo += [_tr(f"p{i}", passed=0, scored=0, abstained=5) for i in range(38, 40)]
+        s = routing_summary(tasks + [_neg("n1")], _report(
+            base + [_tr("n1", passed=5, scored=5)], evo + [_tr("n1", passed=5, scored=5)]))
+        assert s["arms"]["baseline"]["positive"]["abstention_rate"] == pytest.approx(0.05)
+        assert s["deltas"]["positive"]["dropped_one_arm"] == 4
+        assert s["validity"]["valid"] is True, s["validity"]["reasons"]
+
+    def test_just_over_thresholds_is_invalid(self):
+        tasks = [_pos(f"p{i}") for i in range(40)]
+        base = [_tr(f"p{i}", passed=5, scored=5) for i in range(35)]
+        base += [_tr(f"p{i}", passed=0, scored=0, abstained=5) for i in range(35, 40)]
+        evo = [_tr(f"p{i}", passed=5, scored=5) for i in range(40)]
+        s = routing_summary(tasks + [_neg("n1")], _report(
+            base + [_tr("n1", passed=5, scored=5)], evo + [_tr("n1", passed=5, scored=5)]))
+        reasons = " ".join(s["validity"]["reasons"])
+        assert s["validity"]["valid"] is False
+        assert "abstention" in reasons and "unpaired" in reasons
+
+    def test_both_arm_drops_count_toward_unpaired(self):
+        tasks = [_neg(f"n{i}") for i in range(5)] + [_pos("p1")]
+        res = [_tr(f"n{i}", passed=5, scored=5) for i in range(4)]
+        res_b = res + [_tr("n4", passed=0, scored=0, abstained=1), _tr("p1", passed=5, scored=5)]
+        res_e = res + [_tr("n4", passed=0, scored=0, abstained=1), _tr("p1", passed=5, scored=5)]
+        s = routing_summary(tasks, _report(res_b, res_e))
+        assert s["deltas"]["negative"]["dropped_both_arms"] == 1
+        assert s["validity"]["valid"] is False
+
+    def test_empty_class_is_invalid(self):
+        s = routing_summary([_pos("p1")], _report([_tr("p1", passed=5, scored=5)],
+                                                   [_tr("p1", passed=5, scored=5)]))
+        assert s["validity"]["valid"] is False
+        assert any("negative" in r and "no paired" in r for r in s["validity"]["reasons"])
+
+    def test_delta_uses_pass_rate_over_scored_reps(self):
+        s = routing_summary([_pos("p1"), _neg("n1")], _report(
+            [_tr("p1", passed=4, scored=4, abstained=1), _tr("n1", passed=5, scored=5)],
+            [_tr("p1", passed=4, scored=5), _tr("n1", passed=5, scored=5)]))
+        assert s["deltas"]["positive"]["mean"] == pytest.approx(-0.2)
+
+    def test_task_absent_from_one_arm_report_is_dropped(self):
+        tasks = [_pos("p1"), _pos("p2"), _neg("n1")]
+        s = routing_summary(tasks, _report(
+            [_tr("p1", passed=5, scored=5), _tr("p2", passed=5, scored=5),
+             _tr("n1", passed=5, scored=5)],
+            [_tr("p1", passed=5, scored=5), _tr("n1", passed=5, scored=5)]))
+        assert s["deltas"]["positive"]["dropped_one_arm"] == 1
+        assert s["arms"]["evolved"]["positive"]["per_task"]["p2"] is None
+        assert s["arms"]["evolved"]["positive"]["attempted_reps"] == 5
+
+    def test_mixed_holdout_counts_only_skill_select(self):
+        other = Task(task_id="o1", user_message="m", expected_tools=("Read",))
+        tasks = [_pos("p1"), _neg("n1"), other]
+        res = [_tr("p1", passed=5, scored=5), _tr("n1", passed=5, scored=5),
+               _tr("o1", passed=0, scored=5)]
+        s = routing_summary(tasks, _report(res, res))
+        assert s["arms"]["baseline"]["negative"]["tasks"] == 1
+        assert "o1" not in s["arms"]["baseline"]["negative"]["per_task"]
+
+
+def test_routing_summary_from_real_validator(tmp_path):
+    from evolution.validation.agent_runner import AgentRunResult
+    from evolution.validation.validator import ClosedLoopValidator
+
+    class _Installer:
+        def __init__(self, target):
+            self.target_path = target
+
+        def install(self, src):
+            self.target_path.write_bytes(src.read_bytes())
+            import hashlib
+            return hashlib.sha256(self.target_path.read_bytes()).hexdigest()
+
+        def verify_backup(self, backup_path):
+            pass
+
+    class _Runner:
+        supports_skill_routing = True
+
+        def __init__(self):
+            self.n = 0
+
+        def run(self, ctx):
+            self.n += 1
+            if self.n == 2:
+                return AgentRunResult(tool_calls_seq=[], final_text_tail="", duration_seconds=0,
+                                      error="timed out")
+            calls = [{"name": "Skill", "arguments": {"skill": "cl-candidate:a"}},
+                     {"name": "Skill", "arguments": {"skill": "init"}},
+                     {"name": "Skill", "arguments": {"skill": 7}}]
+            return AgentRunResult(tool_calls_seq=["Skill"] * 3, final_text_tail="ok",
+                                  duration_seconds=0, tool_calls_with_args=calls)
+
+    target = tmp_path / "artifact.txt"
+    target.write_text("x")
+    b, e = tmp_path / "b.txt", tmp_path / "e.txt"
+    b.write_text("b")
+    e.write_text("e")
+    task = _pos("p1")
+    validator = ClosedLoopValidator(_Installer(target), _Runner(), reps=2)
+    validator.installer.skills_src = None
+    report = validator.validate(__import__("evolution.validation.validator", fromlist=["x"])
+                                .ValidationInputs(tool_name="t", suite=_suite_of(tmp_path, task),
+                                                  baseline_artifact=b, evolved_artifact=e))
+    s = routing_summary([task], report)
+    arm = s["arms"]["baseline"]["positive"]
+    assert (arm["attempted_reps"], arm["scored_reps"], arm["abstained_reps"]) == (2, 1, 1)
+    assert arm["builtin_calls"] == 1
+
+
+def _suite_of(tmp_path, task):
+    import json
+
+    from evolution.validation.task import TaskSuite
+
+    catalog = tmp_path / "cat"
+    (catalog / "a").mkdir(parents=True)
+    (catalog / "a" / "SKILL.md").write_text("---\nname: a\n---\nb\n")
+    p = tmp_path / "s.jsonl"
+    p.write_text(json.dumps({"task_id": task.task_id, "user_message": "m",
+                             "expected_action": "skill_select", "acceptable_skills": ["a"],
+                             "skills_src": "cat"}) + "\n")
+    return TaskSuite.from_jsonl(p)

@@ -132,3 +132,23 @@ def test_holdout_positives_cover_unused_skills():
     unused = (FULLSTACK | SUPERPOWERS) - targeted - {"using-superpowers"}
     covered = {s for t in holdout for s in t.acceptable_skills or ()}
     assert unused <= covered
+
+
+def test_real_routing_suite_dry_runs(tmp_path):
+    from click.testing import CliRunner
+
+    from evolution.prompts.evolve_prompt_section import main
+
+    out = tmp_path / "out"
+    res = CliRunner().invoke(main, [
+        "--target", "claude", "--section", "SKILL_USE_POLICY",
+        "--claude-md", str(tmp_path / "CLAUDE.md"), "--baseline-override-file", str(POLICY),
+        "--tasks", str(SUITE), "--skills-src", str(CATALOG), "--saturation-ceiling", "0.85",
+        "--max-growth", "2.0", "--dry-run", "--output-dir", str(out),
+    ])
+    assert res.exit_code == 0, res.output
+    ri = json.loads((out / "gate_decision.json").read_text())["run_inputs"]
+    assert (ri["split"], ri["n_train"], ri["n_holdout"], ri["valset"]) == ("pinned", 56, 80, "train")
+    assert ri["baseline_sha256"] == POLICY_SHA256
+    manifest = json.loads((CATALOG / "manifest.json").read_text())
+    assert ri["skills_src_tree_sha256"] == manifest["tree_sha256"]

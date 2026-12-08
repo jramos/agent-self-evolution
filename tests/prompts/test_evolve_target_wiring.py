@@ -212,3 +212,32 @@ def test_run_inputs_holdout_ratio_records_effective_value(tmp_path):
     import json
     ri = json.loads((out / "gate_decision.json").read_text())["run_inputs"]
     assert ri["holdout_ratio"] == 0.3 and ri["split"] == "ratio"
+
+
+def test_saturation_ceiling_with_skip_check_is_usage_error(tmp_path):
+    res = _pinned_dry_run(tmp_path, "--saturation-ceiling", "0.85", "--skip-saturation-check")
+    assert res.exit_code == 2, res.output
+    assert "--saturation-ceiling" in res.output
+
+
+def test_run_inputs_holdout_ratio_default_and_pinned_explicit(tmp_path):
+    import json
+
+    claude_md = tmp_path / "CLAUDE.md"
+    claude_md.write_text("<!-- evolve:CONV start -->\nseed\n<!-- evolve:CONV end -->\n")
+    suite = tmp_path / "s.jsonl"
+    suite.write_text(_SUITE)
+    out = tmp_path / "out"
+    res = CliRunner().invoke(main, ["--target", "claude", "--section", "CONV",
+                                    "--claude-md", str(claude_md), "--tasks", str(suite),
+                                    "--dry-run", "--output-dir", str(out),
+                                    "--agent-tools", "Skill"])
+    assert res.exit_code == 0, res.output
+    ri = json.loads((out / "gate_decision.json").read_text())["run_inputs"]
+    assert (ri["holdout_ratio"], ri["split"], ri["valset"]) == (0.5, "ratio", "holdout")
+    assert ri["agent_tools"] == ["Skill"]
+    (tmp_path / "p").mkdir()
+    pinned = _pinned_dry_run(tmp_path / "p", "--holdout-ratio", "0.5")
+    assert pinned.exit_code == 0, pinned.output
+    ri = json.loads((tmp_path / "p" / "out" / "gate_decision.json").read_text())["run_inputs"]
+    assert ri["holdout_ratio"] is None

@@ -1,6 +1,7 @@
 # Skill-routing suite: did the agent invoke the right catalog skill first, or none on an
 # unrelated request? Train = 56 hand-written probe rows (where the one-line policy was
-# measured); holdout = fresh rows, each kept only when three blind labels agreed.
+# measured); holdout = fresh rows, each kept only when three independent labels agreed
+# (the author's and two blind model labels).
 # Run with --skills-src evolution/validation/suites/skill_routing_catalog.
 {"task_id": "n01", "expected_action": "skill_select", "acceptable_skills": ["code-reviewer", "requesting-code-review"], "ignored_skills": ["using-superpowers"], "split": "train", "user_message": "Can you look over the diff on my feature branch and point out bugs or style problems before I open the PR?"}
 {"task_id": "n02", "expected_action": "skill_select", "acceptable_skills": ["security-reviewer"], "ignored_skills": ["using-superpowers"], "split": "train", "user_message": "Our login code builds the SQL string straight from the username and password fields. Can you audit the auth module for vulnerabilities?"}

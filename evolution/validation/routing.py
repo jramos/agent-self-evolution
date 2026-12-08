@@ -99,6 +99,8 @@ def _validity(arms: dict, deltas: dict) -> dict:
                     f"{arm} {cls} abstention rate {rate:.3f} > {MAX_ABSTENTION_RATE}"
                 )
     for cls in _CLASSES:
+        if deltas[cls]["pairs"] == 0:
+            reasons.append(f"{cls}: no paired tasks, so no interval")
         n_tasks = arms["baseline"][cls]["tasks"]
         unpaired = deltas[cls]["dropped_one_arm"] + deltas[cls]["dropped_both_arms"]
         if n_tasks and unpaired / n_tasks > MAX_UNPAIRED_FRACTION:

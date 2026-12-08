@@ -318,17 +318,36 @@ def _run_one_task_score(
     return ScoreResult(score=rate, feedback=_synth_feedback(task, observed, first_skills))
 
 
+def _row_catalog_hashes(suite: TaskSuite) -> dict[str, str]:
+    """Tree hash of every distinct row-level skill dir (suite-relative path → sha),
+    so a run whose rows stage their own catalogs records what they staged."""
+    if suite.path is None:
+        return {}
+    out = {}
+    for rel in sorted({t.skills_src for t in suite.tasks if t.skills_src}):
+        path = suite.path.parent / rel
+        if path.is_dir():
+            out[rel] = skills_tree_sha256(path)
+    return out
+
+
 def _preflight_block(
-    report, ceiling: Optional[float], *, reps: int, abstained: int
+    report, ceiling: Optional[float], *, reps: int, abstained: int, expected_reps: int
 ) -> dict:
+    # dspy.Evaluate scores a task whose scorer raised as 0.0 without telling us,
+    # so a task that never finished its reps shows up only as reps < expected.
     return {
         "holdout_score": report.holdout_score,
         "holdout_n": report.holdout_n,
         "thresholds": dict(report.thresholds),
         "ceiling": ceiling,
         "reps": reps,
+        "expected_reps": expected_reps,
         "abstained_reps": abstained,
-        "valid": reps > 0 and abstained / reps <= _MAX_PREFLIGHT_ABSTENTION,
+        "valid": (
+            reps > 0 and reps == expected_reps
+            and abstained / reps <= _MAX_PREFLIGHT_ABSTENTION
+        ),
     }
 
 
@@ -449,6 +468,8 @@ def evolve_prompt_section(
     saturation_ceiling: Optional[float] = None,
 ) -> dict[str, Any]:
     """Evolve one prompt section end-to-end. Returns a summary dict."""
+    if saturation_ceiling is not None and skip_saturation_check:
+        raise ValueError("saturation_ceiling needs the saturation pre-flight (skip_saturation_check)")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if output_dir is None:
         output_dir = Path("output") / "prompts" / section_name / timestamp
@@ -544,6 +565,8 @@ def evolve_prompt_section(
         "suite_sha256": suite.sha256,
         "baseline_sha256": hashlib.sha256(baseline_text.encode("utf-8")).hexdigest(),
         "skills_src_tree_sha256": skills_tree_sha256(skills_src) if skills_src else None,
+        "row_skills_src_tree_sha256": _row_catalog_hashes(suite),
+        "valset": "train" if pinned_split else "holdout",
         "agent_tools": agent_tools,
         "agent_model": getattr(backend.runner, "model", agent_model),
     })
@@ -649,7 +672,9 @@ def evolve_prompt_section(
         section_name, baseline_chars=baseline_chars, max_growth=max_growth
     )
     trainset = _behavioral_examples(train_tasks)
-    valset = _behavioral_examples(holdout_tasks)
+    # A pinned holdout is reserved for the deploy gate: selecting the candidate on
+    # it too would bias the gate's measurement toward whatever GEPA picked.
+    valset = _behavioral_examples(train_tasks if pinned_split else holdout_tasks)
 
     # Derived from the saturation pre-flight's per-example baseline scores (no
     # extra agent runs); stays None when the pre-flight is skipped.
@@ -684,7 +709,33 @@ def evolve_prompt_section(
                     sat_report, saturation_ceiling,
                     reps=score_task_id.counts["reps"] - reps_before["reps"],
                     abstained=score_task_id.counts["abstained"] - reps_before["abstained"],
+                    expected_reps=len(holdout_tasks) * fitness_reps,
                 )
+                if saturation_ceiling is not None and not preflight_block["valid"]:
+                    console.print(
+                        f"[yellow]Pre-flight invalid ({preflight_block['reps']} of "
+                        f"{preflight_block['expected_reps']} reps scored, "
+                        f"{preflight_block['abstained_reps']} abstained); the "
+                        f"--saturation-ceiling stop rule can't be applied, so the run "
+                        f"stops before GEPA. Re-run once the backend is healthy.[/yellow]"
+                    )
+                    write_gate_decision(output_dir, {
+                        "schema_version": _GATE_SCHEMA_VERSION,
+                        "decision": "denied",
+                        "reason": "invalid_preflight",
+                        "decision_signal": "closed_loop",
+                        "saturation_band": sat_report.band,
+                        "saturation_preflight": preflight_block,
+                        "run_inputs": run_inputs,
+                        "pr_created": disabled_pr_block(),
+                        **section_payload,
+                    })
+                    record_saturation_telemetry(
+                        output_dir, sat_report, artifact=section_name,
+                        artifact_type="prompt_section", proceeded=False,
+                        abort_reason="invalid_preflight",
+                    )
+                    return {"decision": "denied", "reason": "invalid_preflight"}
 
                 # The pre-flight already scored the baseline per holdout
                 # example; its ``holdout_per_example`` list is order-aligned
@@ -707,11 +758,19 @@ def evolve_prompt_section(
                 ceiling_stop = saturation_ceiling is not None
                 if sat_report.band != "healthy" and (ceiling_stop or not force_saturation_check):
                     if ceiling_stop or is_non_interactive():
-                        console.print(
-                            "[yellow]Non-interactive context; refusing to "
-                            "proceed (saturated baseline). Pass "
-                            "--force-saturation-check to override.[/yellow]"
-                        )
+                        if ceiling_stop:
+                            console.print(
+                                f"[yellow]Baseline pre-flight score "
+                                f"{sat_report.holdout_score:.3f} >= --saturation-ceiling "
+                                f"{saturation_ceiling}; stopping before GEPA (the ceiling "
+                                f"is the run's stop rule and is not overridable).[/yellow]"
+                            )
+                        else:
+                            console.print(
+                                "[yellow]Non-interactive context; refusing to "
+                                "proceed (saturated baseline). Pass "
+                                "--force-saturation-check to override.[/yellow]"
+                            )
                         write_gate_decision(output_dir, {
                             "schema_version": _GATE_SCHEMA_VERSION,
                             "decision": "denied",
@@ -726,7 +785,9 @@ def evolve_prompt_section(
                         record_saturation_telemetry(
                             output_dir, sat_report, artifact=section_name,
                             artifact_type="prompt_section", proceeded=False,
-                            abort_reason="non_interactive_deny",
+                            abort_reason=(
+                                "saturation_ceiling" if ceiling_stop else "non_interactive_deny"
+                            ),
                         )
                         return {"decision": "denied", "reason": "saturated_baseline"}
                     if not interactive_confirm():
@@ -1182,7 +1243,8 @@ def _agent_tools_option(ctx, param, value: Optional[str]) -> Optional[list[str]]
 @click.option("--holdout-ratio", default=None, type=click.FloatRange(0.0, 1.0),
               help="Fraction of tasks held out for the deploy gate (default 0.5; "
                    "ignored for a suite that pins `split`).")
-@click.option("--seed", default=42, type=int, help="Split + GEPA seed.")
+@click.option("--seed", default=42, type=int,
+              help="Split (unless the suite pins it) + GEPA seed.")
 @click.option("--max-growth", default=0.2, type=float,
               help="Section length budget as a fraction over baseline (default 0.2).")
 @click.option("--optimizer-model", default=None)
@@ -1253,6 +1315,10 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
     """Evolve a system-prompt section via GEPA + closed-loop validation (Hermes or Claude Code)."""
     if target != "claude" and (skills_src is not None or agent_tools is not None):
         raise click.UsageError("--skills-src/--agent-tools need --target claude")
+    if saturation_ceiling is not None and skip_saturation_check:
+        raise click.UsageError(
+            "--saturation-ceiling needs the saturation pre-flight; drop --skip-saturation-check"
+        )
     result = evolve_prompt_section(
         section_name=section_name,
         hermes_repo=hermes_repo,

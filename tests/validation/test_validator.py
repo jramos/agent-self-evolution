@@ -816,3 +816,17 @@ class TestSkillsTreeSha:
         assert skills_tree_sha256(root) == before
         (root / "a" / "manifest.json").write_text("{}")
         assert skills_tree_sha256(root) != before
+
+
+def test_tree_sha_follows_symlinked_skill_dirs(tmp_path):
+    from evolution.validation.validator import skills_tree_sha256
+
+    real = tmp_path / "real" / "foo"
+    real.mkdir(parents=True)
+    (real / "SKILL.md").write_text("v1")
+    cat = tmp_path / "cat"
+    cat.mkdir()
+    (cat / "foo").symlink_to(real, target_is_directory=True)
+    before = skills_tree_sha256(cat)
+    (real / "SKILL.md").write_text("v2")
+    assert skills_tree_sha256(cat) != before

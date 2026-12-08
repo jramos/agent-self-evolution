@@ -550,3 +550,10 @@ class TestPinnedSplit:
         train, holdout = split_train_holdout(tuple(tasks), holdout_ratio=0.3, seed=7)
         assert holdout == ordered[:n_holdout]
         assert train == ordered[n_holdout:]
+
+
+def test_partly_pinned_list_rejected_by_splitter():
+    a = Task(task_id="a", user_message="m", split="train")
+    b = Task(task_id="b", user_message="m")
+    with pytest.raises(ValueError, match="every row"):
+        split_train_holdout([a, b], holdout_ratio=0.5, seed=0)

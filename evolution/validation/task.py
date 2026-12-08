@@ -135,7 +135,8 @@ def _check_pinned_split(tasks: Sequence[Task], *, source: str) -> None:
 def split_train_holdout(
     tasks: "tuple[Task, ...] | list[Task]", *, holdout_ratio: float, seed: int
 ) -> tuple[list[Task], list[Task]]:
-    """Deterministic train/holdout split by seeded shuffle (not stratified).
+    """Deterministic train/holdout split: the suite's pinned sides, else a seeded
+    shuffle (not stratified).
 
     A suite whose tasks pin ``split`` keeps exactly those sides, in input order,
     and ignores ``holdout_ratio`` and ``seed``. Otherwise this guarantees at least one task on each side when there are >= 2 tasks so the
@@ -143,6 +144,7 @@ def split_train_holdout(
     side. Shared by the prompt-section and skill closed-loop paths so both
     split identically.
     """
+    _check_pinned_split(tasks, source="split_train_holdout")
     if is_pinned(tasks):
         return (
             [t for t in tasks if t.split == "train"],

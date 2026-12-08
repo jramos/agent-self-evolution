@@ -19,6 +19,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import logging
+import os
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -342,13 +343,15 @@ def skills_tree_sha256(path: Path) -> str:
     excluded so a catalog's manifest can record the tree hash of its own catalog."""
     root = Path(path)
     lines = []
-    for file in root.rglob("*"):
-        if not file.is_file():
-            continue
-        rel = file.relative_to(root).as_posix()
-        if rel == "manifest.json":
-            continue
-        lines.append(f"{rel}\0{hashlib.sha256(file.read_bytes()).hexdigest()}\n")
+    # os.walk with followlinks: Path.rglob skips symlinked dirs, which the runner
+    # stages (it copies through them), so the hash would miss those skills.
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=True):
+        for name in filenames:
+            file = Path(dirpath) / name
+            rel = file.relative_to(root).as_posix()
+            if rel == "manifest.json":
+                continue
+            lines.append(f"{rel}\0{hashlib.sha256(file.read_bytes()).hexdigest()}\n")
     lines.sort()
     return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
 
