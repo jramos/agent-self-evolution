@@ -718,10 +718,14 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
   "sentinel_failures": 1,                         // reflection-LM outputs the proposer rejected for breaking sentinel preservation
   "elapsed_seconds": 412.6,
   "cost": { /* same shape as cost_summary: total_usd + by_model */ },
-  "run_inputs": { /* seed, iterations, model versions, suite path/sha, validator_agent_model, ... */ },
+  "run_inputs": { /* seed, iterations, models + the prompt-section extras below */ },
+  "saturation_preflight": { /* present whenever the pre-flight ran; see below */ },
+  "routing": { /* present when the holdout has skill_select tasks; see below */ },
   "pr_created": { "status": "skipped", "reason": "prompt_section_pr_unsupported", "branch": null, "commit_sha": null, "url": null }
 }
 ```
+
+`schema_version` stays `"5"`: `saturation_preflight`, `routing` and the `run_inputs` extras are additive keys.
 
 **Fields this variant carries** (and the tool/skill variant does not, or differs on):
 
@@ -735,19 +739,21 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
 | `closed_loop` | `dict` | `{decision, decision_reasons, baseline_pass_rate, evolved_pass_rate, n_wins, n_losses, n_ties}` — the deploy gate's primary evidence (sourced from `ValidationReport` over the behavioral suite). |
 | `sentinel_failures` | `int` | Count of reflection-LM proposals rejected for failing sentinel preservation (same meaning as the tool path). |
 | `elapsed_seconds` / `cost` | float / dict | Wall-clock + per-model cost ledger. |
-| `run_inputs` | `dict` | Reproduction inputs (seed, iterations, models, suite path + sha, `validator_agent_model`). |
+| `run_inputs` | `dict` | Reproduction inputs. Besides the shared keys (seed, iterations, models, `eval_source: "closed_loop"`) it carries `split` (`"pinned"` when every suite row sets `split`, else `"ratio"`), `holdout_ratio` (the effective ratio, `null` when pinned), `n_train` / `n_holdout`, `fitness_reps`, `gate_reps`, `max_growth`, `saturation_ceiling`, `suite_sha256`, `baseline_sha256` (of the baseline section text), `skills_src_tree_sha256` (`skills_tree_sha256` of the run-wide catalog, `null` without one), `agent_tools` and `agent_model`. Written identically on every outcome. |
+| `saturation_preflight` | `dict` | Present on every outcome after the saturation pre-flight ran (absent with `--skip-saturation-check` and on dry runs): `holdout_score` (the baseline's mean per-task pass rate on the holdout at `fitness_reps`, abstained reps excluded per task, a fully abstained task scoring 0.0), `holdout_n`, `thresholds` (the band thresholds used; `no_headroom_synthetic` is the one this path reads, replaced by `--saturation-ceiling` when set), `ceiling`, `reps` / `abstained_reps` (agent runs during the pre-flight) and `valid` (`abstained_reps / reps <= 0.05`). |
+| `routing` | `dict` | Present when the holdout has `skill_select` tasks (main path only — it needs the gate's report). `arms.{baseline,evolved}.{positive,negative}`: `tasks`, `attempted_reps`, `scored_reps`, `abstained_reps`, `abstention_rate`, `passed_reps`, `builtin_calls` (Skill calls without the `cl-candidate:` prefix, `<invalid>` excluded), `per_task` (pass rate, `null` with no scored rep). `deltas.positive` (`metric: "accuracy"`) and `deltas.negative` (`metric: "false_trigger_rate"`, i.e. evolved − baseline of 1 − pass rate): `pairs`, `dropped_one_arm`, `dropped_both_arms`, `mean`, `lower_bound`, `upper_bound` — a 90% paired bootstrap over tasks (2000 resamples, seed 42) on tasks both arms scored; `null` with no pair. `validity`: `valid`, `reasons`, `max_abstention_rate` (0.05), `max_unpaired_fraction` (0.10) — invalid when any arm/class abstains above the first or any class loses more than the second of its tasks to unpaired drops. `bootstrap`: the interval settings. |
 | `pr_created` | `dict` | Shape-stable with the skill/tool path, but the prompt-section path currently emits a `status: "skipped"` block (PR automation for in-place `prompt_builder.py` splices is not wired). |
 
 **Fields the prompt-section variant deliberately OMITS.** A reader or calibration script must not assume these are present — they exist only on the skill/tool (paired-bootstrap) path:
 
-- `bootstrap` — no per-example bootstrap CI; the gate is win-loss, not a resampled mean.
+- `bootstrap` — no per-example bootstrap CI decides the gate; it is win-loss, not a resampled mean. (A routing suite's `routing.deltas` carries paired task-level intervals, recorded for analysis, not used by the gate.)
 - `avg_baseline` / `avg_evolved` — no synthetic holdout mean. The analogous numbers live inside `closed_loop` as `baseline_pass_rate` / `evolved_pass_rate`.
-- `dataset` — there is no synthetic eval dataset and no `dataset` block with per-source/per-category counts; the behavioral suite is the JSONL passed via `--tasks`. `run_inputs` records the run config (models, seed, iterations, holdout-ratio, `eval_source: "closed_loop"`), not the suite path or sha.
+- `dataset` — there is no synthetic eval dataset and no `dataset` block with per-source/per-category counts; the behavioral suite is the JSONL passed via `--tasks`. `run_inputs` records the run config and the suite sha (`suite_sha256`), not a dataset block.
 - `knee_point` — Pareto knee-point selection over a synthetic valset doesn't apply; candidates are chosen on behavioral score.
 
 #### Saturation-denied variant (prompt section)
 
-When the saturation pre-flight default-denies (non-healthy band, non-interactive context, no `--force-saturation-check`), the prompt-section gate writes `decision: "denied"` and carries a `saturation_band` field naming the band that triggered the denial:
+When the saturation pre-flight default-denies (non-healthy band, non-interactive context, no `--force-saturation-check`) — or, with `--saturation-ceiling`, whenever the band is non-healthy (on a TTY too, and overriding `--force-saturation-check`) — the prompt-section gate writes `decision: "denied"` and carries a `saturation_band` field naming the band that triggered the denial, plus the `saturation_preflight` block:
 
 ```json
 {

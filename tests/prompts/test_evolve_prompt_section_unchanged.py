@@ -160,10 +160,12 @@ def write_routing_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     return catalog, suite, policy
 
 
-def _run_claude_routing(tmp_path: Path, reports: Optional[list] = None, **kwargs):
+def _run_claude_routing(tmp_path: Path, reports: Optional[list] = None, *,
+                        evolved: Optional[str] = None, gepa=None, **kwargs):
     catalog, suite, policy = write_routing_fixture(tmp_path)
     out = tmp_path / "out"
-    with _stubs("POLICY", _POLICY + " Always.", reports or [_routing_report()]):
+    with _stubs("POLICY", evolved or _POLICY + " Always.", reports or [_routing_report()]), \
+            (patch(f"{_MOD}.dspy.GEPA", new=gepa) if gepa else contextlib.nullcontext()):
         evolve_prompt_section(
             section_name="POLICY", hermes_repo=None, tasks_path=suite, target="claude",
             claude_md=tmp_path / "CLAUDE.md", baseline_override_file=policy,
@@ -501,3 +503,100 @@ class TestPreflightCeilingAndGrowth:
             _run_claude_routing(tmp_path / "dry", dry_run=True, max_growth=2.0)
             _run_claude_routing(tmp_path / "full", max_growth=2.0)
         assert calls == [2.0, 2.0]
+
+
+def _raising_gepa(exc):
+    class _GEPA:
+        def __init__(self, **kwargs):
+            pass
+
+        def compile(self, student, *, trainset, valset):
+            raise exc
+
+    return _GEPA
+
+
+class TestRunInputsOnEveryExitPath:
+    """run_inputs records what reproduces the run, on every gate_decision write."""
+
+    @staticmethod
+    def _assert_extras(gate, tmp_path, catalog):
+        import hashlib
+
+        from evolution.validation.validator import skills_tree_sha256
+
+        ri = gate["run_inputs"]
+        assert ri["split"] == "pinned" and ri["holdout_ratio"] is None
+        assert (ri["n_train"], ri["n_holdout"]) == (1, 2)
+        assert (ri["fitness_reps"], ri["gate_reps"], ri["max_growth"]) == (2, 3, 2.0)
+        assert ri["saturation_ceiling"] == 0.85
+        suite_bytes = (tmp_path / "routing.jsonl").read_bytes()
+        assert ri["suite_sha256"] == hashlib.sha256(suite_bytes).hexdigest()
+        assert ri["baseline_sha256"] == hashlib.sha256(_POLICY.encode()).hexdigest()
+        assert ri["skills_src_tree_sha256"] == skills_tree_sha256(catalog)
+        assert ri["agent_tools"] is None
+        assert ri["agent_model"] == "sonnet"
+
+    def _run(self, tmp_path, *, evolved=None, gepa=None, preflight_score=None, **kwargs):
+        catalog = tmp_path / "catalog"
+        common = dict(fitness_reps=2, gate_reps=3, max_growth=2.0, saturation_ceiling=0.85)
+        with contextlib.ExitStack() as stack:
+            if preflight_score is not None:
+                stack.enter_context(patch(
+                    f"{_MOD}.saturation_preflight",
+                    new=TestPreflightCeilingAndGrowth._fake_preflight({}, preflight_score)))
+                kwargs["skip_saturation_check"] = False
+            out, gate = _run_claude_routing(tmp_path, evolved=evolved, gepa=gepa,
+                                            **common, **kwargs)
+        return gate, catalog
+
+    def test_dry_run(self, tmp_path):
+        gate, catalog = self._run(tmp_path, dry_run=True)
+        assert gate["decision"] == "dry_run"
+        self._assert_extras(gate, tmp_path, catalog)
+
+    def test_denied(self, tmp_path):
+        gate, catalog = self._run(tmp_path, preflight_score=0.9)
+        assert gate["decision"] == "denied"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert gate["saturation_preflight"]["holdout_score"] == 0.9
+
+    def test_unchanged(self, tmp_path):
+        gate, catalog = self._run(tmp_path, evolved=_POLICY, preflight_score=0.5)
+        assert gate["reason"] == "unchanged_candidate"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+    def test_cost_abort(self, tmp_path):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+
+        gate, catalog = self._run(tmp_path, gepa=_raising_gepa(CostCeilingExceeded(1.0, 0.5)),
+                                  preflight_score=0.5)
+        assert gate["reason"] == "cost_ceiling_exceeded"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+    def test_rate_limit_abort(self, tmp_path):
+        from evolution.validation.agent_runner import AgentRateLimited
+
+        gate, catalog = self._run(tmp_path, gepa=_raising_gepa(AgentRateLimited("x")),
+                                  preflight_score=0.5)
+        assert gate["reason"] == "agent_rate_limited"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+    def test_main(self, tmp_path):
+        gate, catalog = self._run(tmp_path, preflight_score=0.5)
+        assert gate["decision"] in {"deploy", "reject"}
+        assert "routing" in gate
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+
+def test_report_renderer_accepts_routing_gate_decision(tmp_path):
+    from generate_report import _extract_run_data
+
+    out, gate = _run_claude_routing(tmp_path)
+    assert "routing" in gate
+    ctx = _extract_run_data(out)
+    assert ctx

@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import sys
@@ -85,6 +86,7 @@ from evolution.validation.validator import (
     _materialize_fixture,
     check_skill_routing,
     resolve_task_skills_src,
+    skills_tree_sha256,
     validate_skills_catalog,
 )
 
@@ -530,6 +532,21 @@ def evolve_prompt_section(
         gepa_acceptance=config.gepa_acceptance,
         create_pr=create_pr_flag,
     )
+    run_inputs.update({
+        "split": "pinned" if pinned_split else "ratio",
+        "holdout_ratio": None if pinned_split else effective_holdout_ratio,
+        "n_train": len(train_tasks),
+        "n_holdout": len(holdout_tasks),
+        "fitness_reps": fitness_reps,
+        "gate_reps": gate_reps,
+        "max_growth": max_growth,
+        "saturation_ceiling": saturation_ceiling,
+        "suite_sha256": suite.sha256,
+        "baseline_sha256": hashlib.sha256(baseline_text.encode("utf-8")).hexdigest(),
+        "skills_src_tree_sha256": skills_tree_sha256(skills_src) if skills_src else None,
+        "agent_tools": agent_tools,
+        "agent_model": getattr(backend.runner, "model", agent_model),
+    })
     section_payload = {
         "artifact_type": "prompt_section",
         "target_section": section_name,

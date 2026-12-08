@@ -196,3 +196,19 @@ def test_pinned_suite_without_ratio_has_no_notice(tmp_path):
 def test_saturation_ceiling_cli_range(tmp_path):
     res = _pinned_dry_run(tmp_path, "--saturation-ceiling", "1.5")
     assert res.exit_code == 2, res.output
+
+
+def test_run_inputs_holdout_ratio_records_effective_value(tmp_path):
+    claude_md = tmp_path / "CLAUDE.md"
+    claude_md.write_text("<!-- evolve:CONV start -->\nseed\n<!-- evolve:CONV end -->\n")
+    suite = tmp_path / "s.jsonl"
+    suite.write_text(_SUITE)
+    out = tmp_path / "out"
+    res = CliRunner().invoke(main, [
+        "--target", "claude", "--section", "CONV", "--claude-md", str(claude_md),
+        "--tasks", str(suite), "--dry-run", "--output-dir", str(out), "--holdout-ratio", "0.3",
+    ])
+    assert res.exit_code == 0, res.output
+    import json
+    ri = json.loads((out / "gate_decision.json").read_text())["run_inputs"]
+    assert ri["holdout_ratio"] == 0.3 and ri["split"] == "ratio"

@@ -17,6 +17,7 @@ user's hermes-agent install in place. Defenses:
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import logging
 import tempfile
 from contextlib import contextmanager
@@ -333,6 +334,23 @@ def validate_skills_catalog(path: Path) -> None:
         raise ValueError(f"skill catalog {path} is not a directory")
     if not any(path.glob("*/SKILL.md")):
         raise ValueError(f"skill catalog {path} has no <skill>/SKILL.md")
+
+
+def skills_tree_sha256(path: Path) -> str:
+    """Content hash of a skill dir: sha256 over ``"<relpath>\\0<file sha256>\\n"`` for
+    every regular file, sorted by POSIX relpath. A root-level ``manifest.json`` is
+    excluded so a catalog's manifest can record the tree hash of its own catalog."""
+    root = Path(path)
+    lines = []
+    for file in root.rglob("*"):
+        if not file.is_file():
+            continue
+        rel = file.relative_to(root).as_posix()
+        if rel == "manifest.json":
+            continue
+        lines.append(f"{rel}\0{hashlib.sha256(file.read_bytes()).hexdigest()}\n")
+    lines.sort()
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
 
 
 def check_skill_routing(

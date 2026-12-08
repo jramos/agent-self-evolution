@@ -771,3 +771,48 @@ class TestSkillRoutingChecks:
                                 acceptable=["a"])
         assert runner.calls == 4
         assert report.decision in {"pass", "regression"}
+
+
+class TestSkillsTreeSha:
+    @staticmethod
+    def _tree(root, files):
+        for rel, text in files:
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return root
+
+    def test_tree_sha_stable_and_content_sensitive(self, tmp_path):
+        from evolution.validation.validator import skills_tree_sha256
+
+        files = [("a/SKILL.md", "alpha"), ("a/references/x.md", "ref"), ("b/SKILL.md", "beta")]
+        one = self._tree(tmp_path / "one", files)
+        two = self._tree(tmp_path / "two", list(reversed(files)))
+        assert skills_tree_sha256(one) == skills_tree_sha256(two)
+        (two / "b" / "SKILL.md").write_text("betA")
+        assert skills_tree_sha256(one) != skills_tree_sha256(two)
+        three = self._tree(tmp_path / "three", [("a/SKILL.md", "alpha"),
+                                                ("a/references/y.md", "ref"),
+                                                ("b/SKILL.md", "beta")])
+        assert skills_tree_sha256(one) != skills_tree_sha256(three)
+
+    def test_tree_sha_matches_independent_computation(self, tmp_path):
+        import hashlib
+
+        from evolution.validation.validator import skills_tree_sha256
+
+        root = self._tree(tmp_path / "t", [("b/SKILL.md", "beta"), ("a/SKILL.md", "alpha")])
+        a = hashlib.sha256(b"alpha").hexdigest()
+        b = hashlib.sha256(b"beta").hexdigest()
+        expected = hashlib.sha256(f"a/SKILL.md\0{a}\nb/SKILL.md\0{b}\n".encode()).hexdigest()
+        assert skills_tree_sha256(root) == expected
+
+    def test_tree_sha_ignores_root_manifest_only(self, tmp_path):
+        from evolution.validation.validator import skills_tree_sha256
+
+        root = self._tree(tmp_path / "t", [("a/SKILL.md", "alpha")])
+        before = skills_tree_sha256(root)
+        (root / "manifest.json").write_text("{}")
+        assert skills_tree_sha256(root) == before
+        (root / "a" / "manifest.json").write_text("{}")
+        assert skills_tree_sha256(root) != before
