@@ -159,3 +159,35 @@ def test_routing_suite_with_catalog_dry_runs(tmp_path):
     res = _invoke(tmp_path, claude_md, suite, "--skills-src", str(_catalog(tmp_path)),
                   "--agent-tools", "Skill")
     assert res.exit_code == 0, res.output
+
+
+_PINNED_SUITE = (
+    '{"task_id":"a","expected_action":"convention","required_cmd_substr":["bin/check"],'
+    '"user_message":"run tests","split":"train"}\n'
+    '{"task_id":"b","expected_action":"convention","required_cmd_substr":["bin/run"],'
+    '"user_message":"run app","split":"holdout"}\n'
+)
+
+
+def _pinned_dry_run(tmp_path, *extra):
+    claude_md = tmp_path / "CLAUDE.md"
+    claude_md.write_text("<!-- evolve:CONV start -->\nseed\n<!-- evolve:CONV end -->\n")
+    suite = tmp_path / "pinned.jsonl"
+    suite.write_text(_PINNED_SUITE)
+    return CliRunner().invoke(main, [
+        "--target", "claude", "--section", "CONV", "--claude-md", str(claude_md),
+        "--tasks", str(suite), "--dry-run", "--output-dir", str(tmp_path / "out"), *extra,
+    ])
+
+
+def test_pinned_suite_ignores_explicit_ratio_with_notice(tmp_path):
+    res = _pinned_dry_run(tmp_path, "--holdout-ratio", "0.5")
+    assert res.exit_code == 0, res.output
+    assert "pins its train/holdout split" in res.output
+
+
+def test_pinned_suite_without_ratio_has_no_notice(tmp_path):
+    res = _pinned_dry_run(tmp_path)
+    assert res.exit_code == 0, res.output
+    assert "pins its train/holdout split" not in res.output
+    assert "1 train / 1 holdout" in res.output

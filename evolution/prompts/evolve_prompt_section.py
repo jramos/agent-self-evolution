@@ -76,7 +76,7 @@ from evolution.prompts.prompt_proposer import PromptSectionProposer
 from evolution.validation.agent_runner import AgentRateLimited, AgentRunner, TaskRunContext
 from evolution.validation.artifact_installer import atomic_write_bytes
 from evolution.validation.report import first_routed_skill, score_task
-from evolution.validation.task import Task, TaskSuite, split_train_holdout
+from evolution.validation.task import Task, TaskSuite, is_pinned, split_train_holdout
 from evolution.validation.validator import (
     ClosedLoopValidator,
     ValidationInputs,
@@ -394,7 +394,7 @@ def evolve_prompt_section(
     target: str = "hermes",
     claude_md: Optional[Path] = None,
     iterations: int = 10,
-    holdout_ratio: float = 0.5,
+    holdout_ratio: Optional[float] = None,
     seed: int = 42,
     max_growth: float = 0.2,
     optimizer_model: Optional[str] = None,
@@ -461,8 +461,15 @@ def evolve_prompt_section(
         default_skills_src=getattr(backend.installer, "skills_src", None),
         runner=backend.runner,
     )
+    pinned_split = is_pinned(suite.tasks)
+    if pinned_split and holdout_ratio is not None:
+        console.print(
+            f"[yellow]The suite pins its train/holdout split; --holdout-ratio "
+            f"{holdout_ratio} is ignored.[/yellow]"
+        )
+    effective_holdout_ratio = 0.5 if holdout_ratio is None else holdout_ratio
     train_tasks, holdout_tasks = split_train_holdout(
-        suite.tasks, holdout_ratio=holdout_ratio, seed=seed
+        suite.tasks, holdout_ratio=effective_holdout_ratio, seed=seed
     )
 
     config = EvolutionConfig(
@@ -1102,8 +1109,9 @@ def _agent_tools_option(ctx, param, value: Optional[str]) -> Optional[list[str]]
               help="Path to a JSONL eval suite (e.g. suites/memory_guidance.jsonl).")
 @click.option("--iterations", default=10, type=click.IntRange(min=1),
               help="GEPA max_full_evals (default 10).")
-@click.option("--holdout-ratio", default=0.5, type=click.FloatRange(0.0, 1.0),
-              help="Fraction of tasks held out for the deploy gate (default 0.5).")
+@click.option("--holdout-ratio", default=None, type=click.FloatRange(0.0, 1.0),
+              help="Fraction of tasks held out for the deploy gate (default 0.5; "
+                   "ignored for a suite that pins `split`).")
 @click.option("--seed", default=42, type=int, help="Split + GEPA seed.")
 @click.option("--max-growth", default=0.2, type=float,
               help="Section length budget as a fraction over baseline (default 0.2).")

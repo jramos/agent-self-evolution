@@ -488,3 +488,65 @@ class TestSkillSelectNames:
                "acceptable_skills": ["a"], field: ["cl-candidate:b"]}
         with pytest.raises(ValueError, match="bare skill name"):
             task_from_dict(row, source="t:1")
+
+
+class TestPinnedSplit:
+    @staticmethod
+    def _write(tmp_path, rows):
+        p = tmp_path / "suite.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        return p
+
+    @staticmethod
+    def _row(task_id, split="__absent__"):
+        row = {"task_id": task_id, "user_message": "m"}
+        if split != "__absent__":
+            row["split"] = split
+        return row
+
+    def test_split_field_loads(self, tmp_path):
+        from evolution.validation.task import task_from_dict
+
+        assert task_from_dict(self._row("a", "holdout"), source="t:1").split == "holdout"
+
+    @pytest.mark.parametrize("value", ["test", "", None, 1])
+    def test_bad_split_value_rejected(self, value):
+        from evolution.validation.task import task_from_dict
+
+        with pytest.raises(ValueError, match="split"):
+            task_from_dict(self._row("a", value), source="t:1")
+
+    def test_mixed_pinning_rejected(self, tmp_path):
+        p = self._write(tmp_path, [self._row("a", "train"), self._row("b", "holdout"),
+                                   self._row("c")])
+        with pytest.raises(ValueError, match="every row"):
+            TaskSuite.from_jsonl(p)
+
+    def test_pinned_without_holdout_rejected(self, tmp_path):
+        p = self._write(tmp_path, [self._row("a", "train"), self._row("b", "train")])
+        with pytest.raises(ValueError, match="holdout"):
+            TaskSuite.from_jsonl(p)
+
+    def test_pinned_without_train_rejected(self, tmp_path):
+        p = self._write(tmp_path, [self._row("a", "holdout"), self._row("b", "holdout")])
+        with pytest.raises(ValueError, match="train"):
+            TaskSuite.from_jsonl(p)
+
+    def test_pinned_split_honoured_in_file_order(self, tmp_path):
+        p = self._write(tmp_path, [self._row("t1", "train"), self._row("t2", "holdout"),
+                                   self._row("t3", "train"), self._row("t4", "holdout")])
+        suite = TaskSuite.from_jsonl(p)
+        train, holdout = split_train_holdout(suite.tasks, holdout_ratio=0.9, seed=1)
+        assert [t.task_id for t in train] == ["t1", "t3"]
+        assert [t.task_id for t in holdout] == ["t2", "t4"]
+
+    def test_unpinned_split_unchanged(self):
+        import random
+
+        tasks = _tasks(10)
+        ordered = list(tasks)
+        random.Random(7).shuffle(ordered)
+        n_holdout = max(1, int(round(10 * 0.3)))
+        train, holdout = split_train_holdout(tuple(tasks), holdout_ratio=0.3, seed=7)
+        assert holdout == ordered[:n_holdout]
+        assert train == ordered[n_holdout:]
