@@ -36,6 +36,7 @@ from evolution.validation.report import (
     compute_win_loss,
     decide,
     score_task,
+    skill_calls,
     summarize_phase,
 )
 from evolution.validation.task import Task, TaskSuite
@@ -124,6 +125,12 @@ class ClosedLoopValidator:
         # task-relative skill, so those fall through to the installer's staged
         # skill in ``_run_one_task`` below.
         suite_dir = inputs.suite.path.parent if inputs.suite.path is not None else None
+        check_skill_routing(
+            inputs.suite.tasks,
+            suite_dir=suite_dir,
+            default_skills_src=getattr(self.installer, "skills_src", None),
+            runner=self.runner,
+        )
 
         with _exclusive_lock(target.parent):
             atomic_write_bytes(backup_path, target.read_bytes())
@@ -235,21 +242,20 @@ class ClosedLoopValidator:
             if self.layer2_judge_factory is not None
             else None
         )
-        # A task's ``skills_src`` (suite-relative) names a fixture skill the task
-        # operates on (e.g., a stale skill to patch). When a task does NOT set it,
-        # fall back to the installer's own staged skill directory if it exposes one
-        # — that is how a ``SkillFileInstaller``'s evolved candidate SKILL.md reaches
-        # the agent's sandbox. Without this fallback, skill suites whose tasks omit
-        # ``skills_src`` (e.g. systematic_debugging) run with the candidate skill
-        # never delivered, silently scoring a no-op. Tool/prompt installers expose no
-        # ``skills_src`` (``getattr`` → None), so their behavior is unchanged.
-        if task.skills_src and suite_dir is not None:
-            skills_src = suite_dir / task.skills_src
-        else:
-            skills_src = getattr(self.installer, "skills_src", None)
+        # A task's ``skills_src`` (suite-relative) names the skill dir that task
+        # stages (e.g. a stale fixture skill to patch). Otherwise fall back to the
+        # installer's ``skills_src`` when it has one: a ``SkillFileInstaller``'s
+        # evolved candidate, or a ``ClaudeAppendPromptInstaller``'s run-wide catalog.
+        # Without this fallback, skill suites whose tasks omit ``skills_src`` (e.g.
+        # systematic_debugging) run with the candidate never delivered, silently
+        # scoring a no-op.
+        skills_src = resolve_task_skills_src(
+            task, suite_dir=suite_dir, default=getattr(self.installer, "skills_src", None)
+        )
         n_pass = 0
         n_abstain = 0
         last_run = None
+        skill_calls_per_rep: list[list[str]] = []
         for _ in range(self.reps):
             with tempfile.TemporaryDirectory(prefix="cl_fixture_") as fixture_tmp:
                 fixture_dir = Path(fixture_tmp)
@@ -274,11 +280,15 @@ class ClosedLoopValidator:
                     required_cmd_substr=task.required_cmd_substr,
                     forbidden_cmd_substr=task.forbidden_cmd_substr,
                     command_tool=task.command_tool,
+                    acceptable_skills=task.acceptable_skills,
+                    ignored_skills=task.ignored_skills,
                 )
             last_run = run
             if abstained:
                 n_abstain += 1
-            elif passed:
+                continue
+            skill_calls_per_rep.append(skill_calls(run))
+            if passed:
                 n_pass += 1
 
         n_scored = self.reps - n_abstain
@@ -296,7 +306,68 @@ class ClosedLoopValidator:
             error=last_run.error,
             n_passed=n_pass,
             n_scored=n_scored,
+            skill_calls_per_rep=skill_calls_per_rep,
+            n_abstained=n_abstain,
         )
+
+
+def resolve_task_skills_src(
+    task: Task, *, suite_dir: Optional[Path], default: Optional[Path]
+) -> Optional[Path]:
+    """The skill dir a task's agent run gets: the row's own ``skills_src``
+    (suite-relative) when set, otherwise ``default`` (the installer's skill dir:
+    a skill candidate or a run-wide catalog). A row's ``skills_src`` is ignored
+    when ``suite_dir`` is None."""
+    if task.skills_src and suite_dir is not None:
+        return suite_dir / task.skills_src
+    return default
+
+
+def validate_skills_catalog(path: Path) -> None:
+    """Raise ``ValueError`` unless ``path`` is a dir holding at least one
+    ``<skill>/SKILL.md``. Without one no catalog skill can be invoked (a missing
+    dir stages nothing; an empty one stages an empty plugin), so positive routing
+    tasks always fail and negative ones pass by default."""
+    path = Path(path)
+    if not path.is_dir():
+        raise ValueError(f"skill catalog {path} is not a directory")
+    if not any(path.glob("*/SKILL.md")):
+        raise ValueError(f"skill catalog {path} has no <skill>/SKILL.md")
+
+
+def check_skill_routing(
+    tasks: list[Task],
+    *,
+    suite_dir: Optional[Path],
+    default_skills_src: Optional[Path],
+    runner: object,
+) -> None:
+    """Before any agent run, raise ``ValueError`` unless every skill_select task
+    can be scored: the runner emits ``Skill`` calls, the task resolves to a valid
+    catalog, and each acceptable skill is a ``<skill>/`` dir in it. Any of these
+    missing makes a routing task pass or fail by construction, not by behaviour."""
+    routing = [t for t in tasks if t.expected_action == "skill_select"]
+    if not routing:
+        return
+    if not getattr(runner, "supports_skill_routing", False):
+        raise ValueError(
+            "skill_select tasks need an agent backend that supports skill routing "
+            "(the claude target); this runner never emits Skill calls"
+        )
+    for task in routing:
+        catalog = resolve_task_skills_src(task, suite_dir=suite_dir, default=default_skills_src)
+        if catalog is None:
+            raise ValueError(
+                f"skill_select task {task.task_id!r} has no skill catalog: set the row's "
+                "skills_src or pass --skills-src"
+            )
+        validate_skills_catalog(catalog)
+        missing = [s for s in task.acceptable_skills or () if not (catalog / s / "SKILL.md").is_file()]
+        if missing:
+            raise ValueError(
+                f"skill_select task {task.task_id!r}: acceptable skill(s) "
+                f"{', '.join(repr(s) for s in missing)} not in catalog {catalog}"
+            )
 
 
 def _refuse_if_stale_backup_exists(

@@ -20,8 +20,9 @@ class Task:
     by that dir's absolute path so the task can reference the fixture
     files unambiguously.
 
-    Two verdict mechanisms are supported, depending on what the suite
-    is validating:
+    The verdict mode is chosen by the row's fields (``score_task`` in
+    ``report.py`` lists them in priority order): ``expected_action`` selects
+    ``skill_select`` (skill routing), ``patch`` or ``convention``; otherwise:
 
     - ``expected_tools`` / ``forbidden_tools`` (tool-side): pass iff at
       least one expected tool was invoked AND no forbidden tool was
@@ -54,6 +55,8 @@ class Task:
     required_cmd_substr: tuple[str, ...] = ()
     forbidden_cmd_substr: tuple[str, ...] = ()
     command_tool: str = "Bash"
+    acceptable_skills: Optional[tuple[str, ...]] = None
+    ignored_skills: tuple[str, ...] = ()
 
     def render_message(self, fixture_dir: Path) -> str:
         """Substitute ``{fixture_dir}`` in the message with the resolved path.
@@ -228,6 +231,7 @@ def task_from_dict(obj: object, *, source: str) -> Task:
             f"{source}: a convention task must declare a non-empty "
             f"'required_cmd_substr' (else the verdict always fails)."
         )
+    acceptable_skills, ignored_skills = _skill_select_fields(obj, expected_action, source)
     return Task(
         task_id=obj["task_id"],
         user_message=obj["user_message"],
@@ -243,4 +247,54 @@ def task_from_dict(obj: object, *, source: str) -> Task:
         required_cmd_substr=required_cmd_substr,
         forbidden_cmd_substr=forbidden_cmd_substr,
         command_tool=command_tool,
+        acceptable_skills=acceptable_skills,
+        ignored_skills=ignored_skills,
     )
+
+
+_OTHER_VERDICT_FIELDS = (
+    "expected_tools", "forbidden_tools", "test_command", "required_cmd_substr",
+    "forbidden_cmd_substr", "stale_token", "target_skill", "expected_save_content",
+)
+
+
+def _skill_select_fields(
+    obj: dict, expected_action: Optional[str], source: str
+) -> tuple[Optional[tuple[str, ...]], tuple[str, ...]]:
+    """Validate the routing fields; return (acceptable_skills, ignored_skills).
+
+    A skill_select row is judged only on which skill the agent invoked first, so
+    any other verdict-selecting field in the row would be silently ignored —
+    reject it. Names are bare: the scorer strips the catalog prefix from the
+    agent's calls, so a prefixed name here could never match."""
+    if expected_action != "skill_select":
+        for name in ("acceptable_skills", "ignored_skills"):
+            if name in obj:
+                raise ValueError(
+                    f"{source}: {name} is only valid with expected_action 'skill_select'"
+                )
+        return None, ()
+    if "acceptable_skills" not in obj:
+        raise ValueError(
+            f"{source}: a skill_select task must declare 'acceptable_skills' "
+            "(an empty list means no skill should be invoked)"
+        )
+    for name in _OTHER_VERDICT_FIELDS:
+        if name in obj:
+            raise ValueError(f"{source}: a skill_select task must not set {name}")
+    acceptable = _string_list(obj, "acceptable_skills", source)
+    if obj["acceptable_skills"] is None:
+        raise ValueError(f"{source}: acceptable_skills must be a list of non-blank strings")
+    ignored = _string_list(obj, "ignored_skills", source)
+    for name in acceptable + ignored:
+        if ":" in name:
+            raise ValueError(
+                f"{source}: {name!r} must be a bare skill name (the catalog's "
+                "'<plugin>:' prefix is stripped from the agent's calls, not written here)"
+            )
+    overlap = sorted(set(acceptable) & set(ignored))
+    if overlap:
+        raise ValueError(
+            f"{source}: {overlap} appear in both acceptable_skills and ignored_skills"
+        )
+    return acceptable, ignored

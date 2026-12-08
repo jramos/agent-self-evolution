@@ -1,15 +1,16 @@
 """ArtifactInstaller Protocol — how the validator gets an artifact onto disk.
 
-Two concrete installers ship: ``HermesToolDescriptionInstaller`` (splice
+Concrete installers include ``HermesToolDescriptionInstaller`` (splice
 an evolved description into a Hermes tool-module ``*_SCHEMA`` file in
 place) and ``SkillFileInstaller`` (write an evolved SKILL.md into a
 caller-provided writable workdir, decoupled from the user's actual
 HERMES_HOME / read-only plugin cache).
 
-Installers that need the runner to stage extra state into its per-task
-sandbox (only ``SkillFileInstaller`` today, which needs the candidate
-SKILL.md visible to ``hermes -z``) expose an optional ``skills_src``
-attribute the validator threads through ``TaskRunContext``.
+Installers that need the runner to stage a skill dir into its per-task
+sandbox expose an optional ``skills_src`` attribute the validator threads
+through ``TaskRunContext``: ``SkillFileInstaller`` exposes its evolved
+candidate, and ``ClaudeAppendPromptInstaller`` an optional run-wide skill
+catalog (``--skills-src``).
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Protocol
+from typing import Optional, Protocol
 
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.tools.hermes_source import HermesToolSource
@@ -268,9 +269,14 @@ class ClaudeAppendPromptInstaller:
     (``--apply``).
     """
 
-    def __init__(self, *, workdir: Path, baseline_text: str) -> None:
+    def __init__(
+        self, *, workdir: Path, baseline_text: str, skills_src: Optional[Path] = None
+    ) -> None:
         if not workdir.is_dir():
             raise NotADirectoryError(f"workdir not found or not a directory: {workdir}")
+        # Read through getattr(installer, "skills_src") by the validator and the GEPA
+        # scorer as the skill dir for every task that doesn't name its own.
+        self.skills_src: Optional[Path] = skills_src
         self.target_path: Path = workdir / "append_system_prompt.txt"
         atomic_write_bytes(self.target_path, baseline_text.encode("utf-8"))
 

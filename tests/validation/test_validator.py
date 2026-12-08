@@ -627,3 +627,147 @@ class TestNoiseAwareTolerances:
         v = self._validator(tmp_path, noise_aware=True, noise_tolerance_multiplier=2.0)
         per_task, aggregate = v._resolve_noise_tolerances(self._suite(tmp_path))
         assert per_task == {"a": pytest.approx(0.4)} and aggregate == pytest.approx(0.4)
+
+
+class TestRoutingObservation:
+    class _SequenceRunner:
+        """Returns one scripted run per call, in order."""
+
+        def __init__(self, runs):
+            self.runs = list(runs)
+
+        def run(self, ctx):
+            return self.runs.pop(0)
+
+    @staticmethod
+    def _skill_run(name=None, error=None):
+        calls = [] if name is None else [{"name": "Skill", "arguments": {"skill": name}}]
+        return AgentRunResult(
+            tool_calls_seq=[c["name"] for c in calls], final_text_tail="ok",
+            duration_seconds=0.1, error=error, tool_calls_with_args=calls,
+        )
+
+    def _validator(self, tmp_path, runs, reps):
+        installer = _StubInstaller(tmp_path / "artifact.txt")
+        return ClosedLoopValidator(installer, self._SequenceRunner(runs), reps=reps)
+
+    def test_skill_calls_per_rep_records_scored_reps(self, tmp_path):
+        from evolution.validation.task import Task
+
+        task = Task(task_id="t", user_message="m", expected_action="skill_select",
+                    acceptable_skills=("a",))
+        runs = [
+            self._skill_run("cl-candidate:a"),
+            self._skill_run(error="timed out"),
+            self._skill_run("cl-candidate:b"),
+        ]
+        result = self._validator(tmp_path, runs, reps=3)._run_one_task(task)
+        assert result.skill_calls_per_rep == [["cl-candidate:a"], ["cl-candidate:b"]]
+        assert result.n_abstained == 1
+        assert result.n_passed == 1
+        assert result.n_scored == 2
+
+    def test_non_routing_task_still_records_calls(self, tmp_path):
+        from evolution.validation.task import Task
+
+        task = Task(task_id="t", user_message="m", expected_tools=("Read",))
+        runs = [self._skill_run(), self._skill_run()]
+        result = self._validator(tmp_path, runs, reps=2)._run_one_task(task)
+        assert result.skill_calls_per_rep == [[], []]
+        assert result.n_abstained == 0
+
+    def test_report_json_is_additive(self, tmp_path):
+        from dataclasses import asdict
+
+        from evolution.validation.task import Task
+
+        task = Task(task_id="t", user_message="m", expected_tools=("Read",))
+        result = self._validator(tmp_path, [self._skill_run()], reps=1)._run_one_task(task)
+        data = asdict(result)
+        assert {k: data[k] for k in (
+            "task_id", "passed", "abstained", "tool_calls_seq", "duration_seconds",
+            "model_name", "error", "pass_rate", "n_passed", "n_scored",
+        )} == {
+            "task_id": "t", "passed": False, "abstained": False, "tool_calls_seq": [],
+            "duration_seconds": 0.1, "model_name": None, "error": None, "pass_rate": 0.0,
+            "n_passed": 0, "n_scored": 1,
+        }
+        assert data["skill_calls_per_rep"] == [[]]
+        assert data["n_abstained"] == 0
+        json.dumps(data)
+
+
+class TestSkillRoutingChecks:
+    """Every ClosedLoopValidator caller gets the routing checks before any run."""
+
+    class _Runner:
+        supports_skill_routing = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, ctx):
+            self.calls += 1
+            return AgentRunResult(tool_calls_seq=[], final_text_tail="ok", duration_seconds=0.1)
+
+    class _NoRoutingRunner(_Runner):
+        supports_skill_routing = False
+
+    @staticmethod
+    def _catalog(tmp_path, *names):
+        cat = tmp_path / "cat"
+        for name in names:
+            (cat / name).mkdir(parents=True)
+            (cat / name / "SKILL.md").write_text(f"---\nname: {name}\n---\nbody\n")
+        return cat
+
+    @staticmethod
+    def _suite(tmp_path, acceptable):
+        rows = [
+            {"task_id": "p", "user_message": "m", "expected_action": "skill_select",
+             "acceptable_skills": acceptable},
+            {"task_id": "n", "user_message": "m", "expected_action": "skill_select",
+             "acceptable_skills": []},
+        ]
+        return _write_suite(tmp_path, rows)
+
+    def _validate(self, tmp_path, runner, *, catalog, acceptable):
+        target = tmp_path / "artifact.txt"
+        target.write_text("x")
+        baseline = tmp_path / "b.txt"
+        baseline.write_text("b")
+        evolved = tmp_path / "e.txt"
+        evolved.write_text("e")
+        installer = _StubInstaller(target)
+        installer.skills_src = catalog
+        return ClosedLoopValidator(installer, runner).validate(ValidationInputs(
+            tool_name="t", suite=self._suite(tmp_path, acceptable),
+            baseline_artifact=baseline, evolved_artifact=evolved,
+        ))
+
+    def test_runner_without_skill_routing_rejected(self, tmp_path):
+        runner = self._NoRoutingRunner()
+        with pytest.raises(ValueError, match="skill routing"):
+            self._validate(tmp_path, runner, catalog=self._catalog(tmp_path, "a"),
+                           acceptable=["a"])
+        assert runner.calls == 0
+
+    def test_missing_catalog_rejected_before_any_run(self, tmp_path):
+        runner = self._Runner()
+        with pytest.raises(ValueError, match="skill catalog"):
+            self._validate(tmp_path, runner, catalog=None, acceptable=["a"])
+        assert runner.calls == 0
+
+    def test_acceptable_skill_missing_from_catalog_rejected(self, tmp_path):
+        runner = self._Runner()
+        with pytest.raises(ValueError, match="'b'"):
+            self._validate(tmp_path, runner, catalog=self._catalog(tmp_path, "a"),
+                           acceptable=["b"])
+        assert runner.calls == 0
+
+    def test_valid_routing_suite_runs(self, tmp_path):
+        runner = self._Runner()
+        report = self._validate(tmp_path, runner, catalog=self._catalog(tmp_path, "a"),
+                                acceptable=["a"])
+        assert runner.calls == 4
+        assert report.decision in {"pass", "regression"}

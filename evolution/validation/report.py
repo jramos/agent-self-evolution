@@ -10,14 +10,16 @@ import json
 import re
 import shlex
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from rich.console import Console
 from rich.table import Table
 
-from evolution.validation.agent_runner import AgentRunResult
+from evolution.validation.agent_runner import CANDIDATE_PLUGIN_NAME, AgentRunResult
+
+INVALID_SKILL = "<invalid>"
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,10 @@ class TaskResult:
     # when the result wasn't produced by the validator's rep loop.
     n_passed: Optional[int] = None
     n_scored: Optional[int] = None
+    # Skill calls (as the agent named them) for each scored rep, in order; and the
+    # abstained-rep count (reps - n_scored), None outside the validator's rep loop.
+    skill_calls_per_rep: list[list[str]] = field(default_factory=list)
+    n_abstained: Optional[int] = None
 
     def __post_init__(self) -> None:
         # Single-run (reps=1) callers construct with `passed` only; derive
@@ -76,6 +82,8 @@ def score_task(
     required_cmd_substr: tuple[str, ...] = (),
     forbidden_cmd_substr: tuple[str, ...] = (),
     command_tool: str = "Bash",
+    acceptable_skills: Optional[tuple[str, ...]] = None,
+    ignored_skills: tuple[str, ...] = (),
 ) -> tuple[bool, bool]:
     """Return (passed, abstained).
 
@@ -104,6 +112,12 @@ def score_task(
     ``Bash`` command contains any of ``forbidden_cmd_substr`` (it did not
     fall back to the default tool). All other paths are ignored in this mode.
 
+    When ``expected_action == "skill_select"``, the verdict is skill routing.
+    Skill calls are read in order, the staged catalog's plugin prefix is
+    stripped, and calls named in ``ignored_skills`` are skipped. A non-empty
+    ``acceptable_skills`` passes iff the first remaining call is one of them;
+    an empty one passes iff no call remains. Built-in skills count as calls.
+
     Layer 2 (compound verdict, prompt-section suites): when
     ``layer2_judge_fn`` is provided, a task passes only if Layer 1
     (trigger membership) passes AND the judge returns a score
@@ -116,6 +130,10 @@ def score_task(
     """
     if run.error is not None:
         return False, True
+    if expected_action == "skill_select":
+        return _score_skill_select(
+            run, acceptable_skills=acceptable_skills or (), ignored_skills=ignored_skills
+        ), False
     if expected_action == "patch":
         return _score_action_patch(run, target_skill=target_skill, stale_token=stale_token), False
     if expected_action == "convention":
@@ -145,6 +163,46 @@ def score_task(
         if layer2_judge_fn(memory_calls) < layer2_threshold:
             return False, False
     return True, False
+
+
+def skill_calls(run: AgentRunResult) -> list[str]:
+    """Each ``Skill`` call's ``skill`` argument in order, as the agent gave it."""
+    names = []
+    for call in run.tool_calls_with_args:
+        if call.get("name") != "Skill":
+            continue
+        value = (call.get("arguments") or {}).get("skill")
+        names.append(value if isinstance(value, str) else INVALID_SKILL)
+    return names
+
+
+def normalize_skill_name(raw: str) -> str:
+    """Strip the staged catalog's plugin prefix; other namespaces stay qualified,
+    so ``other:foo`` never matches a catalog skill named ``foo``."""
+    prefix = f"{CANDIDATE_PLUGIN_NAME}:"
+    return raw[len(prefix):] if raw.startswith(prefix) else raw
+
+
+def first_routed_skill(run: AgentRunResult, ignored_skills: tuple[str, ...]) -> Optional[str]:
+    """The first invoked skill not in ``ignored_skills``, or None."""
+    ignored = {normalize_skill_name(s) for s in ignored_skills}
+    for raw in skill_calls(run):
+        name = normalize_skill_name(raw)
+        if name not in ignored:
+            return name
+    return None
+
+
+def _score_skill_select(
+    run: AgentRunResult,
+    *,
+    acceptable_skills: tuple[str, ...],
+    ignored_skills: tuple[str, ...],
+) -> bool:
+    first = first_routed_skill(run, ignored_skills)
+    if not acceptable_skills:
+        return first is None
+    return first in set(acceptable_skills)
 
 
 def _run_test_command(command: str, cwd: Path, timeout_seconds: float) -> bool:
@@ -409,7 +467,18 @@ def decide(
     ``aggregate_tolerance`` defaults to 0.0 (strict, legacy behavior); when set
     from the A/A noise floor, an aggregate dip smaller than the floor isn't
     scored as a regression.
+
+    A phase with no scored task (every task abstained) decides ``no_evidence``:
+    0 vs 0 would otherwise read as a tie and pass a candidate nothing measured.
     """
+    empty = [
+        name for name, phase in (("baseline", baseline), ("evolved", evolved))
+        if phase.n_passed + phase.n_failed == 0
+    ]
+    if empty:
+        return "no_evidence", [
+            f"{name} phase has no scored task (every task abstained)" for name in empty
+        ]
     reasons: list[str] = []
     aggregate_ok = evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance
     tol_note = (

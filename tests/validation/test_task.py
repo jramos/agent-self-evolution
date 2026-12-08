@@ -412,3 +412,79 @@ class TestStrictRowSchema:
             target_skill="s", stale_token="tok", required_cmd_substr=("uv run",),
             forbidden_cmd_substr=("pip install",), command_tool="Shell",
         )
+
+
+class TestSkillSelectRows:
+    @staticmethod
+    def _row(**over):
+        row = {
+            "task_id": "p",
+            "user_message": "m",
+            "expected_action": "skill_select",
+            "acceptable_skills": ["a", "b"],
+        }
+        row.update(over)
+        return row
+
+    @staticmethod
+    def _load(row):
+        from evolution.validation.task import task_from_dict
+
+        return task_from_dict(row, source="t:1")
+
+    def test_positive_row_loads(self):
+        task = self._load(self._row(ignored_skills=["using-superpowers"]))
+        assert task.acceptable_skills == ("a", "b")
+        assert task.ignored_skills == ("using-superpowers",)
+
+    def test_negative_row_loads(self):
+        task = self._load(self._row(acceptable_skills=[]))
+        assert task.acceptable_skills == ()
+
+    def test_missing_acceptable_skills_rejected(self):
+        row = self._row()
+        del row["acceptable_skills"]
+        with pytest.raises(ValueError, match="acceptable_skills"):
+            self._load(row)
+
+    @pytest.mark.parametrize("value", [[""], "a", [1]])
+    def test_blank_or_non_list_acceptable_rejected(self, value):
+        with pytest.raises(ValueError, match="acceptable_skills"):
+            self._load(self._row(acceptable_skills=value))
+
+    @pytest.mark.parametrize("value", ["nonempty", [], None])
+    @pytest.mark.parametrize("field", [
+        "expected_tools", "forbidden_tools", "test_command", "required_cmd_substr",
+        "forbidden_cmd_substr", "stale_token", "target_skill", "expected_save_content",
+    ])
+    def test_other_verdict_field_rejected(self, field, value):
+        if value == "nonempty":
+            value = ["x"] if field.endswith(("tools", "substr")) else "x"
+        with pytest.raises(ValueError, match=field):
+            self._load(self._row(**{field: value}))
+
+    def test_acceptable_also_ignored_rejected(self):
+        with pytest.raises(ValueError, match="ignored_skills"):
+            self._load(self._row(acceptable_skills=["a"], ignored_skills=["a"]))
+
+    @pytest.mark.parametrize("field", ["acceptable_skills", "ignored_skills"])
+    def test_routing_fields_without_skill_select_rejected(self, field):
+        row = {"task_id": "p", "user_message": "m", field: ["a"]}
+        with pytest.raises(ValueError, match=field):
+            self._load(row)
+
+    def test_existing_rows_unchanged(self):
+        task = self._load({"task_id": "p", "user_message": "m", "expected_tools": ["Read"]})
+        assert task.acceptable_skills is None
+        assert task.ignored_skills == ()
+
+
+class TestSkillSelectNames:
+    @pytest.mark.parametrize("field", ["acceptable_skills", "ignored_skills"])
+    def test_prefixed_or_namespaced_name_rejected(self, field):
+        from evolution.validation.task import task_from_dict
+
+        row = {"task_id": "p", "user_message": "m", "expected_action": "skill_select",
+               "acceptable_skills": ["a"], field: ["cl-candidate:b"]}
+        with pytest.raises(ValueError, match="bare skill name"):
+            task_from_dict(row, source="t:1")

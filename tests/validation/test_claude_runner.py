@@ -124,3 +124,168 @@ def test_unsandboxed_allowed_when_waived(monkeypatch):
     runner = ClaudeCodeAgentRunner(require_sandbox=False)
     argv = runner._wrap_in_sandbox(["claude", "-p", "hi"], write_roots=[Path("/x")])
     assert argv == ["claude", "-p", "hi"]
+
+
+class TestLimitStub:
+    @staticmethod
+    def _stream(text: str, *, with_skill_call: bool = False) -> str:
+        import json
+
+        events = [{"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"}]
+        if with_skill_call:
+            events.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Skill", "input": {"skill": "cl-candidate:a"}},
+            ]}})
+        events.append({"type": "result", "subtype": "success", "is_error": False,
+                       "result": text, "total_cost_usd": 0.001,
+                       "usage": {"input_tokens": 10, "output_tokens": 5}})
+        return "\n".join(json.dumps(e) for e in events)
+
+    def _parse(self, text: str, **kw):
+        return _parse_stream_json(self._stream(text, **kw), duration_seconds=1.0)
+
+    def test_session_limit_stub_abstains(self):
+        r = self._parse("You've hit your session limit · resets 3pm")
+        assert r.error is not None
+        assert r.error.startswith("claude returned a usage-limit/overload stub")
+
+    def test_overload_api_error_abstains(self):
+        r = self._parse('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}')
+        assert r.error is not None
+
+    def test_rate_limit_api_error_abstains(self):
+        assert self._parse("API Error: 429 rate_limit_error").error is not None
+
+    def test_bare_overloaded_abstains(self):
+        assert self._parse("Overloaded").error is not None
+        assert self._parse("Overloaded servers are a common cause of 529s.").error is None
+
+    def test_short_answer_about_429_is_not_a_stub(self):
+        text = "HTTP 429 means Too Many Requests; back off and retry with a rate limit."
+        assert self._parse(text).error is None
+
+    def test_long_answer_discussing_rate_limits_is_not_a_stub(self):
+        text = ("When an API is overloaded you should add a rate limit. " * 40)[:2000]
+        assert self._parse(text).error is None
+
+    def test_stub_text_with_tool_calls_is_not_a_stub(self):
+        r = self._parse("You've hit your session limit · resets 3pm", with_skill_call=True)
+        assert r.error is None
+
+
+class TestLimitStubShapes:
+    @staticmethod
+    def _parse(text: str):
+        return _parse_stream_json(TestLimitStub._stream(text), duration_seconds=1.0)
+
+    @pytest.mark.parametrize("text", [
+        "You've hit your session limit · resets 3pm",
+        "You have hit your weekly limit",
+        "5-hour limit reached ∙ resets 2am",
+        "Weekly limit reached…",
+        "Session limit reached",
+        'API Error: 500 {"type":"error","error":{"type":"overloaded_error"}}',
+        "API Error: Request timed out.",
+        "\nAPI Error: 429 rate_limit_error",
+        "Overloaded.",
+        "Claude AI usage limit reached|1700000000",
+        "Credit balance is too low",
+        "Invalid API key · Please run /login",
+    ])
+    def test_stub_shapes_abstain(self, text):
+        r = self._parse(text)
+        assert r.error is not None and "usage-limit/overload stub" in r.error
+
+    @pytest.mark.parametrize("text", [
+        "If you hit your rate limit, wait 60 seconds and retry.",
+        "When you hit your API limit, the server returns 429.",
+        "You hit your limit? Use a token bucket.",
+        "Rate limit reached means the server rejected the request.",
+        "Overloaded servers are a common cause of 529s.",
+        "Invalid API keys are rejected with HTTP 401, so rotate them.",
+    ])
+    def test_real_answers_are_scored(self, text):
+        assert self._parse(text).error is None
+
+
+class _FakeProc:
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+        self.stderr = ""
+        self.returncode = 0
+
+
+class TestRunnerArgvAndBreaker:
+    @staticmethod
+    def _runner(monkeypatch, outputs, *, tools=None, seen=None):
+        import evolution.validation.claude_runner as cr
+        from evolution.core.lm_timing_callback import CostLedger
+
+        outputs = list(outputs)
+
+        def fake_run(argv, **kwargs):
+            if seen is not None:
+                seen.append(list(argv))
+            return _FakeProc(outputs.pop(0))
+
+        monkeypatch.setattr(cr.subprocess, "run", fake_run)
+        return ClaudeCodeAgentRunner(tools=tools, require_sandbox=False,
+                                     cost_ledger=CostLedger())
+
+    @staticmethod
+    def _ctx(tmp_path, skills_src=None):
+        from evolution.validation.agent_runner import TaskRunContext
+
+        return TaskRunContext(user_message="m", fixture_dir=tmp_path, skills_src=skills_src)
+
+    @staticmethod
+    def _catalog(tmp_path):
+        cat = tmp_path / "cat"
+        (cat / "a").mkdir(parents=True)
+        (cat / "a" / "SKILL.md").write_text("---\nname: a\ndescription: d\n---\nbody\n")
+        return cat
+
+    @staticmethod
+    def _flag(argv, name):
+        return argv[argv.index(name) + 1] if name in argv else None
+
+    def test_tools_restrict_availability_and_include_skill(self, tmp_path, monkeypatch):
+        seen = []
+        runner = self._runner(monkeypatch, [TestLimitStub._stream("ok")], tools=["Read"],
+                              seen=seen)
+        runner.run(self._ctx(tmp_path, self._catalog(tmp_path)))
+        assert self._flag(seen[0], "--tools") == "Read,Skill"
+        assert self._flag(seen[0], "--allowedTools") == "Read,Skill"
+        assert "--plugin-dir" in seen[0]
+
+    def test_skill_listed_once(self, tmp_path, monkeypatch):
+        seen = []
+        runner = self._runner(monkeypatch, [TestLimitStub._stream("ok")], tools=["Skill"],
+                              seen=seen)
+        runner.run(self._ctx(tmp_path, self._catalog(tmp_path)))
+        assert self._flag(seen[0], "--tools") == "Skill"
+
+    def test_default_run_does_not_restrict_tools(self, tmp_path, monkeypatch):
+        seen = []
+        runner = self._runner(monkeypatch, [TestLimitStub._stream("ok")], seen=seen)
+        runner.run(self._ctx(tmp_path))
+        assert "--tools" not in seen[0]
+        assert "--plugin-dir" not in seen[0]
+        assert self._flag(seen[0], "--allowedTools") == "Read,Edit,Write,Bash,Glob,Grep"
+
+    def test_consecutive_stubs_raise_rate_limited(self, tmp_path, monkeypatch):
+        from evolution.validation.agent_runner import AgentRateLimited
+
+        stub = TestLimitStub._stream("You've hit your session limit · resets 3pm")
+        runner = self._runner(monkeypatch, [stub, stub, stub])
+        assert runner.run(self._ctx(tmp_path)).error is not None
+        assert runner.run(self._ctx(tmp_path)).error is not None
+        with pytest.raises(AgentRateLimited):
+            runner.run(self._ctx(tmp_path))
+
+    def test_a_real_run_resets_the_stub_count(self, tmp_path, monkeypatch):
+        stub = TestLimitStub._stream("You've hit your session limit · resets 3pm")
+        ok = TestLimitStub._stream("fine")
+        runner = self._runner(monkeypatch, [stub, stub, ok, stub, stub])
+        for _ in range(5):
+            runner.run(self._ctx(tmp_path))

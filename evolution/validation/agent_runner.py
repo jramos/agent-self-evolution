@@ -14,6 +14,19 @@ from typing import Literal, Optional, Protocol, TypedDict
 
 AgentCostSource = Literal["actual", "computed", "estimated", "uncaptured"]
 
+# Plugin name ``ClaudeCodeAgentRunner`` stages a task's skill dir under
+# (``--plugin-dir``), so Claude namespaces those skills as ``cl-candidate:<skill>``.
+# Defined here so the skill_select verdict can strip it without importing the runner.
+CANDIDATE_PLUGIN_NAME = "cl-candidate"
+
+
+class AgentRateLimited(BaseException):
+    """The agent backend kept answering with usage-limit/overload stubs.
+
+    A ``BaseException`` (like ``CostCeilingExceeded``) so ``dspy.Evaluate``'s
+    per-call error swallower can't absorb it: every further run would only
+    abstain, so the run stops instead of scoring noise."""
+
 
 class AgentTokens(TypedDict, total=False):
     input_tokens: int
@@ -68,11 +81,10 @@ class TaskRunContext:
     ``fixture_dir`` is the per-task ``mkdtemp`` directory the validator
     populated from ``Task.fixture_setup`` before calling the runner.
 
-    ``skills_src`` is the directory whose contents should be staged into
-    the runner's per-task sandbox under ``skills/`` — used for skill-side
-    closed-loop where the installer maintains a persistent writable
-    copy of the candidate skill that needs to be re-staged into each
-    task's ephemeral sandbox.
+    ``skills_src`` is a skill dir (``<skill>/SKILL.md`` entries) the runner
+    stages into the per-task sandbox: a row's fixture skill, the skill
+    installer's evolved candidate, or a run-wide routing catalog. Hermes
+    copies it under ``skills/``; Claude wraps it as the ``cl-candidate`` plugin.
     """
 
     user_message: str

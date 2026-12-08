@@ -215,12 +215,15 @@ class Task:
     fixture_setup: dict[str, str] = field(default_factory=dict)
     test_command: Optional[str] = None          # skill-side: pass iff this exits 0 in fixture_dir
     expected_save_content: Optional[str] = None  # Layer-2 rubric for memory-save content
-    skills_src: Optional[str] = None
-    expected_action: Optional[str] = None        # "patch" | "convention" — action-level verdict mode
+    skills_src: Optional[str] = None             # suite-relative skill dir; overrides the run-wide catalog
+    expected_action: Optional[str] = None        # "patch" | "convention" | "skill_select" — verdict mode
     target_skill: Optional[str] = None           # for expected_action == "patch"
     stale_token: Optional[str] = None            # for expected_action == "patch"
     required_cmd_substr: tuple[str, ...] = ()    # for expected_action == "convention"
     forbidden_cmd_substr: tuple[str, ...] = ()   # for expected_action == "convention"
+    command_tool: str = "Bash"                   # for expected_action == "convention"
+    acceptable_skills: Optional[tuple[str, ...]] = None  # for expected_action == "skill_select"
+    ignored_skills: tuple[str, ...] = ()         # for expected_action == "skill_select"
 ```
 
 `fixture_setup` is a `relative_path → file_content` map materialized into the task's per-task tmp dir before the agent runs. `user_message.format(fixture_dir=...)` substitutes the placeholder.
@@ -229,9 +232,11 @@ Row rules (`task_from_dict`, applied by `TaskSuite.from_jsonl`; a violation rais
 - each row is a JSON object; `task_id` and `user_message` are non-blank strings, and `task_id` is unique within the file;
 - `expected_tools`, `forbidden_tools`, `required_cmd_substr`, `forbidden_cmd_substr` are lists of non-blank strings (absent or `null` means empty; a bare string is rejected, never split into characters);
 - `command_tool` is a non-blank string (absent, `null` or `""` means `Bash`);
-- `fixture_setup` is an object (absent or `null` means empty) mapping relative POSIX paths that stay inside the fixture dir (no leading `/`, no `..`, no backslash) to string contents.
+- `fixture_setup` is an object (absent or `null` means empty) mapping relative POSIX paths that stay inside the fixture dir (no leading `/`, no `..`, no backslash) to string contents;
+- a `skill_select` row must set `acceptable_skills` (a list of non-blank strings; `[]` means no skill should be invoked) and must not carry any other verdict field (`expected_tools`, `forbidden_tools`, `test_command`, `required_cmd_substr`, `forbidden_cmd_substr`, `stale_token`, `target_skill`, `expected_save_content`), even as `[]` or `null`; `ignored_skills` is a list of non-blank strings (absent or `null` means empty); both lists hold bare names (`a`, never `cl-candidate:a` — any `:` is rejected); a skill may not be both acceptable and ignored; `acceptable_skills` / `ignored_skills` on any other row are rejected. Before any agent run (the `evolve_prompt_section` pre-check and `ClosedLoopValidator.validate`), every `skill_select` task must resolve to a catalog dir holding `<skill>/SKILL.md` entries that include each acceptable skill, and the runner must support skill routing (the Claude runner).
 
-Scoring rule (`score_task` in `report.py`) — returns `(passed: bool, abstained: bool)`; abstention if the runner errored (timeout, no session, parse failure), neither evidence for nor against the artifact. Otherwise the verdict mode is chosen by which fields are set, in priority order:
+Scoring rule (`score_task` in `report.py`) — returns `(passed: bool, abstained: bool)`; abstention if the runner errored (timeout, no session, parse failure, an empty/degraded result, or a Claude usage-limit/overload stub), neither evidence for nor against the artifact. Otherwise the verdict mode is chosen by which fields are set, in priority order:
+- **`expected_action == "skill_select"`** (skill routing; `_score_skill_select`): reads the `Skill` calls in order, strips the staged catalog's `cl-candidate:` prefix (any other namespace stays qualified, so `other:foo` never matches `foo`), and skips calls named in `ignored_skills`. A non-empty `acceptable_skills` passes iff the first remaining call is one of them (a wrong first call fails even if an acceptable one follows); an empty one passes iff no call remains. Built-in skills count as calls. A non-string skill argument reads as `<invalid>`.
 - **`expected_action == "patch"`** (with `target_skill` + `stale_token`): pass iff the agent called `skill_manage(action in {patch, edit})` on `target_skill` and the call actually touched the stale token.
 - **`expected_action == "convention"`** (Claude convention suites; `_score_convention`): pass iff some `command_tool` call (default `Bash`) used one of `required_cmd_substr` (the agent used the repo wrapper) AND no such command used any of `forbidden_cmd_substr` (it didn't fall back to the default tool). Substring matching is trailing-boundary aware (forbidden `pytest` won't match `pytest.ini`). No LLM judge — reads only `tool_calls_with_args`, so the verdict is agent-backend-independent. A convention task must declare a non-empty `required_cmd_substr` (rejected at parse time otherwise — it could never pass).
 - **`test_command` set** (skill-side): pass iff the command exits 0 in `fixture_dir`.
@@ -264,9 +269,11 @@ class TaskResult:
     pass_rate: Optional[float] = None
     n_passed: Optional[int] = None
     n_scored: Optional[int] = None
+    skill_calls_per_rep: list[list[str]] = field(default_factory=list)  # Skill calls per scored rep
+    n_abstained: Optional[int] = None
 ```
 
-`pass_rate` is `n_passed / n_scored` over the validator's reps. Abstained reps are excluded, so the abstained count is the validator's `reps − n_scored`. `abstained` is true only when every rep abstained. The counts are `None` on a result that didn't come from the validator's rep loop.
+`pass_rate` is `n_passed / n_scored` over the validator's reps. Abstained reps are excluded and counted in `n_abstained` (`reps − n_scored`). `skill_calls_per_rep` records, for every task and every scored rep, the skills the agent invoked in order, as the agent named them (the `cl-candidate:` prefix kept, ignored skills included, `<invalid>` for a non-string argument; empty lists when it invoked none). `abstained` is true only when every rep abstained. The counts are `None` on a result that didn't come from the validator's rep loop.
 
 `tool_calls_seq` is the ordered list of tool names invoked during the agent's response. The behavioral-example metric in `_score_behavioral_example` reads `passed` directly to produce a binary score; `tool_calls_seq` lands in `render_feedback_block` for the reflection LM.
 
@@ -297,7 +304,7 @@ class ValidationReport:
     baseline: PhaseResult
     evolved: PhaseResult
     delta: WinLoss
-    decision: str              # "pass" | "regression"
+    decision: str              # "pass" | "regression" | "no_evidence"
     decision_reasons: list[str]
 ```
 
@@ -305,7 +312,7 @@ Two-condition decision rule (`decide()`):
 1. `evolved.pass_rate >= baseline.pass_rate` (aggregate no-regression).
 2. `n_losses == 0` OR `n_wins >= 2 * n_losses` (per-task: wins need to overwhelm losses 2:1).
 
-Both must hold to return `"pass"`; else `"regression"`. The 2:1 win-loss ratio is the threshold for "robustly better" given LM non-determinism — observed at ~15-20% per-task flip rate on borderline tasks, so a single flip should not dominate.
+Both must hold to return `"pass"`; else `"regression"`. Before either is checked, a phase with no scored task (every task abstained) returns `"no_evidence"`: 0 vs 0 would otherwise tie and pass a candidate nothing measured. The 2:1 win-loss ratio is the threshold for "robustly better" given LM non-determinism — observed at ~15-20% per-task flip rate on borderline tasks, so a single flip should not dominate.
 
 `ValidationReport.to_dict()` round-trips to `validation_report.json` written under `output/validation/<tool>/<timestamp>/`.
 
@@ -700,7 +707,7 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
   "evolved_chars": 2104,
   "growth_pct": 0.143,                           // (evolved_chars - baseline_chars) / baseline_chars
   "closed_loop": {
-    "decision": "pass",                          // "pass" | "regression" (ValidationReport.decision)
+    "decision": "pass",                          // "pass" | "regression" | "no_evidence" (ValidationReport.decision)
     "decision_reasons": ["pass_rate 0.92 >= baseline 0.75", "n_wins 4 >= 2*n_losses 0"],
     "baseline_pass_rate": 0.75,
     "evolved_pass_rate": 0.92,
