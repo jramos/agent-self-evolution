@@ -20,7 +20,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Protocol
+from typing import Optional, Protocol
 
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.tools.hermes_source import HermesToolSource
@@ -268,9 +268,13 @@ class ClaudeAppendPromptInstaller:
     (``--apply``).
     """
 
-    def __init__(self, *, workdir: Path, baseline_text: str) -> None:
+    def __init__(
+        self, *, workdir: Path, baseline_text: str, skills_src: Optional[Path] = None
+    ) -> None:
         if not workdir.is_dir():
             raise NotADirectoryError(f"workdir not found or not a directory: {workdir}")
+        # Run-wide skill catalog staged for every task that doesn't name its own.
+        self.skills_src: Optional[Path] = skills_src
         self.target_path: Path = workdir / "append_system_prompt.txt"
         atomic_write_bytes(self.target_path, baseline_text.encode("utf-8"))
 

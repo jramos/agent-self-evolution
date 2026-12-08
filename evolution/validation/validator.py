@@ -244,10 +244,9 @@ class ClosedLoopValidator:
         # ``skills_src`` (e.g. systematic_debugging) run with the candidate skill
         # never delivered, silently scoring a no-op. Tool/prompt installers expose no
         # ``skills_src`` (``getattr`` → None), so their behavior is unchanged.
-        if task.skills_src and suite_dir is not None:
-            skills_src = suite_dir / task.skills_src
-        else:
-            skills_src = getattr(self.installer, "skills_src", None)
+        skills_src = resolve_task_skills_src(
+            task, suite_dir=suite_dir, default=getattr(self.installer, "skills_src", None)
+        )
         n_pass = 0
         n_abstain = 0
         last_run = None
@@ -305,6 +304,27 @@ class ClosedLoopValidator:
             skill_calls_per_rep=skill_calls_per_rep,
             n_abstained=n_abstain,
         )
+
+
+def resolve_task_skills_src(
+    task: Task, *, suite_dir: Optional[Path], default: Optional[Path]
+) -> Optional[Path]:
+    """The skill dir a task's agent run gets: the row's own ``skills_src``
+    (suite-relative) when set, otherwise ``default`` (the run-wide catalog)."""
+    if task.skills_src and suite_dir is not None:
+        return suite_dir / task.skills_src
+    return default
+
+
+def validate_skills_catalog(path: Path) -> None:
+    """Raise ``ValueError`` unless ``path`` is a dir holding at least one
+    ``<skill>/SKILL.md``. The runner silently stages nothing for anything else,
+    so every routing task would score as "no skill invoked"."""
+    path = Path(path)
+    if not path.is_dir():
+        raise ValueError(f"skill catalog {path} is not a directory")
+    if not any(path.glob("*/SKILL.md")):
+        raise ValueError(f"skill catalog {path} has no <skill>/SKILL.md")
 
 
 def _refuse_if_stale_backup_exists(

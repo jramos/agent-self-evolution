@@ -55,6 +55,8 @@ uv run python -m evolution.prompts.evolve_prompt_section \
     --tasks evolution/validation/suites/claude_conventions.jsonl --agent-model sonnet --apply
 ```
 
+Skill-routing suites (`skill_select` tasks: did the agent invoke the right skill first, or none on an unrelated request) take a run-wide skill catalog and tool set: add `--skills-src <dir-of-skills> --agent-allowed-tools Skill`.
+
 Full usage guide for every target (tools, prompts, session-history evals, tuning, shipping) → **[docs/usage.md](docs/usage.md)** · all CLI flags → **[docs/interfaces.md](docs/interfaces.md)** · or run `--help` on any command.
 
 ## What You Can Evolve

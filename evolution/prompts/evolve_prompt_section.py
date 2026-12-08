@@ -27,7 +27,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import click
 import dspy
@@ -63,7 +63,7 @@ from evolution.core.saturation_check import (
     render_saturation_panel,
     saturation_preflight,
 )
-from evolution.prompts.backend import build_backend
+from evolution.prompts.backend import PromptBackend, build_backend
 from evolution.prompts.prompt_judge import (
     SaveCallJudge,
     ScoreResult,
@@ -81,6 +81,8 @@ from evolution.validation.validator import (
     ClosedLoopValidator,
     ValidationInputs,
     _materialize_fixture,
+    resolve_task_skills_src,
+    validate_skills_catalog,
 )
 
 logging.basicConfig(
@@ -247,21 +249,18 @@ def _run_one_task_score(
     layer2_threshold: float,
     reps: int = 1,
     suite_dir: Optional[Path] = None,
+    default_skills_src: Optional[Path] = None,
 ) -> ScoreResult:
     """Run a task through the agent ``reps`` times, returning mean pass rate.
 
     Abstentions are excluded from the denominator; all-abstain scores 0.0.
     reps=1 reproduces the legacy single-run verdict (score ∈ {0.0, 1.0}).
+    The skill catalog is resolved exactly as the deploy gate resolves it.
     """
     n_pass = 0
     n_abstain = 0
 
-    # ``skills_src`` is a path relative to the suite file's directory.
-    skills_src = (
-        (suite_dir / task.skills_src)
-        if (task.skills_src and suite_dir is not None)
-        else None
-    )
+    skills_src = resolve_task_skills_src(task, suite_dir=suite_dir, default=default_skills_src)
 
     for _ in range(reps):
         with tempfile.TemporaryDirectory(prefix="ps_inner_") as fixture_tmp:
@@ -304,6 +303,49 @@ def _run_one_task_score(
         + (f" ({n_abstain} abstained)" if n_abstain else "")
     )
     return ScoreResult(score=rate, feedback=_synth_feedback(task, observed))
+
+
+def _check_skill_catalogs(suite: TaskSuite, *, default_skills_src: Optional[Path]) -> None:
+    """Before any agent run: every skill_select task must resolve to a real catalog,
+    or it would score every rep as "no skill invoked"."""
+    suite_dir = suite.path.parent if suite.path is not None else None
+    for task in suite.tasks:
+        if task.expected_action != "skill_select":
+            continue
+        catalog = resolve_task_skills_src(task, suite_dir=suite_dir, default=default_skills_src)
+        if catalog is None:
+            raise ValueError(
+                f"skill_select task {task.task_id!r} has no skill catalog: set the row's "
+                "skills_src or pass --skills-src"
+            )
+        validate_skills_catalog(catalog)
+
+
+def _make_score_task_id(
+    backend: PromptBackend,
+    *,
+    tasks_by_id: dict[str, Task],
+    layer2_factory,
+    layer2_threshold: float,
+    reps: int,
+    suite_dir: Optional[Path],
+) -> Callable[[str], ScoreResult]:
+    """The GEPA inner-loop scorer: one task id → its multi-rep score, run with
+    the backend's runner and its run-wide skill catalog."""
+    default_skills_src = getattr(backend.installer, "skills_src", None)
+
+    def score_task_id(task_id: str) -> ScoreResult:
+        return _run_one_task_score(
+            tasks_by_id[task_id],
+            runner=backend.runner,
+            layer2_factory=layer2_factory,
+            layer2_threshold=layer2_threshold,
+            reps=reps,
+            suite_dir=suite_dir,
+            default_skills_src=default_skills_src,
+        )
+
+    return score_task_id
 
 
 def _synth_feedback(task: Task, observed: str) -> str:
@@ -367,6 +409,8 @@ def evolve_prompt_section(
     baseline_override_file: Optional[Path] = None,
     fitness_reps: int = 1,
     gate_reps: int = 1,
+    skills_src: Optional[Path] = None,
+    agent_allowed_tools: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Evolve one prompt section end-to-end. Returns a summary dict."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -388,6 +432,8 @@ def evolve_prompt_section(
         agent_model=agent_model,
         task_timeout_seconds=task_timeout_seconds,
         baseline_override_file=baseline_override_file,
+        skills_src=skills_src,
+        allowed_tools=agent_allowed_tools,
     )
     baseline_text = backend.baseline_text
     baseline_chars = len(baseline_text)
@@ -399,6 +445,9 @@ def evolve_prompt_section(
             f"split yields a non-empty GEPA trainset and a non-empty deploy-gate "
             f"holdout."
         )
+    _check_skill_catalogs(
+        suite, default_skills_src=getattr(backend.installer, "skills_src", None)
+    )
     train_tasks, holdout_tasks = split_train_holdout(
         suite.tasks, holdout_ratio=holdout_ratio, seed=seed
     )
@@ -486,15 +535,14 @@ def evolve_prompt_section(
         # the user's CLAUDE.md, which only --apply writes (backend.deploy).
         backend.install_candidate(candidate_text)
 
-    def score_task_id(task_id: str) -> ScoreResult:
-        return _run_one_task_score(
-            tasks_by_id[task_id],
-            runner=runner,
-            layer2_factory=layer2_factory,
-            layer2_threshold=layer2_threshold,
-            reps=fitness_reps,
-            suite_dir=suite_dir,
-        )
+    score_task_id = _make_score_task_id(
+        backend,
+        tasks_by_id=tasks_by_id,
+        layer2_factory=layer2_factory,
+        layer2_threshold=layer2_threshold,
+        reps=fitness_reps,
+        suite_dir=suite_dir,
+    )
 
     # One lock serializes splice+run across dspy.Evaluate's thread pool — the
     # spliced prompt_builder.py is a single shared mutable file.
@@ -991,6 +1039,25 @@ def evolve_prompt_section(
     }
 
 
+def _skills_src_option(ctx, param, value: Optional[Path]) -> Optional[Path]:
+    if value is None:
+        return None
+    try:
+        validate_skills_catalog(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+    return value
+
+
+def _allowed_tools_option(ctx, param, value: Optional[str]) -> Optional[list[str]]:
+    if value is None:
+        return None
+    tools = [t.strip() for t in value.split(",")]
+    if not all(tools):
+        raise click.BadParameter(f"empty tool name in {value!r}")
+    return tools
+
+
 @click.command()
 @click.option("--section", "section_name", required=True,
               help="The section to evolve: a prompt_builder.py constant (hermes) or a "
@@ -1057,6 +1124,15 @@ def evolve_prompt_section(
               help="Start evolution from this text instead of the live section "
                    "(e.g. a weakened baseline to create headroom). The live file "
                    "is still backed up + restored; --apply writes the evolved text.")
+@click.option("--skills-src", default=None,
+              type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path),
+              callback=_skills_src_option,
+              help="Skill catalog (a dir of <skill>/SKILL.md) staged for every task that "
+                   "doesn't name its own skills_src (--target claude only).")
+@click.option("--agent-allowed-tools", default=None, callback=_allowed_tools_option,
+              help="Comma-separated tools the claude agent may use, e.g. 'Skill' "
+                   "(--target claude only; default Read,Edit,Write,Bash,Glob,Grep, "
+                   "plus Skill when a catalog is staged).")
 def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
          holdout_ratio, seed,
          max_growth, optimizer_model, reflection_model, eval_model, agent_model,
@@ -1064,8 +1140,10 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
          fitness_reps, gate_reps,
          gepa_minibatch_size, gepa_acceptance, skip_saturation_check,
          force_saturation_check, compile_floor, noise_aware_gate, apply, create_pr_flag,
-         dry_run, output_dir, baseline_override_file):
+         dry_run, output_dir, baseline_override_file, skills_src, agent_allowed_tools):
     """Evolve a system-prompt section via GEPA + closed-loop validation (Hermes or Claude Code)."""
+    if target != "claude" and (skills_src is not None or agent_allowed_tools is not None):
+        raise click.UsageError("--skills-src/--agent-allowed-tools need --target claude")
     result = evolve_prompt_section(
         section_name=section_name,
         hermes_repo=hermes_repo,
@@ -1096,6 +1174,8 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
         dry_run=dry_run,
         output_dir=output_dir,
         baseline_override_file=baseline_override_file,
+        skills_src=skills_src,
+        agent_allowed_tools=agent_allowed_tools,
     )
     sys.exit(0 if result["decision"] in {"deploy", "dry_run"} else 1)
 
