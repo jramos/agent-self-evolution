@@ -76,6 +76,7 @@ from evolution.prompts.prompt_proposer import PromptSectionProposer
 from evolution.validation.agent_runner import AgentRateLimited, AgentRunner, TaskRunContext
 from evolution.validation.artifact_installer import atomic_write_bytes
 from evolution.validation.report import first_routed_skill, score_task
+from evolution.validation.routing import routing_summary
 from evolution.validation.task import Task, TaskSuite, is_pinned, split_train_holdout
 from evolution.validation.validator import (
     ClosedLoopValidator,
@@ -939,6 +940,7 @@ def evolve_prompt_section(
             # field is named neutrally — not "failed".
             "evolved_decision": report.decision,
         }
+    routing = routing_summary(holdout_tasks, report)
     decision_payload = {
         "schema_version": _GATE_SCHEMA_VERSION,
         "decision": "deploy" if deploy else "reject",
@@ -973,6 +975,7 @@ def evolve_prompt_section(
             if floor_deployed else {}
         ),
         **({"val_signal_warning": val_warning} if val_warning is not None else {}),
+        **({"routing": routing} if routing is not None else {}),
         **section_payload,
     }
     gate_path = write_gate_decision(output_dir, decision_payload)

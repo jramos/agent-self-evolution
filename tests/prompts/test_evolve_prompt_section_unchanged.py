@@ -113,6 +113,66 @@ def _run_hermes(tmp_path: Path, evolved: str, reports: list, **kwargs):
     return result, _gate(out), builder, before
 
 
+_POLICY = "When the request fits an installed skill, invoke it first."
+
+
+def _routing_report():
+    from evolution.validation.report import (
+        TaskResult,
+        ValidationReport,
+        compute_win_loss,
+        decide,
+        summarize_phase,
+    )
+
+    def tr(task_id, passed):
+        return TaskResult(task_id=task_id, passed=passed >= 3, abstained=False,
+                          tool_calls_seq=[], duration_seconds=0.0, pass_rate=passed / 5,
+                          n_passed=passed, n_scored=5, n_abstained=0,
+                          skill_calls_per_rep=[[] for _ in range(5)])
+
+    b = summarize_phase([tr("p1", 1), tr("n1", 5)])
+    e = summarize_phase([tr("p1", 5), tr("n1", 5)])
+    wl = compute_win_loss(b, e)
+    decision, reasons = decide(b, e, wl)
+    return ValidationReport(schema_version="1", tool="POLICY", task_suite_path="s",
+                            task_suite_sha256="0", baseline=b, evolved=e, delta=wl,
+                            decision=decision, decision_reasons=reasons)
+
+
+def write_routing_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A one-skill catalog, a pinned skill_select suite and a policy baseline file."""
+    catalog = tmp_path / "catalog"
+    (catalog / "a").mkdir(parents=True)
+    (catalog / "a" / "SKILL.md").write_text("---\nname: a\ndescription: d\n---\nbody\n")
+    rows = [
+        {"task_id": "t1", "user_message": "x", "split": "train"},
+        {"task_id": "p1", "user_message": "y", "split": "holdout"},
+        {"task_id": "n1", "user_message": "z", "split": "holdout", "acceptable_skills": []},
+    ]
+    suite = tmp_path / "routing.jsonl"
+    suite.write_text("".join(
+        json.dumps({"expected_action": "skill_select", "acceptable_skills": ["a"], **r}) + "\n"
+        for r in rows
+    ))
+    policy = tmp_path / "policy.txt"
+    policy.write_text(_POLICY)
+    return catalog, suite, policy
+
+
+def _run_claude_routing(tmp_path: Path, reports: Optional[list] = None, **kwargs):
+    catalog, suite, policy = write_routing_fixture(tmp_path)
+    out = tmp_path / "out"
+    with _stubs("POLICY", _POLICY + " Always.", reports or [_routing_report()]):
+        evolve_prompt_section(
+            section_name="POLICY", hermes_repo=None, tasks_path=suite, target="claude",
+            claude_md=tmp_path / "CLAUDE.md", baseline_override_file=policy,
+            skills_src=catalog, output_dir=out, skip_saturation_check=True, iterations=1,
+            **kwargs,
+        )
+    return out, _gate(out)
+
+
 class TestUnchangedPromptSectionWithoutFloor:
     def test_no_floor_rejects_before_the_gate(self, tmp_path, capsys):
         result, gate, builder, before = _run_hermes(tmp_path, _BASELINE, [], apply=True)
@@ -255,6 +315,20 @@ class TestChangedPromptSection:
         assert _FakeValidator.calls == [changed]
         assert gate["decision"] == "deploy"
         assert result["decision"] == "deploy"
+
+    def test_no_routing_block_for_non_routing_suite(self, tmp_path):
+        changed = "Save durable facts about the user, always."
+        _, gate, _, _ = _run_hermes(tmp_path, changed, [_report("pass", wins=1)])
+        assert "routing" not in gate
+
+    def test_routing_block_written_when_changed_candidate_reaches_gate(self, tmp_path):
+        out, gate = _run_claude_routing(tmp_path)
+        routing = gate["routing"]
+        assert routing["deltas"]["positive"]["pairs"] == 1
+        assert routing["deltas"]["positive"]["mean"] == pytest.approx(0.8)
+        assert routing["deltas"]["negative"]["pairs"] == 1
+        assert routing["arms"]["baseline"]["negative"]["tasks"] == 1
+        assert routing["validity"]["valid"] is True
 
     def test_existing_gate_reject_prints_apply_notice(self, tmp_path, capsys):
         changed = "Save durable facts about the user, always."
