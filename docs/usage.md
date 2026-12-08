@@ -93,7 +93,7 @@ uv run python -m evolution.prompts.evolve_prompt_section \
     --tasks evolution/validation/suites/claude_conventions.jsonl --agent-model sonnet --apply
 ```
 
-Headless runs authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`). The defensible headroom is **project-specific conventions** the base prompt cannot know (e.g. "run tests with `./bin/check`, never `pytest`") — not generic disciplines it already enforces. The verdict is convention adherence (scored from the agent's `Bash` calls, no LLM judge). During evolution the candidate is injected via `--append-system-prompt` inside an OS sandbox (filesystem confined to the task fixture), so your real `CLAUDE.md` is touched only by `--apply`.
+Headless runs authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`). The defensible headroom is **project-specific conventions** the base prompt cannot know (e.g. "run tests with `./bin/check`, never `pytest`") — not generic disciplines it already enforces. The verdict is convention adherence (scored from the agent's `Bash` calls, no LLM judge). Skill-routing suites (`expected_action:"skill_select"`) score which skill the agent invoked first instead; give the run its skill catalog with `--skills-src <dir-of-skills>` (and `--agent-tools Skill` to leave the agent only the `Skill` tool). During evolution the candidate is injected via `--append-system-prompt` inside an OS sandbox (filesystem confined to the task fixture), so your real `CLAUDE.md` is touched only by `--apply`.
 
 ## Mine real session history for evals
 

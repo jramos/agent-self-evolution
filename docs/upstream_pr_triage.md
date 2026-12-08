@@ -1070,11 +1070,16 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   score skill routing. (1) A `skill_select` task passes when the first skill the agent invokes (after
   `ignored_skills`, with the staged catalog's `cl-candidate:` prefix stripped) is in `acceptable_skills`, or, for an
   empty set, when it invokes none; built-ins count as calls and other namespaces never match. Rows that mix in another
-  verdict field are rejected at load. (2) `--skills-src` / `--agent-allowed-tools` give a Claude run one catalog and
-  tool set; the GEPA scorer and the deploy gate resolve each task's catalog through one function, and a routing task
-  without a valid catalog fails before any agent runs. (3) Reflection feedback names the skill invoked first per run.
-  (4) A no-tool-call usage-limit/overload reply abstains — anchored shapes only, because the probe's looser rule
-  abstained 37 real answers that mentioned rate limits. Re-scoring the probe's 336 recorded Stage 2 runs with the
+  verdict field, or a namespaced skill name, are rejected at load. (2) `--skills-src` / `--agent-tools` give a
+  Claude run one catalog and tool set (`--agent-tools` passes `--tools`: the runner's `--allowedTools` is only a
+  permission allowlist, moot under `bypassPermissions` — so the probe's "Skill only" arms in fact had every
+  built-in tool). The GEPA scorer and the deploy gate resolve each task's catalog through one function, and
+  every `ClosedLoopValidator` caller refuses a routing task without a valid catalog containing its acceptable
+  skills, or on a runner that emits no `Skill` calls, before any agent runs. (3) Reflection feedback names the
+  skill invoked first per run. (4) A no-tool-call reply that is wholly a usage-limit/overload/auth stub abstains
+  (whole-reply shapes only, because the probe's looser rule abstained 37 real answers that mentioned rate
+  limits); three in a row abort the run (`agent_rate_limited`), and a gate phase with no scored task decides
+  `no_evidence` instead of passing on 0 vs 0. Re-scoring the probe's 336 recorded Stage 2 runs with the
   production verdict agrees on all 336 (routing classification only; that data has no abstentions). Part 2 (the
   routing suite, a pinned split, the gate's routing summary, `--max-growth` reaching the proposer and a saturation
   ceiling) and the paid run remain.
