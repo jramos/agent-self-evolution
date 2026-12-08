@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,15 @@ from evolution.validation.agent_runner import (
 
 DEFAULT_CLAUDE_TIMEOUT_SECONDS = 300
 _DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Bash", "Glob", "Grep"]
+# Deliberately narrow, anchored shapes: a real answer that merely discusses rate
+# limits or HTTP 429 must still be scored.
+_LIMIT_STUB_RE = re.compile(
+    r"\A(?:api error: (?:429|529)\b"
+    r"|.{0,80}\bhit your (?:\w+ )?limit\b"
+    r"|claude ai usage limit reached"
+    r"|overloaded(?:_error)?\s*\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
 # Temp roots the agent (and claude itself) legitimately writes to, beyond the
 # fixture dir + per-run HOME. macOS canonicalizes /tmp and /var/folders under /private.
 
@@ -295,6 +305,10 @@ def _parse_stream_json(
     if err is None and not tool_calls_seq and not final_text.strip() \
             and (tokens.get("input_tokens", 0) + tokens.get("output_tokens", 0)) == 0:
         err = "claude returned an empty/degraded result (no tools, text, or tokens)"
+    # A usage-limit or overload reply is a normal-looking result with no tool calls;
+    # scored as-is it fails every positive and passes every negative routing task.
+    if err is None and not tool_calls_seq and _LIMIT_STUB_RE.search(final_text.strip()):
+        err = f"claude returned a usage-limit/overload stub: {final_text.strip()[:120]}"
 
     if cost is not None and cost > 0:
         agent_cost, source = cost, "actual"

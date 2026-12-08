@@ -124,3 +124,50 @@ def test_unsandboxed_allowed_when_waived(monkeypatch):
     runner = ClaudeCodeAgentRunner(require_sandbox=False)
     argv = runner._wrap_in_sandbox(["claude", "-p", "hi"], write_roots=[Path("/x")])
     assert argv == ["claude", "-p", "hi"]
+
+
+class TestLimitStub:
+    @staticmethod
+    def _stream(text: str, *, with_skill_call: bool = False) -> str:
+        import json
+
+        events = [{"type": "system", "subtype": "init", "model": "claude-sonnet-4-6"}]
+        if with_skill_call:
+            events.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Skill", "input": {"skill": "cl-candidate:a"}},
+            ]}})
+        events.append({"type": "result", "subtype": "success", "is_error": False,
+                       "result": text, "total_cost_usd": 0.001,
+                       "usage": {"input_tokens": 10, "output_tokens": 5}})
+        return "\n".join(json.dumps(e) for e in events)
+
+    def _parse(self, text: str, **kw):
+        return _parse_stream_json(self._stream(text, **kw), duration_seconds=1.0)
+
+    def test_session_limit_stub_abstains(self):
+        r = self._parse("You've hit your session limit · resets 3pm")
+        assert r.error is not None
+        assert r.error.startswith("claude returned a usage-limit/overload stub")
+
+    def test_overload_api_error_abstains(self):
+        r = self._parse('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}')
+        assert r.error is not None
+
+    def test_rate_limit_api_error_abstains(self):
+        assert self._parse("API Error: 429 rate_limit_error").error is not None
+
+    def test_bare_overloaded_abstains(self):
+        assert self._parse("Overloaded").error is not None
+        assert self._parse("Overloaded servers are a common cause of 529s.").error is None
+
+    def test_short_answer_about_429_is_not_a_stub(self):
+        text = "HTTP 429 means Too Many Requests; back off and retry with a rate limit."
+        assert self._parse(text).error is None
+
+    def test_long_answer_discussing_rate_limits_is_not_a_stub(self):
+        text = ("When an API is overloaded you should add a rate limit. " * 40)[:2000]
+        assert self._parse(text).error is None
+
+    def test_stub_text_with_tool_calls_is_not_a_stub(self):
+        r = self._parse("You've hit your session limit · resets 3pm", with_skill_call=True)
+        assert r.error is None
