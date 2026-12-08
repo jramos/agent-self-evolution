@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
+
+if TYPE_CHECKING:
+    from evolution.validation.task import TaskSuite
 
 
 def evaluate_regression_guard(
@@ -63,31 +66,36 @@ def evaluate_regression_guard(
 def run_regression_guard(
     *,
     validator,
-    suite_path: Path,
     artifact_name: str,
     baseline_text: str,
     candidate_text: str,
     reps: int,
+    suite: Optional[TaskSuite] = None,
+    suite_path: Optional[Path] = None,
     artifact_writer: Optional[Callable[[str, Path], None]] = None,
     artifact_suffix: str = ".md",
 ) -> dict[str, Any]:
     """Run the baseline and candidate artifacts over the full suite and return
     the guard block (``ran``, the unanimity-rule fields, ``suite_sha256``).
 
-    ``artifact_writer`` stages each text in the form the validator's installer
-    consumes (default: the text unchanged, e.g. a whole SKILL.md); the suffix
-    matters because installers dispatch on it. The suite is read from disk, so
-    every task can act as a guard.
+    Pass exactly one of ``suite`` (an already-loaded full suite) or
+    ``suite_path``. Either way it must be the whole suite, not a split, so
+    every task can act as a guard. ``artifact_writer`` stages each text in the
+    form the validator's installer consumes (default: the text unchanged, e.g.
+    a whole SKILL.md); the suffix matters because installers dispatch on it.
     """
     if reps < 1:
         raise ValueError(f"regression guard reps must be >= 1, got {reps}")
+    if (suite is None) == (suite_path is None):
+        raise ValueError("regression guard needs exactly one of suite or suite_path")
 
     from evolution.core.closed_loop_feedback import write_text_artifact
     from evolution.validation.task import TaskSuite
     from evolution.validation.validator import ValidationInputs
 
     write = artifact_writer or write_text_artifact
-    suite = TaskSuite.from_jsonl(suite_path)
+    if suite is None:
+        suite = TaskSuite.from_jsonl(suite_path)
     with tempfile.TemporaryDirectory(prefix="regression_guard_") as tmp:
         baseline_path = Path(tmp) / f"baseline{artifact_suffix}"
         candidate_path = Path(tmp) / f"candidate{artifact_suffix}"

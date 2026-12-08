@@ -91,6 +91,7 @@ from evolution.core.power_report import (
 )
 from evolution.core.stats import paired_bootstrap
 from evolution.core.fitness import LLMJudge, make_skill_fitness_metric
+from evolution.core.credentials import redact_new_credentials
 from evolution.core.constraints import (
     ConstraintResult,
     ConstraintValidator,
@@ -696,8 +697,9 @@ def _maybe_build_closed_loop_cache_skill(
         agent_model=agent_model,
         agent_timeout_seconds=agent_timeout_seconds,
     )
-    # suite_override (the --compile-floor holdout split) scopes baseline/evolved/
-    # floor scoring to the same held-out tasks; default reads the whole suite.
+    # suite_override is the run's loaded suite, or its --compile-floor holdout
+    # split so baseline/evolved/floor scoring stays on held-out tasks;
+    # suite_path is read only when no suite is given.
     suite = suite_override if suite_override is not None else TaskSuite.from_jsonl(suite_path)
     return ClosedLoopFeedbackCache(
         validator=validator,
@@ -716,15 +718,15 @@ def _maybe_build_closed_loop_cache_skill(
 def _load_behavioral_examples_from_suite(
     suite_path: Path, *, suite_override: "Optional[TaskSuite]" = None
 ) -> list:
-    """Build behavioral dspy.Examples from a suite file.
+    """Build behavioral dspy.Examples from the run's loaded suite.
 
     Uses ``task_field="task_input"`` so the examples are shape-compatible
     with ``SkillModule.forward(task_input=...)`` — tool-side uses ``"task"``.
     Local-import path keeps the validation stack out of the cold path.
 
-    ``suite_override`` (the --compile-floor train split) restricts GEPA's
-    behavioral examples to the train tasks so it never trains on the floor's
-    holdout; default reads the whole suite.
+    ``suite_override`` is that suite, or its --compile-floor train split so
+    GEPA never trains on the floor's holdout; ``suite_path`` is read only
+    when no suite is given.
     """
     from evolution.core.behavioral_example import build_behavioral_examples
     from evolution.validation.task import TaskSuite
@@ -895,6 +897,20 @@ def evolve(
     console.print(f"  Name: {skill['name']}")
     console.print(f"  Size: {len(skill['raw']):,} chars")
     console.print(f"  Description: {skill['description'][:80]}...")
+
+    # Every candidate is reassembled under the baseline's header, so a header
+    # that fails here fails every candidate: stop before anything is spent.
+    header_check = next(
+        c for c in ConstraintValidator(config).validate_static(
+            reassemble_skill(skill["frontmatter"], skill["body"]), "skill",
+        ) if c.constraint_name == "skill_structure"
+    )
+    if not header_check.passed:
+        console.print(
+            f"[red]✗ {skill_path} has no usable header ({header_check.message}); every evolved "
+            "candidate would inherit it and fail skill_structure. Fix the header and re-run.[/red]"
+        )
+        sys.exit(1)
 
     if dry_run:
         resolved_budget = _resolve_budget(iterations, budget)
@@ -1096,16 +1112,21 @@ def evolve(
             # derived from — never in-sample. The cache's suite becomes the
             # holdout; GEPA's behavioral examples come from train only.
             floor_text: Optional[str] = None
-            cl_holdout_suite = None
-            cl_train_suite = None
-            if compile_floor and closed_loop_suite_path is not None:
+            closed_loop_suite = None
+            if closed_loop_suite_path is not None:
+                from evolution.validation.task import TaskSuite
+
+                closed_loop_suite = TaskSuite.from_jsonl(closed_loop_suite_path)
+            cl_holdout_suite = closed_loop_suite
+            cl_train_suite = closed_loop_suite
+            if compile_floor and closed_loop_suite is not None:
                 from evolution.validation.suite_compiler import (
                     assert_no_holdout_leakage,
                     compile_suite_floor,
                 )
-                from evolution.validation.task import TaskSuite, split_train_holdout
+                from evolution.validation.task import split_train_holdout
 
-                _cl_suite = TaskSuite.from_jsonl(closed_loop_suite_path)
+                _cl_suite = closed_loop_suite
                 _cl_train, _cl_holdout = split_train_holdout(
                     _cl_suite.tasks, holdout_ratio=config.holdout_ratio, seed=config.seed
                 )
@@ -1337,8 +1358,8 @@ def evolve(
                         candidates=details.candidates,
                         val_aggregate_scores=details.val_aggregate_scores,
                         n_val=len(valset),
-                        static_validator=lambda txt: validator.validate_static(
-                            reassemble_skill(skill["frontmatter"], txt), "skill",
+                        static_validator=lambda txt: validator.validate_candidate_static(
+                            reassemble_skill(skill["frontmatter"], txt), "skill", baseline=skill["raw"],
                         ),
                         gepa_default_idx=details.best_idx,
                         epsilon=knee_point_epsilon,
@@ -1428,7 +1449,7 @@ def evolve(
             # Fail-fast on broken artifacts before spending judge-call budget on
             # the holdout. Growth-with-quality is checked after the holdout.
             console.print("\n[bold]Validating evolved skill (static checks)[/bold]")
-            static_constraints = validator.validate_static(evolved_full, "skill")
+            static_constraints = validator.validate_candidate_static(evolved_full, "skill", baseline=skill["raw"])
             static_pass = True
             for c in static_constraints:
                 icon = "✓" if c.passed else "✗"
@@ -1440,7 +1461,7 @@ def evolve(
             if not static_pass:
                 console.print("[red]✗ Evolved skill FAILED static constraints — not deploying[/red]")
                 failed_path = output_dir / "evolved_FAILED.md"
-                failed_path.write_text(evolved_full)
+                failed_path.write_text(redact_new_credentials(evolved_full, skill["raw"]))
                 write_gate_decision(output_dir, {
                     "schema_version": "5",
                     "decision": "reject",
@@ -1668,7 +1689,7 @@ def evolve(
                         growth_pct=floor_growth_pct,
                         noise_floor_passes=cl_noise_floor_passes,
                     )
-                    _floor_static = validator.validate_static(floor_full, "skill")
+                    _floor_static = validator.validate_candidate_static(floor_full, "skill", baseline=skill["raw"])
                     _floor_ceiling = validator._check_absolute_chars(floor_full, baseline_chars)
                     _floor_static_failures = [c for c in _floor_static if not c.passed]
                     _floor_ok = (
@@ -1811,7 +1832,7 @@ def evolve(
                             )
                             regression_guard_block = run_regression_guard(
                                 validator=guard_validator,
-                                suite_path=closed_loop_suite_path,
+                                suite=closed_loop_suite,
                                 artifact_name=skill_name,
                                 baseline_text=skill["raw"],
                                 candidate_text=deployed_full,

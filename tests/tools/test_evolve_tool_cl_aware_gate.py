@@ -35,6 +35,7 @@ from evolution.validation.report import (
 
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
+SUITE_FIXTURE = Path(__file__).parent.parent / "fixtures" / "closed_loop_suites" / "two_tasks.jsonl"
 
 
 @pytest.fixture
@@ -244,20 +245,19 @@ def _run_evolve(
         eval_dataset_size=30,
         holdout_ratio=0.5,
         quality_gate="non-inferiority",
-        closed_loop_suite_path=Path("/fake/suite.jsonl"),
+        closed_loop_suite_path=SUITE_FIXTURE,
         closed_loop_hermes_repo=Path("/fake/hermes"),
-        # mode="feedback" avoids _load_behavioral_examples_from_suite,
-        # which would read the suite file on disk. The deploy-gate
-        # CL-primary branch is mode-agnostic; it pulls verdicts via
-        # closed_loop_cache.force_run regardless.
+        # mode="feedback" keeps behavioral examples out of the trainset.
+        # The deploy-gate CL-primary branch is mode-agnostic; it pulls
+        # verdicts via closed_loop_cache.force_run regardless.
         closed_loop_mode="feedback",
         closed_loop_in_valset=False,
         closed_loop_agent_model="openai/gpt-5-mini",
         max_total_cost_usd=5.0,
         skip_preflight=True,
         output_dir=output_dir,
-        # The guard is on by default with a suite and would read the fake
-        # suite path; guard tests opt back in.
+        # The guard is on by default with a suite and would build a real
+        # validator; guard tests opt back in with a fake one.
         regression_guard=False,
     )
     if extra_kwargs:

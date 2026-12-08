@@ -138,7 +138,7 @@ sequenceDiagram
     GEPA-->>CLI: optimized_module with detailed_results
 
     CLI->>Knee: select_knee_point(candidates, val_scores, n_val, validator)
-    Knee->>Val: validate_static for each band candidate (asc body chars)
+    Knee->>Val: validate_candidate_static for each band candidate (asc body chars)
     Knee-->>CLI: CandidatePick — picked_idx, body_chars, fallback=knee
     CLI->>SM: optimized_module = SkillModule(knee_pick.skill_text)
 ```
@@ -158,7 +158,7 @@ sequenceDiagram
     participant U as User
 
     CLI->>CLI: evolved_full = reassemble_skill(frontmatter, evolved_body)
-    CLI->>Val: validate_static(evolved_full, "skill")
+    CLI->>Val: validate_candidate_static(evolved_full, "skill", skill.raw)
     Val-->>CLI: pass
 
     alt Phase B.5 cached baseline_per_example
@@ -220,7 +220,7 @@ sequenceDiagram
 
     Note over CLI: §6+§7 Reassemble + static
     CLI->>CLI: evolved_full = reassemble_skill(frontmatter, evolved_body)
-    CLI->>Val: validate_static(evolved_full, "skill")
+    CLI->>Val: validate_candidate_static(evolved_full, "skill", skill.raw)
     Val-->>CLI: [size_limit ✗ "Size exceeded: 16500/15000 chars"]
 
     CLI->>FS: write evolved_FAILED.md
@@ -381,7 +381,7 @@ sequenceDiagram
     GEPA->>Prop: mutate sentinel-delimited region only
     GEPA-->>CLI: optimized_module with detailed_results
     CLI->>CLI: deploy candidate = details.candidates[details.best_idx] (GEPA val-argmax)
-    CLI->>Val: validate_static(evolved_description, "tool_description")
+    CLI->>Val: validate_candidate_static(evolved_description, "tool_description", baseline)
     Val-->>CLI: pass
     CLI->>Eval: evaluate baseline + evolved on holdout
     Eval-->>CLI: per-example judge scores

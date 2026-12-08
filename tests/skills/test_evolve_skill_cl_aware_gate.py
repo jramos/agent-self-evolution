@@ -42,6 +42,7 @@ from evolution.validation.report import (
     WinLoss,
 )
 
+SUITE_FIXTURE = Path(__file__).parent.parent / "fixtures" / "closed_loop_suites" / "two_tasks.jsonl"
 
 # Demo SKILL.md used as the baseline. Kept tiny + stable so the
 # growth-pct math in every test is predictable. Lengths:
@@ -270,7 +271,7 @@ def _run_evolve(
         eval_dataset_size=50,
         holdout_ratio=0.2,
         quality_gate="non-inferiority",
-        closed_loop_suite_path=Path("/fake/suite.jsonl"),
+        closed_loop_suite_path=SUITE_FIXTURE,
         closed_loop_mode="feedback",
         closed_loop_in_valset=False,
         closed_loop_agent_model="openai/gpt-5-mini",

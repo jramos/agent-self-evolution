@@ -1050,6 +1050,22 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   descriptions buy at most a modest gain, while one policy sentence nearly closes the gap, so a skill-description
   evolver is not worth building; the lever belongs to prompt-section evolution (follow-up row). Probe code, data and
   results stay local (`spikes/skill_routing_probe/`).
+- **2026-12-07** — hardening batch (four parked items) **done**, $0. (1) **Suite once:** each evolver parses the
+  closed-loop suite once and passes that `TaskSuite` (or its compile-floor train/holdout view) to the feedback cache,
+  the behavioural loader and the regression guard (always the full suite); the reflection-feedback renderer reads task
+  messages from the cache instead of re-reading the file per report. (2) **Unterminated header:** frontmatter parsing
+  moved to `evolution/core/frontmatter.py` (byte-identical split, pinned by an equivalence test), and
+  `skill_structure` now requires the closing `---` line and reads `name:` / `description:` from inside the header, not
+  anywhere in the first 500 characters. (3) **#51:** `load_skill` accepts a skill directory. (4) **#137:** a
+  `no_new_credentials` check on every skill and tool candidate path (knee-point validator, final candidate, compiled
+  floor, tool description) — strict key shapes only, net-new against the baseline so an artifact that already
+  documents a key is never blocked, and the failure names kinds, never the key. On the installed public skills the
+  patterns match 0 of 258 `SKILL.md` files. Not detected: keys split across lines or encoded. Review fixes:
+  a private key needs its base64 body and is compared by content (a different key under a header the baseline
+  already shows is new; a header mentioned in prose is not a key); Anthropic OAuth (`oat`/`ort`/`sid`) and
+  four-part Slack user tokens are matched; a key after `:-` (a shell default) is matched; AWS's documented
+  `…EXAMPLE` key is not; a rejected candidate's `evolved_FAILED.*` has each new credential redacted; and a skill
+  whose baseline header no candidate could pass (unclosed or missing) aborts before any spend.
 
 ## Action items (open)
 
@@ -1094,19 +1110,12 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 
 ## Optional / low-value (parked)
 
-- **Load the closed-loop suite once per run** (found while fixing the lineage suite hash) — the skill evolver's feedback cache, compiled-floor split and regression guard each read the suite file separately, so a file edited mid-run could be scored with different bytes in different phases. Lineage now records the cache's hash and the guard records its own, so drift is detectable after the fact; loading once and passing the `TaskSuite` around would prevent it.
-
 - **Quoted tokens as code units in the deletion report** (tool-path follow-up) — a removed parameter name or example token inside a kept sentence (`'@e5'`) is listed only 38% of the time, at either granularity, because only backticked spans count as code. Needs its own false-positive check before it ships.
 
 - **`load_skill` name/description scan** (frontmatter-split follow-up) — a line-prefix scan reads
   `description: >` or `|` (9 of the 359 installed skills) as `>` / `|`, and a nested `name:` key can
   win over the top-level one. Its only consumer is two console lines in `evolve_skill`, so it is
   cosmetic; revisit if anything starts reading `name` or `description` for a decision.
-- **Unterminated header passes the static check** (frontmatter-split follow-up) —
-  `constraints._check_skill_structure` checks for a leading `---` and the substrings `name:` and
-  `description:` in the first 500 characters, so a header with no closing line passes, though Hermes
-  reads the file as headerless. Pre-existing and independent of the split; no reassembled file can
-  hit it, since `reassemble_skill` always closes the header.
 - **BOM and `...` closers** (frontmatter-split follow-up) — no installed skill uses either, and
   `split_frontmatter` supports neither.
 
@@ -1117,9 +1126,6 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
   *diagnostic* into `evolution/core/stats.py` (our code even notes "BCa is the upgrade
   path once N≥20"). **Not** as the deploy gate — our CI-lower-bound non-inferiority gate
   is deliberately tuned for the small-N holdout regime and stays.
-- **#51** — one-line `load_skill` dir-path guard (`evolution/skills/skill_module.py`).
-- **#137** — a `_check_no_secrets` *skill* constraint (we scan secrets on the import path
-  but not in `ConstraintValidator`).
 - **#69** — its only salvageable idea is a ~50-line TF-IDF/embedding "purpose-drift" gate.
   Reimplement against our `quality_gate.py`/`constraints.py` if ever wanted —
   **do not merge the PR** (see do-not-merge below).
@@ -1210,8 +1216,8 @@ These commit material that violates our non-exposure posture; never import them:
 For traceability of this cycle. Disposition key: A=adopt, R=rebuild, I=investigate,
 S=skip (already covered / superseded), X=do-not-merge.
 
-- **Constraint-validator / skill-assembly**: #7 S, #23 S, #50 S, #51 (R, dir guard), #53 S, #95 S, #97 S, #104 S, #113 S, #114 S, #134 **n/a (investigated)**
-- **GEPA / DSPy 3.x compat**: #13 S, #14 S, #35 S, #46 S, #48 S, #73 S, #91 S, #109 S, #137 S (parked: secret-scan constraint)
+- **Constraint-validator / skill-assembly**: #7 S, #23 S, #50 S, #51 **done** (dir guard), #53 S, #95 S, #97 S, #104 S, #113 S, #114 S, #134 **n/a (investigated)**
+- **GEPA / DSPy 3.x compat**: #13 S, #14 S, #35 S, #46 S, #48 S, #73 S, #91 S, #109 S, #137 S (secret-scan constraint **done**)
 - **Fitness / judge / significance + skill extraction**: #5 S, #24 S, #49 S, #25 S, #28 S, #136 (parked: BCa diagnostic)
 - **Model providers / backends**: #8 S, #15 S, #19 S, #22 S, #85 **SKIP (ToS, investigated)**, #92 S, #112 S
 - **Session importers / discovery / guardrails**: #26 **R** (deferred follow-up), #40 S (subset of #102), #102 **done**, #94 X

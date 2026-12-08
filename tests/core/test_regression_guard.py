@@ -182,3 +182,35 @@ class TestRunRegressionGuard:
                 baseline_text="B", candidate_text="C", reps=0,
             )
         validator.validate.assert_not_called()
+
+
+class TestSuiteSource:
+    def test_a_loaded_suite_reaches_the_validator_without_a_read(self, tmp_path, monkeypatch):
+        suite = TaskSuite.from_jsonl(_suite(tmp_path))
+        seen = {}
+
+        class _Validator:
+            def validate(self, inputs):
+                seen["suite"] = inputs.suite
+                return _report({"t1": (1, 1)}, {"t1": (1, 1)})
+
+        def _no_parse(_path):
+            raise AssertionError("suite re-parsed")
+
+        monkeypatch.setattr(TaskSuite, "from_jsonl", staticmethod(_no_parse))
+        block = run_regression_guard(
+            validator=_Validator(), suite=suite, artifact_name="x",
+            baseline_text="B", candidate_text="C", reps=1,
+        )
+        assert seen["suite"] is suite
+        assert block["suite_sha256"] == suite.sha256
+
+    @pytest.mark.parametrize("both", [True, False])
+    def test_exactly_one_of_suite_and_suite_path_is_required(self, tmp_path, both):
+        path = _suite(tmp_path)
+        kwargs = {"suite": TaskSuite.from_jsonl(path), "suite_path": path} if both else {}
+        with pytest.raises(ValueError, match="exactly one"):
+            run_regression_guard(
+                validator=MagicMock(), artifact_name="x",
+                baseline_text="B", candidate_text="C", reps=1, **kwargs,
+            )

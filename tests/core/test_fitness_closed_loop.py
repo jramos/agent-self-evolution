@@ -290,3 +290,21 @@ class TestToolFitnessMetricIntegration:
         assert result.score == 0.0
         cache.record_judge_score.assert_not_called()
         cache.get_or_run.assert_not_called()
+
+
+class TestFeedbackUsesTheCacheTaskMessages:
+    def test_the_cache_map_reaches_the_renderer(self, monkeypatch):
+        from tests.core.test_closed_loop_feedback import _build_report
+
+        seen = {}
+
+        def _render(report, task_messages=None):
+            seen["task_messages"] = task_messages
+            return "[CLOSED_LOOP]"
+
+        monkeypatch.setattr("evolution.core.closed_loop_feedback.render_feedback_block", _render)
+        cache = MagicMock()
+        cache.get_or_run.return_value = _build_report()
+        cache.task_messages = {"t1": "m"}
+        _augment_feedback_with_closed_loop("base", cache, _fake_pred_trace(), None)
+        assert seen["task_messages"] is cache.task_messages

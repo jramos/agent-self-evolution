@@ -10,26 +10,7 @@ from typing import Optional
 
 import dspy
 
-
-def split_frontmatter(raw: str) -> tuple[str, str]:
-    """Split a SKILL.md text into ``(frontmatter, body)``.
-
-    A header is a first non-blank line of ``---`` and the next line of
-    ``---``; both parts come back stripped. Text without one is all body:
-    ``("", raw)`` with ``raw`` unchanged.
-    """
-    lines = raw.lstrip().split("\n")
-    if not _is_delimiter(lines[0]):
-        return "", raw
-    for i in range(1, len(lines)):
-        if _is_delimiter(lines[i]):
-            return "\n".join(lines[1:i]).strip(), "\n".join(lines[i + 1:]).strip()
-    return "", raw
-
-
-def _is_delimiter(line: str) -> bool:
-    """A ``---`` line, allowing trailing spaces or tabs and a CRLF ending."""
-    return line.rstrip("\r").rstrip(" \t") == "---"
+from evolution.core.frontmatter import split_frontmatter  # noqa: F401 — re-exported for callers
 
 
 def load_skill(skill_path: Path) -> dict:
@@ -44,7 +25,14 @@ def load_skill(skill_path: Path) -> dict:
             "name": str,
             "description": str,
         }
+
+    A skill directory is accepted and read through its ``SKILL.md``.
     """
+    skill_path = Path(skill_path)
+    if skill_path.is_dir():
+        skill_path = skill_path / "SKILL.md"
+        if not skill_path.is_file():
+            raise FileNotFoundError(f"no SKILL.md at {skill_path}")
     raw = skill_path.read_text()
     frontmatter, body = split_frontmatter(raw)
 
