@@ -11,6 +11,7 @@ import pytest
 from tests.skills.test_evolve_skill_cl_aware_gate import (
     _healthy_report,
     _latest_gate_decision,
+    _latest_run_dir,
     _patch_stack,
     _run_evolve,
 )
@@ -31,6 +32,8 @@ def test_final_candidate_with_a_new_key_is_rejected(rich_skill_dir, tmp_path, mo
     assert payload["reason"] == "static_constraint_failure"
     assert "no_new_credentials" in payload["failed_constraints"]
     assert KEY not in str(payload)
+    failed = (_latest_run_dir(tmp_path) / "evolved_FAILED.md").read_text()
+    assert KEY not in failed and "[REDACTED:aws_access_key]" in failed
 
 
 def test_a_key_already_in_the_baseline_is_not_a_failure(tmp_path, monkeypatch):
@@ -42,6 +45,35 @@ def test_a_key_already_in_the_baseline_is_not_a_failure(tmp_path, monkeypatch):
     )
     _run_healthy(skills_root, f"Deploy with care.\n\nexport AWS_KEY={KEY}\n")
     assert _latest_gate_decision(tmp_path)["reason"] != "static_constraint_failure"
+
+
+def test_a_key_in_the_baseline_header_is_not_new_to_a_candidate(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    skills_root = tmp_path / "skills"
+    (skills_root / "demo-skill").mkdir(parents=True)
+    (skills_root / "demo-skill" / "SKILL.md").write_text(
+        f"---\nname: demo-skill\ndescription: Deploy with {KEY}.\n---\n\nThen deploy.\n",
+    )
+    _run_healthy(skills_root, "Deploy with care.\n")
+    assert _latest_gate_decision(tmp_path)["reason"] != "static_constraint_failure"
+
+
+@pytest.mark.parametrize("raw", [
+    "---\nname: demo-skill\ndescription: Deploy.\n\nNo closing line.\n",
+    "# demo-skill\n\nNo header at all.\n",
+])
+def test_a_baseline_header_no_candidate_can_pass_aborts_before_spending(raw, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    skills_root = tmp_path / "skills"
+    (skills_root / "demo-skill").mkdir(parents=True)
+    (skills_root / "demo-skill" / "SKILL.md").write_text(raw)
+    builder = MagicMock()
+    with _patch_stack(sat_report=_healthy_report(), fake_cache=MagicMock()), \
+            patch("evolution.skills.evolve_skill.SyntheticDatasetBuilder", builder), \
+            pytest.raises(SystemExit) as exit_info:
+        _run_evolve(skill_dir=skills_root)
+    assert exit_info.value.code == 1
+    builder.assert_not_called()
 
 
 def test_compiled_floor_with_a_new_key_does_not_deploy(rich_skill_dir, tmp_path, monkeypatch):  # noqa: F811

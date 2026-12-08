@@ -86,7 +86,7 @@ class ConstraintValidator:
         baseline: str,
     ) -> list[ConstraintResult]:
         """``validate_static`` plus checks that compare an evolved candidate with
-        its baseline (today: no newly introduced credential)."""
+        its baseline: no newly introduced credential."""
         return self.validate_static(candidate_text, artifact_type) + [
             self._check_no_new_credentials(candidate_text, baseline)
         ]

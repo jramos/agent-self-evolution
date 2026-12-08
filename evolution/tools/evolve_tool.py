@@ -43,6 +43,7 @@ from evolution.core.hermes_provider import (
     resolve_default_lm,
     resolved_lms_dump,
 )
+from evolution.core.credentials import redact_new_credentials
 from evolution.core.constraints import (
     ConstraintResult,
     ConstraintValidator,
@@ -944,7 +945,9 @@ def evolve(
             if not static_pass:
                 console.print("[red]✗ Evolved description FAILED static constraints — not deploying[/red]")
                 failed_path = output_dir / "evolved_FAILED.json"
-                evolved_manifest = manifest.replace_description(tool_name, evolved_description)
+                evolved_manifest = manifest.replace_description(
+                    tool_name, redact_new_credentials(evolved_description, baseline_description),
+                )
                 failed_path.write_text(json.dumps(_manifest_to_dict(evolved_manifest), indent=2) + "\n")
                 write_gate_decision(output_dir, {
                     "schema_version": "5",

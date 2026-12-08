@@ -50,6 +50,7 @@ def stub_skill_loader(tmp_path):
         mock_find.return_value = tmp_path / "fake_skill" / "SKILL.md"
         mock_load_skill.return_value = {
             "name": "fake_skill",
+            "frontmatter": "name: fake_skill\ndescription: fake",
             "raw": "fake content",
             "body": "fake body",
             "description": "fake description for testing the cost advisor",

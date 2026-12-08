@@ -36,6 +36,7 @@ class TestPreflightWiring:
             mock_find.return_value = tmp_path / "fake_skill" / "SKILL.md"
             mock_load_skill.return_value = {
                 "name": "fake_skill",
+                "frontmatter": "name: fake_skill\ndescription: fake",
                 "raw": "fake content",
                 "body": "fake body",
                 "description": "fake description for testing",
@@ -67,6 +68,7 @@ class TestPreflightWiring:
             mock_find.return_value = tmp_path / "fake_skill" / "SKILL.md"
             mock_load_skill.return_value = {
                 "name": "fake_skill",
+                "frontmatter": "name: fake_skill\ndescription: fake",
                 "raw": "x",
                 "body": "x",
                 "description": "x" * 50,
@@ -96,6 +98,7 @@ class TestPreflightWiring:
             mock_find.return_value = tmp_path / "fake_skill" / "SKILL.md"
             mock_load_skill.return_value = {
                 "name": "fake_skill",
+                "frontmatter": "name: fake_skill\ndescription: fake",
                 "raw": "x",
                 "body": "x",
                 "description": "x" * 50,
@@ -129,6 +132,7 @@ class TestTopLevelCatch:
             mock_find.return_value = tmp_path / "fake_skill" / "SKILL.md"
             mock_load_skill.return_value = {
                 "name": "fake_skill",
+                "frontmatter": "name: fake_skill\ndescription: fake",
                 "raw": "x",
                 "body": "x",
                 "description": "x" * 50,

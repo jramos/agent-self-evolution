@@ -35,6 +35,8 @@ def test_a_new_key_is_a_static_failure(tmp_path):
     assert payload["reason"] == "static_constraint_failure"
     assert "no_new_credentials" in payload["failed_constraints"]
     assert KEY not in json.dumps(payload)
+    failed = (tmp_path / "run" / "evolved_FAILED.json").read_text()
+    assert KEY not in failed and "[REDACTED:aws_access_key]" in failed
 
 
 def test_a_key_already_in_the_baseline_is_not_a_failure(tmp_path):
