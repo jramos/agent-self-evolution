@@ -216,7 +216,7 @@ When growth is below the free threshold, the gate degrades to "no-regression onl
 `select_knee_point()` (`evolution/skills/knee_point.py:48`) consumes `DspyGEPAResult.candidates` + `val_aggregate_scores`. The default `val-best` path returns GEPA's argmax candidate after static-validating it (size/structure), falling back to GEPA's next choice if it fails — calibration found the ε-band walk re-picks argmax at this scale, so the default skips it ([reports/calibration_findings.md](../reports/calibration_findings.md)). The opt-in `--knee-point-strategy smallest` walks the ε = 1/n_val band by ascending body size for explicit compression at iso-quality.
 
 ### 6. Two-stage deploy gate (static then quality)
-`ConstraintValidator.validate_static()` is called first — size/non-empty/structure — so a malformed artifact short-circuits before spending judge calls on the holdout. Only after static passes does the holdout run, then `validate_growth_with_quality()` consumes the bootstrap result.
+`ConstraintValidator.validate_candidate_static()` is called first — size/non-empty/structure plus `no_new_credentials` against the baseline — so a malformed artifact short-circuits before spending judge calls on the holdout. Only after static passes does the holdout run, then `validate_growth_with_quality()` consumes the bootstrap result.
 
 ### 7. Optimizer fallback chain
 `_build_optimizer_and_compile()` (`evolution/skills/evolve_skill.py:288`) tries GEPA; on any exception (including `TimeoutError` from a stuck reflection LM) it falls back to MIPROv2 unless `--no-fallback` is passed. ImportError from MIPROv2 (lazy `optuna` requirement) is re-raised with the GEPA failure preserved as `__cause__`.
@@ -268,7 +268,7 @@ sequenceDiagram
     GEPA-->>CLI: optimized_module (w/ detailed_results)
     CLI->>Knee: select_knee_point(candidates, val_scores, n_val, validator)
     Knee-->>CLI: CandidatePick
-    CLI->>Val: validate_static(reassembled_evolved)
+    CLI->>Val: validate_candidate_static(reassembled_evolved, baseline)
     Val-->>CLI: [results]
     CLI->>Eval: evaluate(baseline, holdout)
     Eval-->>CLI: avg_baseline, baseline_per_example

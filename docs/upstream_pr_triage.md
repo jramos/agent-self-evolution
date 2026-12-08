@@ -1060,7 +1060,12 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   `no_new_credentials` check on every skill and tool candidate path (knee-point validator, final candidate, compiled
   floor, tool description) — strict key shapes only, net-new against the baseline so an artifact that already
   documents a key is never blocked, and the failure names kinds, never the key. On the installed public skills the
-  patterns match 0 of 258 `SKILL.md` files. Not detected: keys split across lines or encoded.
+  patterns match 0 of 258 `SKILL.md` files. Not detected: keys split across lines or encoded. Review fixes:
+  a private key needs its base64 body and is compared by content (a different key under a header the baseline
+  already shows is new; a header mentioned in prose is not a key); Anthropic OAuth (`oat`/`ort`/`sid`) and
+  four-part Slack user tokens are matched; a key after `:-` (a shell default) is matched; AWS's documented
+  `…EXAMPLE` key is not; a rejected candidate's `evolved_FAILED.*` has each new credential redacted; and a skill
+  whose baseline header no candidate could pass (unclosed or missing) aborts before any spend.
 
 ## Action items (open)
 

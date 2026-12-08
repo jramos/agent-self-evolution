@@ -353,7 +353,7 @@ The structured deploy-gate decision, written to `output/<skill>/<timestamp>/gate
 
 ### Static-failure variant
 
-Written when any candidate static check (`validate_candidate_static`: the `validate_static` checks plus `no_new_credentials`) fails on the evolved artifact (short-circuits before holdout). A `no_new_credentials` message lists credential kinds and a count, never the key itself:
+Written when any candidate static check (`validate_candidate_static`: the `validate_static` checks plus `no_new_credentials`) fails on the evolved artifact (short-circuits before holdout). A `no_new_credentials` message lists credential kinds and a count, never the key itself, and the saved `evolved_FAILED.md` / `evolved_FAILED.json` has each new credential replaced by `[REDACTED:<kind>]`:
 
 ```json
 {
