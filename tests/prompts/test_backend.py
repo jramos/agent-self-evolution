@@ -122,3 +122,29 @@ def test_hermes_rejects_catalog_and_tools(tmp_path, extra):
     with pytest.raises(ValueError, match="--target claude"):
         build_backend("hermes", **_kw(section_name="MEMORY_GUIDANCE", hermes_repo=repo,
                                       output_dir=tmp_path, **extra))
+
+
+def test_default_run_keeps_every_builtin_tool(tmp_path, monkeypatch):
+    import evolution.validation.claude_runner as cr
+    from evolution.validation.agent_runner import TaskRunContext
+
+    cat = tmp_path / "catalog"
+    (cat / "a").mkdir(parents=True)
+    (cat / "a" / "SKILL.md").write_text("---\nname: a\ndescription: d\n---\nbody\n")
+    b = build_backend("claude", **_kw(section_name="CONV", claude_md=_claude_md(tmp_path),
+                                      output_dir=tmp_path, skills_src=cat))
+    seen = []
+
+    class _Proc:
+        stdout = ('{"type":"result","subtype":"success","is_error":false,"result":"ok",'
+                  '"total_cost_usd":0.001,"usage":{"input_tokens":1,"output_tokens":1}}')
+        stderr = ""
+        returncode = 0
+
+    monkeypatch.setattr(cr.subprocess, "run", lambda argv, **kw: seen.append(argv) or _Proc())
+    b.runner.require_sandbox = False
+    b.runner.run(TaskRunContext(user_message="m", fixture_dir=tmp_path, skills_src=cat))
+    argv = seen[0]
+    assert "--tools" not in argv
+    assert "--plugin-dir" in argv
+    assert "Skill" in argv[argv.index("--allowedTools") + 1].split(",")

@@ -552,6 +552,54 @@ class TestEvolveWiresTheRunFrontmatter:
         assert len(calls) == 2
         assert all(c["frontmatter"] == self._FRONTMATTER for c in calls)
 
+    def test_compile_floor_honours_pinned_suite(self, tmp_path, monkeypatch):
+        import json
+        from unittest.mock import MagicMock
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _fake_validation_report,
+            _patch_stack,
+            _run_evolve,
+        )
+        from tests.skills.test_evolve_skill_unchanged_candidate import _floor_report
+
+        skills_root = tmp_path / "skills"
+        (skills_root / "demo-skill").mkdir(parents=True)
+        (skills_root / "demo-skill" / "SKILL.md").write_text(
+            f"---\n{self._FRONTMATTER}\n---\n\nDo X.\n"
+        )
+        suite = tmp_path / "pinned.jsonl"
+        sides = ["train", "holdout", "train", "holdout", "train"]
+        suite.write_text("".join(
+            json.dumps({"task_id": f"t{i}", "user_message": "m", "expected_tools": ["Read"],
+                        "split": side}) + "\n"
+            for i, side in enumerate(sides)
+        ))
+        monkeypatch.chdir(tmp_path)
+        cache = MagicMock()
+        cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True] * 2, evolved_pass=[True] * 2,
+        )
+        _, build = self._recorder(cache)
+        floor_inputs = []
+
+        def record_floor(train_tasks):
+            floor_inputs.append([t.task_id for t in train_tasks])
+            return ""
+
+        with _patch_stack(
+            sat_report=_floor_report([1.0] * 2), fake_cache=cache, evolved_body="Do X well.",
+        ), patch(
+            "evolution.validation.suite_compiler.compile_suite_floor", side_effect=record_floor,
+        ), patch(
+            "evolution.skills.evolve_skill._maybe_build_closed_loop_cache_skill", side_effect=build,
+        ):
+            _run_evolve(skill_dir=skills_root, extra_kwargs={
+                "compile_floor": True, "closed_loop_suite_path": suite,
+            })
+
+        assert floor_inputs == [["t0", "t2", "t4"]]
+
 
 class TestSaturationLedgerFormat:
     def test_skill_runs_with_a_suite_mark_the_ledger_row(self, tmp_path, monkeypatch):

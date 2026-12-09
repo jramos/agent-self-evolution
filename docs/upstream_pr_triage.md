@@ -1083,6 +1083,27 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   production verdict agrees on all 336 (routing classification only; that data has no abstentions). Part 2 (the
   routing suite, a pinned split, the gate's routing summary, `--max-growth` reaching the proposer and a saturation
   ceiling) and the paid run remain.
+- **2026-12-08** — #207 follow-up, part 2 of 2 **done**, $0: the routing suite and the support to run it decidably.
+  (1) A suite may pin each row's `split`; `split_train_holdout` honours it (prompt-section and skill `--compile-floor`
+  paths). (2) `gate_decision.json` gains `routing`: per arm/class rep counts, per-task rates, 90% paired task-level
+  bootstraps of the accuracy and false-trigger deltas (only tasks both arms scored), and a validity flag (abstention
+  > 5%, or > 10% of a class unpaired). (3) `--max-growth` now reaches the proposer (it only ever reached a feedback
+  note, holding a one-sentence baseline to ~10% growth), and `--saturation-ceiling` is a hard pre-GEPA stop that
+  replaces the threshold the prompt pre-flight actually reads; the pre-flight's score, thresholds and abstentions are
+  recorded. (4) `run_inputs` can reproduce a run (it recorded `holdout_ratio` 0.5 whatever the flag said). (5) The
+  suite: 56 probe rows (train) + 80 fresh holdout rows (40/40), a SKILL.md-only snapshot of the 45 MIT skills and
+  the policy sentence. Holdout sizing by a $0 power simulation (v2, calibrated, positives and negatives jointly):
+  40+40 gives 0.89–0.94 power for a true +0.10 accuracy gain with ≤ 0.04 false success, while the gate's own deploy
+  rule misses 5–47% of real gains and passes 9–28% of no-ops — so the paid run's success is the interval rule
+  (owner, D5) and it keeps every built-in tool (D2, re-decided: the probe's "Skill only" arms in fact had them all).
+  Holdout labels: 112 drafts frozen before labelling; author, blind Opus and blind Codex exact-set agreement on
+  107/112 (disagreements: two two-skill bug rows, three creative negatives sent to `brainstorming`); 5 agreed rows
+  dropped as near-duplicates of probe rows (three were near-identical — same-model priors, caught by the check),
+  replaced by the next agreed rows in draft order. Review fixes: a pre-flight that scored fewer reps than expected
+  (`dspy.Evaluate` scores a raising task 0.0 silently) is invalid, and with the ceiling an invalid pre-flight
+  stops the run; the ceiling can't be combined with `--skip-saturation-check`; a pinned suite's holdout is no
+  longer GEPA's valset (selection on it would bias the gate's measurement); row-level catalogs are hashed too;
+  the tree hash follows symlinked skill dirs; a class with no paired task is invalid.
 
 ## Action items (open)
 
@@ -1119,7 +1140,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (pilot follow-up) | **Regression guard on by default** | The pilot showed the guard vetoes a gutted candidate, passes a no-op and a legitimate compression, and costs ≈ $2.7 per guarded candidate; opt-in left the default path unprotected. | `evolution/skills/evolve_skill.py` (flag, `evolve()`), `evolution/core/run_inputs.py` | **DONE** — on whenever `--closed-loop-during-evolution` is given; `--no-closed-loop-regression-guard` opts out, recorded as `run_inputs.regression_guard: false` — see review log, 2026-12-05 | ✅ |
 | — (#202 follow-up) | **Regression guard on the tool path** | Same healthy-band hazard and the same net-gain closed-loop rule in `evolve_tool`. | `evolution/tools/evolve_tool.py` | **DONE** — on by default with a closed-loop suite, same unanimity rule; each arm is spliced into the live Hermes tool file — see review log, 2026-12-06 | ✅ |
 | #207 | **Skill-routing headroom probe** | Discovery is non-inferable (the description is the only signal), so it may couple where other axes saturated. | `evolution/validation/claude_runner.py` (`--plugin-dir`), `evolution/validation/report.py` (new `skill_select` scorer) | **Investigated → don't build a description evolver** — routing headroom is triggering, not selection; richer target descriptions moved correct routing +0.10 [+0.025, +0.175] (INCONCLUSIVE) while one policy sentence moved it +0.46 [+0.35, +0.58]; follow-up row below — see review log, 2026-12-07 | ✅ |
-| — (#207 follow-up) | **Skill-use policy as a prompt-section target** | One appended system-prompt sentence raised Sonnet's correct skill routing from 0.48 to 0.94 (6% false triggers on unrelated requests); skill descriptions barely moved it. That is a prompt-section lever, which the Claude `CLAUDE.md` backend already evolves. | `evolution/prompts/` (Claude backend), a routing suite from `spikes/skill_routing_probe/` | **IN PROGRESS** — skill-selection verdict, run-wide catalog/tools, routing feedback and stub abstention shipped; routing suite, pinned split and the paid run remain — see review log, 2026-12-08 | open |
+| — (#207 follow-up) | **Skill-use policy as a prompt-section target** | One appended system-prompt sentence raised Sonnet's correct skill routing from 0.48 to 0.94 (6% false triggers on unrelated requests); skill descriptions barely moved it. That is a prompt-section lever, which the Claude `CLAUDE.md` backend already evolves. | `evolution/prompts/` (Claude backend), a routing suite from `spikes/skill_routing_probe/` | **IN PROGRESS** — instrument complete ($0): verdict, catalog/tools, feedback, stub abstention, pinned split, routing summary, ceiling and the committed routing suite; the paid run remains — see review log, 2026-12-08 (parts 1 and 2) | open |
 | — (DSPy pin) | **Keep dspy/gepa bumps manual**; record the migration map | A 3.4 bump passes CI while cost metering silently stops; 3.5 also disables OAuth refresh and changes the prompt format. | `.github/dependabot.yml` (`ignore`), `pyproject.toml`, `evolution/core/hermes_provider.py` (`instantiate_lm`) | **DONE** — Dependabot version updates ignore dspy from 3.3 and every gepa version; the breakages and the migration checklist are in `docs/dependencies.md`; the migration is its own row — see review log, 2026-11-30 | ✅ |
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
 | #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — both miners keep one copy per prompt before the split (the tool miner drops a prompt mined with two tools); `dataset.cross_split_duplicate_prompts` audits every dataset — see review log, 2026-12-04 | ✅ |

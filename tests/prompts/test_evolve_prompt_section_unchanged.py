@@ -113,6 +113,92 @@ def _run_hermes(tmp_path: Path, evolved: str, reports: list, **kwargs):
     return result, _gate(out), builder, before
 
 
+_POLICY = "When the request fits an installed skill, invoke it first."
+
+
+def _routing_report():
+    from evolution.validation.report import (
+        TaskResult,
+        ValidationReport,
+        compute_win_loss,
+        decide,
+        summarize_phase,
+    )
+
+    def tr(task_id, passed):
+        return TaskResult(task_id=task_id, passed=passed >= 3, abstained=False,
+                          tool_calls_seq=[], duration_seconds=0.0, pass_rate=passed / 5,
+                          n_passed=passed, n_scored=5, n_abstained=0,
+                          skill_calls_per_rep=[[] for _ in range(5)])
+
+    b = summarize_phase([tr("p1", 1), tr("n1", 5)])
+    e = summarize_phase([tr("p1", 5), tr("n1", 5)])
+    wl = compute_win_loss(b, e)
+    decision, reasons = decide(b, e, wl)
+    return ValidationReport(schema_version="1", tool="POLICY", task_suite_path="s",
+                            task_suite_sha256="0", baseline=b, evolved=e, delta=wl,
+                            decision=decision, decision_reasons=reasons)
+
+
+def write_routing_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A one-skill catalog, a pinned skill_select suite and a policy baseline file."""
+    catalog = tmp_path / "catalog"
+    (catalog / "a").mkdir(parents=True)
+    (catalog / "a" / "SKILL.md").write_text("---\nname: a\ndescription: d\n---\nbody\n")
+    rows = [
+        {"task_id": "t1", "user_message": "x", "split": "train"},
+        {"task_id": "p1", "user_message": "y", "split": "holdout"},
+        {"task_id": "n1", "user_message": "z", "split": "holdout", "acceptable_skills": []},
+    ]
+    suite = tmp_path / "routing.jsonl"
+    suite.write_text("".join(
+        json.dumps({"expected_action": "skill_select", "acceptable_skills": ["a"], **r}) + "\n"
+        for r in rows
+    ))
+    policy = tmp_path / "policy.txt"
+    policy.write_text(_POLICY)
+    return catalog, suite, policy
+
+
+class _OkRunner:
+    """Stands in for ``claude -p``: every run succeeds and invokes no skill."""
+
+    supports_skill_routing = True
+    model = "sonnet"
+
+    def run(self, ctx):
+        from evolution.validation.agent_runner import AgentRunResult
+
+        return AgentRunResult(tool_calls_seq=[], final_text_tail="ok", duration_seconds=0.0)
+
+
+def _run_claude_routing(tmp_path: Path, reports: Optional[list] = None, *,
+                        evolved: Optional[str] = None, gepa=None, runner=None, **kwargs):
+    import dataclasses
+
+    import evolution.prompts.evolve_prompt_section as eps
+
+    catalog, suite, policy = write_routing_fixture(tmp_path)
+    out = tmp_path / "out"
+    real_build = eps.build_backend
+    stub = runner if runner is not None else _OkRunner()
+
+    def build(target, **kw):
+        return dataclasses.replace(real_build(target, **kw), runner=stub)
+
+    with _stubs("POLICY", evolved or _POLICY + " Always.", reports or [_routing_report()]), \
+            patch(f"{_MOD}.build_backend", new=build), \
+            (patch(f"{_MOD}.dspy.GEPA", new=gepa) if gepa else contextlib.nullcontext()):
+        evolve_prompt_section(
+            section_name="POLICY", hermes_repo=None, tasks_path=suite, target="claude",
+            claude_md=tmp_path / "CLAUDE.md", baseline_override_file=policy,
+            skills_src=catalog, output_dir=out,
+            skip_saturation_check=kwargs.pop("skip_saturation_check", True), iterations=1,
+            **kwargs,
+        )
+    return out, _gate(out)
+
+
 class TestUnchangedPromptSectionWithoutFloor:
     def test_no_floor_rejects_before_the_gate(self, tmp_path, capsys):
         result, gate, builder, before = _run_hermes(tmp_path, _BASELINE, [], apply=True)
@@ -256,6 +342,20 @@ class TestChangedPromptSection:
         assert gate["decision"] == "deploy"
         assert result["decision"] == "deploy"
 
+    def test_no_routing_block_for_non_routing_suite(self, tmp_path):
+        changed = "Save durable facts about the user, always."
+        _, gate, _, _ = _run_hermes(tmp_path, changed, [_report("pass", wins=1)])
+        assert "routing" not in gate
+
+    def test_routing_block_written_when_changed_candidate_reaches_gate(self, tmp_path):
+        out, gate = _run_claude_routing(tmp_path)
+        routing = gate["routing"]
+        assert routing["deltas"]["positive"]["pairs"] == 1
+        assert routing["deltas"]["positive"]["mean"] == pytest.approx(0.8)
+        assert routing["deltas"]["negative"]["pairs"] == 1
+        assert routing["arms"]["baseline"]["negative"]["tasks"] == 1
+        assert routing["validity"]["valid"] is True
+
     def test_existing_gate_reject_prints_apply_notice(self, tmp_path, capsys):
         changed = "Save durable facts about the user, always."
         result, gate, _, _ = _run_hermes(
@@ -300,3 +400,333 @@ class TestDossierDecision:
         )
         assert gate["decision"] == lineage["decision"] == dossier["decision"] == "reject"
         assert dossier["shipped_text"] is None
+
+
+class TestPreflightCeilingAndGrowth:
+    """The saturation ceiling is a hard stop, pre-flight abstentions are counted
+    through the real scorer, and --max-growth reaches both proposer sites."""
+
+    @staticmethod
+    def _fake_preflight(seen: dict, score: float):
+        from evolution.core.saturation_check import (
+            DEFAULT_THRESHOLDS,
+            SaturationReport,
+            _classify_band,
+        )
+
+        def fake(*, holdout_examples, metric, thresholds=None, **kwargs):
+            seen["thresholds"] = thresholds
+            for ex in holdout_examples:  # score through the real scorer so reps are counted
+                metric(ex, SimpleNamespace(_closed_loop_task_id=ex.closed_loop_task_id,
+                                           _candidate_text=_POLICY))
+            th = thresholds or dict(DEFAULT_THRESHOLDS)
+            band, _ = _classify_band(holdout_score=score, closed_loop_score=None, thresholds=th)
+            n = len(holdout_examples)
+            return SaturationReport(band=band, holdout_score=score, holdout_n=n,
+                                    holdout_per_example=[score] * n, thresholds=dict(th))
+
+        return fake
+
+    def test_ceiling_denies_at_equal_score_even_on_tty(self, tmp_path):
+        seen = {}
+        with patch(f"{_MOD}.saturation_preflight", new=self._fake_preflight(seen, 0.85)), \
+                patch(f"{_MOD}.is_non_interactive", return_value=False), \
+                patch(f"{_MOD}.interactive_confirm",
+                      side_effect=AssertionError("ceiling must not prompt")):
+            out, gate = _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                            saturation_ceiling=0.85)
+        assert gate["decision"] == "denied" and gate["reason"] == "saturated_baseline"
+        assert gate["saturation_preflight"]["ceiling"] == 0.85
+        assert gate["saturation_preflight"]["thresholds"]["no_headroom_synthetic"] == 0.85
+        assert gate["saturation_preflight"]["holdout_score"] == 0.85
+        assert _FakeValidator.calls == []
+
+    def test_ceiling_overrides_force_flag(self, tmp_path):
+        seen = {}
+        with patch(f"{_MOD}.saturation_preflight", new=self._fake_preflight(seen, 0.9)):
+            out, gate = _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                            saturation_ceiling=0.85,
+                                            force_saturation_check=True)
+        assert gate["decision"] == "denied"
+
+    @pytest.mark.parametrize("ceiling,expected", [(0.7, 0.7), (None, None)])
+    def test_ceiling_passes_thresholds_to_preflight(self, tmp_path, ceiling, expected):
+        seen = {}
+        with patch(f"{_MOD}.saturation_preflight", new=self._fake_preflight(seen, 0.5)):
+            _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                saturation_ceiling=ceiling)
+        if expected is None:
+            assert seen["thresholds"] is None
+        else:
+            assert seen["thresholds"]["no_headroom_synthetic"] == expected
+
+    def test_preflight_counts_persisted_through_real_scorer(self, tmp_path):
+        from evolution.validation.agent_runner import AgentRunResult
+
+        class _Runner:
+            supports_skill_routing = True
+
+            def __init__(self):
+                self.n = 0
+
+            def run(self, ctx):
+                self.n += 1
+                return AgentRunResult(tool_calls_seq=[], final_text_tail="ok",
+                                      duration_seconds=0.0,
+                                      error="timed out" if self.n == 2 else None)
+
+        def preflight(*, baseline_module, holdout_examples, metric, **kwargs):
+            per = []
+            for ex in holdout_examples:
+                pred = SimpleNamespace(_closed_loop_task_id=ex.closed_loop_task_id,
+                                       _candidate_text=_POLICY)
+                per.append(float(metric(ex, pred).score))
+            return self._report_from(per)
+
+        with patch(f"{_MOD}.saturation_preflight", new=preflight):
+            out, gate = _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                            fitness_reps=3, runner=_Runner())
+        assert gate["saturation_preflight"]["reps"] == 6
+        assert gate["saturation_preflight"]["abstained_reps"] == 1
+        assert gate["saturation_preflight"]["valid"] is False
+
+    @staticmethod
+    def _report_from(per):
+        from evolution.core.saturation_check import (
+            DEFAULT_THRESHOLDS,
+            SaturationReport,
+            _classify_band,
+        )
+
+        score = sum(per) / len(per)
+        band, _ = _classify_band(holdout_score=score, closed_loop_score=None,
+                                 thresholds=dict(DEFAULT_THRESHOLDS))
+        return SaturationReport(band=band, holdout_score=score, holdout_n=len(per),
+                                holdout_per_example=per, thresholds=dict(DEFAULT_THRESHOLDS))
+
+    def test_both_proposer_sites_get_max_growth(self, tmp_path):
+        from evolution.prompts.prompt_proposer import PromptSectionProposer
+
+        calls = []
+
+        class _Recorder(PromptSectionProposer):
+            def __init__(self, *args, **kwargs):
+                calls.append(kwargs.get("max_growth"))
+                super().__init__(*args, **kwargs)
+
+        (tmp_path / "dry").mkdir()
+        (tmp_path / "full").mkdir()
+        with patch(f"{_MOD}.PromptSectionProposer", new=_Recorder):
+            _run_claude_routing(tmp_path / "dry", dry_run=True, max_growth=2.0)
+            _run_claude_routing(tmp_path / "full", max_growth=2.0)
+        assert calls == [2.0, 2.0]
+
+
+def _raising_gepa(exc):
+    class _GEPA:
+        def __init__(self, **kwargs):
+            pass
+
+        def compile(self, student, *, trainset, valset):
+            raise exc
+
+    return _GEPA
+
+
+class TestRunInputsOnEveryExitPath:
+    """run_inputs records what reproduces the run, on every gate_decision write."""
+
+    @staticmethod
+    def _assert_extras(gate, tmp_path, catalog):
+        import hashlib
+
+        from evolution.validation.validator import skills_tree_sha256
+
+        ri = gate["run_inputs"]
+        assert ri["split"] == "pinned" and ri["holdout_ratio"] is None
+        assert (ri["n_train"], ri["n_holdout"]) == (1, 2)
+        assert (ri["fitness_reps"], ri["gate_reps"], ri["max_growth"]) == (2, 3, 2.0)
+        assert ri["saturation_ceiling"] == 0.85
+        suite_bytes = (tmp_path / "routing.jsonl").read_bytes()
+        assert ri["suite_sha256"] == hashlib.sha256(suite_bytes).hexdigest()
+        assert ri["baseline_sha256"] == hashlib.sha256(_POLICY.encode()).hexdigest()
+        assert ri["skills_src_tree_sha256"] == skills_tree_sha256(catalog)
+        assert ri["agent_tools"] is None
+        assert ri["agent_model"] == "sonnet"
+
+    def _run(self, tmp_path, *, evolved=None, gepa=None, preflight_score=None, **kwargs):
+        catalog = tmp_path / "catalog"
+        common = dict(fitness_reps=2, gate_reps=3, max_growth=2.0, saturation_ceiling=0.85)
+        kwargs.setdefault("skip_saturation_check", False)
+        with contextlib.ExitStack() as stack:
+            if preflight_score is not None:
+                stack.enter_context(patch(
+                    f"{_MOD}.saturation_preflight",
+                    new=TestPreflightCeilingAndGrowth._fake_preflight({}, preflight_score)))
+                kwargs["skip_saturation_check"] = False
+            out, gate = _run_claude_routing(tmp_path, evolved=evolved, gepa=gepa,
+                                            **common, **kwargs)
+        return gate, catalog
+
+    def test_dry_run(self, tmp_path):
+        gate, catalog = self._run(tmp_path, dry_run=True)
+        assert gate["decision"] == "dry_run"
+        self._assert_extras(gate, tmp_path, catalog)
+
+    def test_denied(self, tmp_path):
+        gate, catalog = self._run(tmp_path, preflight_score=0.9)
+        assert gate["decision"] == "denied"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert gate["saturation_preflight"]["holdout_score"] == 0.9
+
+    def test_unchanged(self, tmp_path):
+        gate, catalog = self._run(tmp_path, evolved=_POLICY, preflight_score=0.5)
+        assert gate["reason"] == "unchanged_candidate"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+    def test_cost_abort(self, tmp_path):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+
+        gate, catalog = self._run(tmp_path, gepa=_raising_gepa(CostCeilingExceeded(1.0, 0.5)),
+                                  preflight_score=0.5)
+        assert gate["reason"] == "cost_ceiling_exceeded"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+    def test_rate_limit_abort(self, tmp_path):
+        from evolution.validation.agent_runner import AgentRateLimited
+
+        gate, catalog = self._run(tmp_path, gepa=_raising_gepa(AgentRateLimited("x")),
+                                  preflight_score=0.5)
+        assert gate["reason"] == "agent_rate_limited"
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+    def test_main(self, tmp_path):
+        gate, catalog = self._run(tmp_path, preflight_score=0.5)
+        assert gate["decision"] in {"deploy", "reject"}
+        assert "routing" in gate
+        self._assert_extras(gate, tmp_path, catalog)
+        assert "saturation_preflight" in gate
+
+
+def test_report_renderer_accepts_routing_gate_decision(tmp_path):
+    from generate_report import _extract_run_data
+
+    out, gate = _run_claude_routing(tmp_path)
+    assert "routing" in gate
+    ctx = _extract_run_data(out)
+    assert ctx
+
+
+class TestPreflightValidityAndValset:
+    @staticmethod
+    def _report(score=0.5, n=2):
+        return SimpleNamespace(holdout_score=score, holdout_n=n, thresholds={"x": 1.0})
+
+    @pytest.mark.parametrize("reps,abstained,expected,valid", [
+        (240, 12, 240, True), (240, 13, 240, False), (0, 0, 0, False), (230, 0, 240, False),
+    ])
+    def test_preflight_block_valid_boundary(self, reps, abstained, expected, valid):
+        from evolution.prompts.evolve_prompt_section import _preflight_block
+
+        block = _preflight_block(self._report(), 0.85, reps=reps, abstained=abstained,
+                                 expected_reps=expected)
+        assert block["valid"] is valid
+        assert block["expected_reps"] == expected
+
+    @staticmethod
+    def _swallowing_preflight(seen):
+        """Like dspy.Evaluate: an ordinary exception scores the example 0.0."""
+        def fake(*, holdout_examples, metric, **kwargs):
+            per = []
+            for ex in holdout_examples:
+                pred = SimpleNamespace(_closed_loop_task_id=ex.closed_loop_task_id,
+                                       _candidate_text=_POLICY)
+                try:
+                    per.append(float(metric(ex, pred).score))
+                except Exception:
+                    per.append(0.0)
+            seen["called"] = True
+            return TestPreflightCeilingAndGrowth._report_from(per)
+
+        return fake
+
+    def _run_with_raising_runner(self, tmp_path, **kwargs):
+        from evolution.validation.agent_runner import AgentRunResult
+
+        class _Runner:
+            supports_skill_routing = True
+
+            def __init__(self):
+                self.n = 0
+
+            def run(self, ctx):
+                self.n += 1
+                if self.n == 1:
+                    raise RuntimeError("staging failed")
+                return AgentRunResult(tool_calls_seq=[], final_text_tail="ok", duration_seconds=0)
+
+        seen = {}
+        with patch(f"{_MOD}.saturation_preflight", new=self._swallowing_preflight(seen)):
+            return _run_claude_routing(tmp_path, skip_saturation_check=False, fitness_reps=3,
+                                       runner=_Runner(), **kwargs)
+
+    def test_invalid_preflight_stops_a_ceiling_run(self, tmp_path):
+        out, gate = self._run_with_raising_runner(tmp_path, saturation_ceiling=0.99)
+        assert (gate["decision"], gate["reason"]) == ("denied", "invalid_preflight")
+        assert gate["saturation_preflight"]["valid"] is False
+        assert gate["saturation_preflight"]["reps"] < gate["saturation_preflight"]["expected_reps"]
+        assert _FakeValidator.calls == []
+
+    def test_invalid_preflight_is_recorded_without_a_ceiling(self, tmp_path):
+        out, gate = self._run_with_raising_runner(tmp_path)
+        assert gate["decision"] in {"deploy", "reject"}
+        assert gate["saturation_preflight"]["valid"] is False
+
+    def test_ceiling_stop_names_the_ceiling(self, tmp_path, capsys):
+        recorded = []
+        with patch(f"{_MOD}.saturation_preflight",
+                   new=TestPreflightCeilingAndGrowth._fake_preflight({}, 0.9)), \
+                patch(f"{_MOD}.record_saturation_telemetry",
+                      side_effect=lambda *a, **k: recorded.append(k)):
+            _run_claude_routing(tmp_path, skip_saturation_check=False, saturation_ceiling=0.85)
+        out = capsys.readouterr()
+        text = out.out + out.err
+        assert "--saturation-ceiling" in text
+        assert "Non-interactive" not in text
+        assert recorded[-1]["abort_reason"] == "saturation_ceiling"
+
+    def test_pinned_suite_selects_on_train(self, tmp_path):
+        seen = {}
+
+        class _GEPA:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, student, *, trainset, valset):
+                seen["val"] = [ex.closed_loop_task_id for ex in valset]
+                seen["train"] = [ex.closed_loop_task_id for ex in trainset]
+                raise AssertionError("stop after capture")
+
+        with pytest.raises(AssertionError, match="stop after capture"):
+            _run_claude_routing(tmp_path, gepa=_GEPA)
+        assert seen["val"] == seen["train"] == ["t1"]
+
+    def test_run_inputs_record_valset_and_row_catalogs(self, tmp_path):
+        from evolution.validation.validator import skills_tree_sha256
+
+        catalog, suite, policy = write_routing_fixture(tmp_path)
+        rows = [json.loads(line) for line in suite.read_text().splitlines()]
+        suite.write_text("".join(json.dumps({**r, "skills_src": "catalog"}) + "\n" for r in rows))
+        out = tmp_path / "out"
+        with _stubs("POLICY", _POLICY + " Always.", []):
+            evolve_prompt_section(
+                section_name="POLICY", hermes_repo=None, tasks_path=suite, target="claude",
+                claude_md=tmp_path / "CLAUDE.md", baseline_override_file=policy,
+                output_dir=out, dry_run=True)
+        ri = _gate(out)["run_inputs"]
+        assert ri["valset"] == "train"
+        assert ri["skills_src_tree_sha256"] is None
+        assert ri["row_skills_src_tree_sha256"] == {"catalog": skills_tree_sha256(catalog)}

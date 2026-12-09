@@ -7,7 +7,7 @@ import json
 import random
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import Optional, Sequence
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,7 @@ class Task:
     command_tool: str = "Bash"
     acceptable_skills: Optional[tuple[str, ...]] = None
     ignored_skills: tuple[str, ...] = ()
+    split: Optional[str] = None  # "train" | "holdout" pins the task's side
 
     def render_message(self, fixture_dir: Path) -> str:
         """Substitute ``{fixture_dir}`` in the message with the resolved path.
@@ -105,19 +106,50 @@ class TaskSuite:
             tasks.append(task)
         if not tasks:
             raise ValueError(f"{path}: no tasks parsed (empty or all-comment file)")
+        _check_pinned_split(tasks, source=str(path))
         return cls(path=path, sha256=sha, tasks=tuple(tasks))
+
+
+_SPLITS = ("train", "holdout")
+
+
+def is_pinned(tasks: Sequence[Task]) -> bool:
+    """True iff every task pins its side with ``split``."""
+    return bool(tasks) and all(t.split is not None for t in tasks)
+
+
+def _check_pinned_split(tasks: Sequence[Task], *, source: str) -> None:
+    pinned = [t for t in tasks if t.split is not None]
+    if not pinned:
+        return
+    if len(pinned) != len(tasks):
+        raise ValueError(
+            f"{source}: {len(pinned)} of {len(tasks)} tasks set 'split'; either every row "
+            "pins its train/holdout side or none does"
+        )
+    for side in _SPLITS:
+        if not any(t.split == side for t in tasks):
+            raise ValueError(f"{source}: a pinned suite needs at least one '{side}' task")
 
 
 def split_train_holdout(
     tasks: "tuple[Task, ...] | list[Task]", *, holdout_ratio: float, seed: int
 ) -> tuple[list[Task], list[Task]]:
-    """Deterministic train/holdout split by seeded shuffle (not stratified).
+    """Deterministic train/holdout split: the suite's pinned sides, else a seeded
+    shuffle (not stratified).
 
-    Guarantees at least one task on each side when there are >= 2 tasks so the
+    A suite whose tasks pin ``split`` keeps exactly those sides, in input order,
+    and ignores ``holdout_ratio`` and ``seed``. Otherwise this guarantees at least one task on each side when there are >= 2 tasks so the
     consumer (GEPA training vs. the deploy/floor gate) has something on each
     side. Shared by the prompt-section and skill closed-loop paths so both
     split identically.
     """
+    _check_pinned_split(tasks, source="split_train_holdout")
+    if is_pinned(tasks):
+        return (
+            [t for t in tasks if t.split == "train"],
+            [t for t in tasks if t.split == "holdout"],
+        )
     ordered = list(tasks)
     random.Random(seed).shuffle(ordered)
     n_holdout = max(1, int(round(len(ordered) * holdout_ratio)))
@@ -232,6 +264,11 @@ def task_from_dict(obj: object, *, source: str) -> Task:
             f"'required_cmd_substr' (else the verdict always fails)."
         )
     acceptable_skills, ignored_skills = _skill_select_fields(obj, expected_action, source)
+    split = obj.get("split")
+    if "split" in obj and split not in _SPLITS:
+        raise ValueError(
+            f"{source}: split must be one of {list(_SPLITS)} when present (got {split!r})"
+        )
     return Task(
         task_id=obj["task_id"],
         user_message=obj["user_message"],
@@ -249,6 +286,7 @@ def task_from_dict(obj: object, *, source: str) -> Task:
         command_tool=command_tool,
         acceptable_skills=acceptable_skills,
         ignored_skills=ignored_skills,
+        split=split,
     )
 
 

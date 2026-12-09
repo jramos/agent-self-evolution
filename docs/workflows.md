@@ -580,7 +580,7 @@ sequenceDiagram
         CLI->>Src: baseline_text = read(section_name)
     end
     CLI->>Suite: TaskSuite.from_jsonl(tasks) — reject < 2 tasks
-    CLI->>CLI: _split_train_holdout(seed) — ≥1 task each side
+    CLI->>CLI: split_train_holdout(ratio, seed) — pinned sides when every row sets split; else seeded, ≥1 task each side
     CLI->>Judge: SaveCallJudge(config)  → layer2_factory(task)
     CLI->>Inst: HermesPromptSectionInstaller(repo, section)
     CLI->>Run: HermesAgentRunner(timeout, agent_model?)
@@ -631,8 +631,12 @@ sequenceDiagram
         CLI->>Sat: saturation_preflight(baseline_module, holdout, metric, eval_lm, baseline_text)
         Sat->>Scorer: behavioral score of baseline on each holdout task
         Sat-->>CLI: SaturationReport(band, ...)
-        alt band != healthy
-            alt --force-saturation-check
+        alt --saturation-ceiling set and pre-flight invalid
+            CLI->>FS: write gate_decision.json (decision=denied, reason=invalid_preflight)
+        else band != healthy
+            alt --saturation-ceiling set
+                CLI->>FS: write gate_decision.json (decision=denied, reason=saturated_baseline; TTY or not, force ignored)
+            else --force-saturation-check
                 Note over CLI: proceed regardless
             else non-interactive
                 CLI->>FS: write gate_decision.json (decision=denied, reason=saturated_baseline)
@@ -658,7 +662,7 @@ sequenceDiagram
     CLI->>Guard: exit → atomic_write_bytes(target, .cl_backup); unlink backup; release flock
 ```
 
-Everything that mutates the file lives **inside** the guard, which holds an exclusive `flock` (the same lock name the deploy-gate `ClosedLoopValidator` uses — sequenced before it, never nested) and restores the original bytes on exit. The saturation pre-flight scores the baseline behaviorally on the holdout; a non-`healthy` band (e.g. `no_headroom` on an already-tuned section) **default-denies in non-interactive contexts** unless `--force-saturation-check`, writing a `decision="denied"` gate before GEPA spends a cent. The compound per-task verdict is two layers: **Layer 1** is trigger membership (did the `memory` tool fire, via `expected_tools` / `forbidden_tools`), **Layer 2** is the `SaveCallJudge` scoring `memory(action=add|replace)` content against the task's `expected_save_content` rubric (`remove` is not a save; a passing Layer 1 with no save action scores a vacuous 1.0 on Layer 2). GEPA mutates only the sentinel-delimited region of the passthrough predictor's instructions; the `PromptSectionProposer` rejects any reflection-LM output that fails sentinel preservation.
+Everything that mutates the file lives **inside** the guard, which holds an exclusive `flock` (the same lock name the deploy-gate `ClosedLoopValidator` uses — sequenced before it, never nested) and restores the original bytes on exit. The saturation pre-flight scores the baseline behaviorally on the holdout; a non-`healthy` band (e.g. `no_headroom` on an already-tuned section) **default-denies in non-interactive contexts** unless `--force-saturation-check` (with `--saturation-ceiling` it denies everywhere and the force flag doesn't apply), writing a `decision="denied"` gate before GEPA spends a cent. The compound per-task verdict is two layers: **Layer 1** is trigger membership (did the `memory` tool fire, via `expected_tools` / `forbidden_tools`), **Layer 2** is the `SaveCallJudge` scoring `memory(action=add|replace)` content against the task's `expected_save_content` rubric (`remove` is not a save; a passing Layer 1 with no save action scores a vacuous 1.0 on Layer 2). GEPA mutates only the sentinel-delimited region of the passthrough predictor's instructions; the `PromptSectionProposer` rejects any reflection-LM output that fails sentinel preservation.
 
 ### Phase D — Deploy gate (closed-loop on the holdout), persist, apply
 
@@ -858,6 +862,6 @@ The scan is free and schedulable; the attempt is the only step that spends and *
 | Closed-loop cache validator failure during evolution | `WARNING` logged, cache returns `None`, GEPA continues without the verdict — never aborts the run | run.log |
 | Prompt-section suite < 2 tasks | `ValueError` (can't split into non-empty train + holdout) | console only |
 | Prompt-section stale `.cl_backup` on guard entry | `RuntimeError` naming the backup file; refuses to start | console only |
-| Prompt-section saturated baseline, non-interactive | `decision="denied"` `gate_decision.json`; GEPA never runs (override with `--force-saturation-check`) | `gate_decision.json` (`saturation_band`) |
+| Prompt-section saturated baseline, non-interactive | `decision="denied"` `gate_decision.json`; GEPA never runs (override with `--force-saturation-check`, not available when `--saturation-ceiling` is set) | `gate_decision.json` (`saturation_band`) |
 | Prompt-section closed-loop gate rejects | `decision="reject"` `reason="closed_loop_gate"`; section not applied | `gate_decision.json` (`closed_loop` block) |
 | Prompt-section `--create-pr` | recorded as `skipped` (PR automation deferred); use `--apply` + manual PR | `gate_decision.json` (`pr_created` block) |

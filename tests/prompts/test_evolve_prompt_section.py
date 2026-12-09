@@ -542,3 +542,37 @@ def test_rate_limited_agent_aborts_the_run(tmp_path, monkeypatch):
     gate = json.loads((out / "gate_decision.json").read_text())
     assert gate["decision"] == "aborted"
     assert gate["reason"] == "agent_rate_limited"
+
+
+def test_score_counts_accumulate(tmp_path):
+    from unittest.mock import MagicMock
+
+    from evolution.prompts.backend import PromptBackend
+    from evolution.prompts.evolve_prompt_section import _make_score_task_id
+    from evolution.validation.agent_runner import AgentRunResult
+    from evolution.validation.artifact_installer import ClaudeAppendPromptInstaller
+    from evolution.validation.task import Task
+
+    class _Runner:
+        def __init__(self):
+            self.n = 0
+
+        def run(self, ctx):
+            self.n += 1
+            return AgentRunResult(tool_calls_seq=[], final_text_tail="ok", duration_seconds=0.0,
+                                  error="stub" if self.n == 2 else None)
+
+    workdir = tmp_path / "w"
+    workdir.mkdir()
+    backend = PromptBackend(
+        source=MagicMock(),
+        installer=ClaudeAppendPromptInstaller(workdir=workdir, baseline_text="x"),
+        runner=_Runner(), baseline_text="x", deploy_target=tmp_path / "CLAUDE.md",
+    )
+    score = _make_score_task_id(
+        backend, tasks_by_id={"t": Task(task_id="t", user_message="m")},
+        layer2_factory=lambda t: None, layer2_threshold=0.7, reps=3, suite_dir=tmp_path,
+    )
+    assert score.counts == {"reps": 0, "abstained": 0}
+    score("t")
+    assert score.counts == {"reps": 3, "abstained": 1}

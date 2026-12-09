@@ -79,3 +79,10 @@ def test_proposer_raises_on_sentinel_loss():
             components_to_update=["passthrough.predict"],
         )
     assert proposer.sentinel_failures == 1
+
+
+def test_proposer_target_tracks_max_growth():
+    from evolution.prompts.prompt_proposer import PromptSectionProposer
+
+    assert PromptSectionProposer("S", baseline_chars=250, max_growth=0.2).target_chars == 275
+    assert PromptSectionProposer("S", baseline_chars=250, max_growth=2.0).target_chars == 725
