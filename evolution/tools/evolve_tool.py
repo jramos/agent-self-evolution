@@ -100,6 +100,7 @@ from evolution.core.power_report import (
     format_power_line,
     write_power_diagnostics,
 )
+from evolution.core.holdout_eval import score_holdout
 from evolution.core.stats import paired_bootstrap
 from evolution.tools.session_mining import (
     HermesToolImporter,
@@ -250,23 +251,8 @@ def _holdout_evaluate_with_metric(
     metric,
     lm,
 ) -> tuple[float, list[float]]:
-    """Run dspy.Evaluate against `module`, returning (mean, per_example_scores)."""
-    def two_arg_metric(example, prediction, *_args, **_kwargs):
-        result = metric(example, prediction)
-        return float(getattr(result, "score", result))
-
-    evaluator = dspy.Evaluate(
-        devset=holdout_examples,
-        metric=two_arg_metric,
-        num_threads=4,
-        provide_traceback=True,
-        max_errors=len(holdout_examples) * 100,
-    )
-    with dspy.context(lm=lm):
-        result = evaluator(module)
-    mean = float(result.score) / 100.0
-    per_example = [float(s) for _, _, s in result.results]
-    return mean, per_example
+    """Score `module` on the holdout; returns (mean, per_example) for the bootstrap."""
+    return score_holdout(module, holdout_examples, metric, lm)
 
 
 def _emit_patch(baseline_text: str, evolved_text: str, path: Path) -> str:

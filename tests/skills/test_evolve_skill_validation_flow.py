@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import dspy
 import pytest
 
 from click.testing import CliRunner
@@ -66,52 +67,21 @@ class TestWriteGateDecision:
 
 class TestHoldoutEvaluate:
     """The metric returns dspy.Prediction(score, feedback); _holdout_evaluate
-    must wrap it for dspy.Evaluate's 2-arg metric protocol and unwrap the
-    .score on return."""
+    must unwrap the .score on return."""
 
     def test_unwraps_prediction_score(self):
-        # Stand-in for dspy.Prediction — only .score matters.
         prediction = SimpleNamespace(output="answer")
         examples = [
-            SimpleNamespace(task_input=f"task {i}", expected_behavior="b",
-                            with_inputs=lambda *a, **k: SimpleNamespace(task_input=f"task {i}"))
+            dspy.Example(task_input=f"task {i}", expected_behavior="b").with_inputs("task_input")
             for i in range(3)
         ]
         module = MagicMock()
         module.return_value = prediction
         metric = MagicMock(return_value=SimpleNamespace(score=0.7))
 
-        # Stand in for dspy.Evaluate without spinning up DSPy's machinery —
-        # invoke the metric per example, mirroring real Evaluate's contract.
-        with patch("evolution.skills.evolve_skill.dspy.Evaluate") as evaluate_cls:
-            captured_metric = {}
-
-            class _FakeEval:
-                def __init__(self, *, devset, metric, num_threads,
-                             provide_traceback, max_errors):
-                    captured_metric["fn"] = metric
-                    self.devset = devset
-
-                def __call__(self, mod):
-                    # dspy.Evaluate returns EvaluationResult(score, results).
-                    # score is mean*100; results is list of (example, prediction, score).
-                    scores = []
-                    results = []
-                    for ex in self.devset:
-                        pred = mod(task_input=getattr(ex, "task_input", ""))
-                        s = captured_metric["fn"](ex, pred)
-                        scores.append(s)
-                        results.append((ex, pred, s))
-                    return SimpleNamespace(
-                        score=sum(scores) / len(scores) * 100,
-                        results=results,
-                    )
-
-            evaluate_cls.side_effect = _FakeEval
-
-            avg, per_example = _holdout_evaluate_with_metric(
-                module, examples, metric, lm=MagicMock(),
-            )
+        avg, per_example = _holdout_evaluate_with_metric(
+            module, examples, metric, lm=MagicMock(),
+        )
 
         assert avg == pytest.approx(0.7)
         assert per_example == [0.7, 0.7, 0.7]

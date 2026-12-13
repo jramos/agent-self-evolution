@@ -14,10 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional, TypeAlias
 
-import dspy
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
+
+from evolution.core.holdout_eval import score_holdout
 
 SaturationBand: TypeAlias = Literal[
     "healthy", "no_headroom", "weak_signal", "uniform_failure"
@@ -121,27 +122,8 @@ def _score_baseline_on_holdout(
     metric,
     lm,
 ) -> tuple[float, list[float]]:
-    """Run dspy.Evaluate on the baseline, return (mean, per_example_scores).
-
-    Carved out as its own helper so tests can patch it without touching DSPy
-    plumbing. Shape matches _holdout_evaluate_with_metric in evolve_*.py.
-    """
-    def two_arg_metric(example, prediction, *_args, **_kwargs):
-        result = metric(example, prediction)
-        return float(getattr(result, "score", result))
-
-    evaluator = dspy.Evaluate(
-        devset=holdout_examples,
-        metric=two_arg_metric,
-        num_threads=4,
-        provide_traceback=True,
-        max_errors=len(holdout_examples) * 100,
-    )
-    with dspy.context(lm=lm):
-        result = evaluator(baseline_module)
-    mean = float(result.score) / 100.0
-    per_example = [float(s) for _, _, s in result.results]
-    return mean, per_example
+    """Score `baseline_module` on the holdout; returns (mean, per_example) for the bootstrap."""
+    return score_holdout(baseline_module, holdout_examples, metric, lm)
 
 
 def saturation_preflight(
