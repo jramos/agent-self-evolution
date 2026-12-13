@@ -15,8 +15,10 @@ record dispositions so we don't re-litigate the same clusters every cycle.
 
 **Cadence: quarterly**, or event-driven when we touch a subsystem with a parked item.
 Yield falls as the fork diverges — the first cycle mined ~7 actionable items from 70 PRs,
-a later one 1 defect plus 2 liftable ideas from 26 new PRs — while upstream is unmaintained
-and we are 0 commits behind it, so waiting accrues no merge risk.
+a later one 1 defect plus 2 liftable ideas from 26 new PRs. As of 2026-12-13 upstream is active again
+and lands community work as consolidated batches. We rebuild ideas and never merge: the fork has
+diverged, and upstream's `dspy>=3.5` floor is ahead of our `dspy<3.3` pin until the DSPy migration row
+below lands.
 
 1. **Pull the open PRs** with metadata:
    `gh pr list --repo NousResearch/hermes-agent-self-evolution --state open --limit 200 --json number,title,author,changedFiles,additions,deletions`
@@ -240,6 +242,8 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   - **#166** (trippyogi, add an MIT LICENSE) — surfaced that this fork has no `LICENSE` file. Deliberately not
     actioned here: upstream carries no license at all, which makes this a licensing decision rather
     than repo hygiene.
+    Superseded 2026-12-13: #166 merged upstream, which now ships an MIT `LICENSE`; the fork ships its own
+    `LICENSE` (both copyright holders) and a `NOTICE`.
   - **#163, #165, #176** (RomanXSad, RomanXSad, enzo-adami — growth-limit waiver, skipped-holdout reporting, rejected-variant
     overwrites) — SKIP. Our gate architecture structurally avoids the first two bug classes, and all
     four evolvers already timestamp their default output dirs. One trace initially read as a defect
@@ -1104,6 +1108,23 @@ and we are 0 commits behind it, so waiting accrues no merge risk.
   stops the run; the ceiling can't be combined with `--skip-saturation-check`; a pinned suite's holdout is no
   longer GEPA's valset (selection on it would bias the gate's measurement); row-level catalogs are hashed too;
   the tree hash follows symlinked skill dirs; a class with no paired task is invalid.
+- **2026-12-13** — upstream consolidation batch (#166, #214–#220) **triaged**. Upstream merged its own MIT `LICENSE`
+  and a seven-PR batch. **#166** (add an MIT LICENSE) — ADOPTED: the fork now ships `LICENSE` (both copyright
+  holders) and a `NOTICE`. **#216** (Hermes home isolation in tests, Python 3.14 in CI) — REBUILD partial: the home
+  isolation lands in the session-importer hygiene row below; Python 3.14 is parked, untested on dspy 3.2.
+  **#214** (skill-evolution rewrite) — SKIP, covered: instructions-as-skill, GEPA wiring, reflection
+  `max_tokens=32000`, the judge, optional skill lookup, exit statuses, frontmatter-aware constraints and the
+  unchanged-candidate guard all exist here, and our paired bootstrap does the job of its permutation test.
+  **#215** (importer and dataset fixes) — SKIP, covered by #102, #211 and #206. **#217** (Lean toolchain support) —
+  SKIP: a new dependency, unrelated to our Tier 4. **#218** (holdout scoring) — REBUILD: scoring must fail closed
+  when the holdout cannot be scored (new row below); its units and dedup are covered by the session-level
+  bootstrap and exact-prompt dedup already in the fork. **#219** (benchmark hook and retention floor) — SKIP:
+  `--benchmark-cmd` already receives `EVOLVED_PATH` (`run_benchmark_hook` in `evolution/core/quality_gate.py`), and
+  the retention floor was rejected by design in favour of the verdict-neutral deletion report plus the
+  behavioural regression guard; the nested-frontmatter residual is parked. **#220** (session importer hardening) —
+  REBUILD partial: the importer-hygiene row and the Hermes-home row below; its session-data consent flag is
+  parked as an owner policy decision. Upstream's `dspy>=3.5` floor — SKIP: see the DSPy migration row below.
+  Upstream also closed 67 tracked PRs unmerged since 2026-11-29; #221–#237 are untriaged for the next cycle.
 
 ## Action items (open)
 
@@ -1145,6 +1166,9 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (DSPy migration) | **Bump dspy past 3.2 as a planned migration** (3.4 first; 3.5 adds the OAuth rewrite and the adapter decision) | Upstream fixes and newer GEPA land on 3.4/3.5; staying on 3.2 forgoes them. The checklist in `docs/dependencies.md` lists what breaks silently. | `evolution/core/hermes_provider.py` (`instantiate_lm`), direct `dspy.LM(` sites, `evolution/core/codex_lm.py` / `nous_lm.py`, `pyproject.toml` + `uv.lock`, `.github/dependabot.yml` floor | **REBUILD (migration)** | open |
 | #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — both miners keep one copy per prompt before the split (the tool miner drops a prompt mined with two tools); `dataset.cross_split_duplicate_prompts` audits every dataset — see review log, 2026-12-04 | ✅ |
 | #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **DONE** — grouped holdouts resample sessions; below 15 sessions there is no interval and the interval rules reject — see review log, 2026-12-06 | ✅ |
+| — (#218) | **Fail-closed holdout scoring** — a holdout that could not be scored must not read as a pass or a zero-delta | A skipped or failed holdout evaluation can otherwise reach the gate as an empty or neutral result and certify a deploy on no evidence. | `evolution/core/holdout_eval.py` (new), `evolve_skill.py` / `evolve_tool.py` holdout helpers, `saturation_check.py` | **REBUILD** | open |
+| — (#216, #220) | **Session-importer hygiene (state.db boundary, secret coverage, test isolation)** | Importers and their tests must not read the real `~/.hermes`; `state.db` access needs a clear boundary; the secret patterns used on mined sessions need coverage; CI should run the suite against an isolated home. | `evolution/core/external_importers.py` (`iter_hermes_sessions`, `SECRET_PATTERNS`), test fixtures, `.github/workflows/tests.yml` | **REBUILD** | open |
+| — (#220) | **Hermes home resolution shared by session mining and the LM provider** | Session mining and the provider each decide where the Hermes home is, and they disagree: the provider takes a `hermes_home` parameter defaulting to `~/.hermes`, the importer hardcodes `~/.hermes`, and neither follows `HERMES_HOME` or Hermes's active profile. One resolver keeps them from drifting (and keeps tests isolatable). | `evolution/core/external_importers.py` (`HermesSessionImporter.SESSION_DIR` / `STATE_DB`, `_load_skill_text` default `skills_dir`), `evolution/core/hermes_provider.py` (`resolve_default_lm`, `hermes_home` default) | **REBUILD** | open |
 
 ## Optional / low-value (parked)
 
@@ -1167,6 +1191,10 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 - **#69** — its only salvageable idea is a ~50-line TF-IDF/embedding "purpose-drift" gate.
   Reimplement against our `quality_gate.py`/`constraints.py` if ever wanted —
   **do not merge the PR** (see do-not-merge below).
+- **Nested frontmatter in an evolved body** (#219 residual) — a candidate body that itself opens with a `---` block is not caught by the reassembly or the structure check. Anchors: `evolution/skills/evolve_skill.py` (reassembly), `evolution/core/constraints.py` (structure check).
+- **Python 3.14 in CI** (#216 residual) — not attempted; whether dspy 3.2 / gepa run on 3.14 is untested — revisit with the
+  DSPy migration row.
+- **Session-data consent flag** (#220; upstream `--allow-session-data`) — owner policy decision on whether mining local sessions should need an explicit opt-in.
 - **#190** — a Codex CLI session-history importer (`~/.codex/*.sqlite`), a source we lack; low
   priority given how little usable supply our earlier mining found. Its parallel relevance scoring
   is performance-only, and a naive pool would undo the #149 ordering fix (the early stop makes
@@ -1319,3 +1347,16 @@ Disposition split: 6 R, 1 I, 15 S, 2 X.
 - **Do not merge** (1): #209 X
 
 Group counts: 9 + 3 + 4 + 4 + 2 + 1 + 1 = **24**.
+
+### Delta — 57 open PRs (2026-12-13)
+
+As of 2026-12-13T23:49:50Z. Twenty-four PRs opened since the last delta (#214–#237; 17 still open and 7 merged:
+#214–#220). Ledger: 24 opened, 8 merged (#166 and #214–#220), 67 closed unmerged, all 67 of them previously tracked.
+Of the previously tracked 108, 1 merged, 67 closed and 40 remain open. Reconciliation: remaining-tracked 40 +
+new-open 17 = **57**. Disposition split for the 8 merged: 1 A (#166), 3 R (#216, #218, #220), 4 S (#214, #215, #217,
+#219). #221–#237 (17 PRs) untriaged.
+
+Queries (list API, not search, since search lagged the index): `gh pr list --repo NousResearch/hermes-agent-self-evolution
+--state open --limit 400 --json number` split at #211 (#212–#213 are issues, not PRs);
+`--state closed --limit 400 --json number,closedAt,mergedAt` filtered to `closedAt >= 2026-11-29`, split by
+`mergedAt` and by number (tracked ≤ #211, new > #211).
