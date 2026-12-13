@@ -234,7 +234,7 @@ def _deferred_knee_point_payload(
 
 def _holdout_evaluate_with_metric(module, holdout_examples, metric, lm) -> tuple[float, list[float]]:
     """Score `module` on the holdout; returns (mean, per_example) for the bootstrap."""
-    return score_holdout(module, holdout_examples, metric, lm)
+    return score_holdout(module, holdout_examples, metric, lm, on_unscored="score_zero")
 
 
 _BAND_HOLDOUT_SUBSAMPLE_CAP = 100

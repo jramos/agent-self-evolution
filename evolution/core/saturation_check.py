@@ -123,7 +123,7 @@ def _score_baseline_on_holdout(
     lm,
 ) -> tuple[float, list[float]]:
     """Score `baseline_module` on the holdout; returns (mean, per_example) for the bootstrap."""
-    return score_holdout(baseline_module, holdout_examples, metric, lm)
+    return score_holdout(baseline_module, holdout_examples, metric, lm, on_unscored="score_zero")
 
 
 def saturation_preflight(

@@ -1,10 +1,16 @@
-import random
-import time
+import functools
+import logging
+import math
+import threading
+from types import SimpleNamespace
 
 import dspy
 import pytest
+from dspy.utils.exceptions import AdapterParseError
+from dspy.utils.parallelizer import ParallelExecutor
 
-from evolution.core.holdout_eval import score_holdout
+from evolution.core import holdout_eval
+from evolution.core.holdout_eval import HoldoutIncomplete, score_holdout
 
 
 def examples(n: int) -> list:
@@ -27,6 +33,35 @@ class RaiseOnRow(Echo):
         return super().__call__(**kw)
 
 
+def half(example, prediction) -> float:
+    return 0.5
+
+
+class _Kill(BaseException):
+    pass
+
+
+class LastRowFirst(Echo):
+    """Row 0 finishes only after the last row, so completion order is not devset order."""
+
+    def __init__(self, n: int, raise_on: frozenset[int] = frozenset()):
+        self.last = n - 1
+        self.raise_on = raise_on
+        self.last_done = threading.Event()
+
+    def __call__(self, **kw):
+        i = int(kw["q"])
+        try:
+            if i == 0:
+                assert self.last_done.wait(10), "last row never finished"
+            if i in self.raise_on:
+                raise RuntimeError("down")
+            return super().__call__(**kw)
+        finally:
+            if i == self.last:
+                self.last_done.set()
+
+
 class TestMatchesEvaluate:
     def test_same_mean_and_rows_as_dspy_evaluate(self):
         module = RaiseOnRow(3)
@@ -47,7 +82,7 @@ class TestMatchesEvaluate:
             devset=exs, metric=two_arg, num_threads=4, max_errors=700,
         )(module)
 
-        got = score_holdout(module, exs, metric, None)
+        got = score_holdout(module, exs, metric, None, on_unscored="score_zero")
 
         assert got == (expected.score / 100.0, [float(s) for *_, s in expected.results])
         assert got == (0.469, [0.1, 0.33333, 0.7, 0.0, 0.9, 1.0, 0.25])
@@ -63,19 +98,18 @@ def test_lm_override_reaches_every_row(num_threads):
             seen.append(dspy.settings.lm is sentinel)
             return super().__call__(**kw)
 
-    score_holdout(Recorder(), examples(9), lambda ex, pred: 1.0, sentinel, num_threads=num_threads)
+    score_holdout(
+        Recorder(), examples(9), lambda ex, pred: 1.0, sentinel,
+        on_unscored="score_zero", num_threads=num_threads,
+    )
 
     assert seen == [True] * 9
 
 
 def test_rows_keep_devset_order_at_four_threads():
-    class Jitter(Echo):
-        def __call__(self, **kw):
-            time.sleep(random.Random(int(kw["q"])).uniform(0, 0.02))
-            return super().__call__(**kw)
-
     _, per = score_holdout(
-        Jitter(), examples(20), lambda ex, pred: int(ex.q) / 100, None, num_threads=4,
+        LastRowFirst(20), examples(20), lambda ex, pred: int(ex.q) / 100, None,
+        on_unscored="score_zero", num_threads=4,
     )
 
     assert per == [i / 100 for i in range(20)]
@@ -84,7 +118,10 @@ def test_rows_keep_devset_order_at_four_threads():
 def test_mean_uses_dspy_rounding():
     row_scores = [0.5, 0.0, 0.0]
 
-    mean, per = score_holdout(Echo(), examples(3), lambda ex, pred: row_scores[int(ex.q)], None)
+    mean, per = score_holdout(
+        Echo(), examples(3), lambda ex, pred: row_scores[int(ex.q)], None,
+        on_unscored="score_zero",
+    )
 
     # dspy.Evaluate reports 16.67 (a percentage at two places), not 16.6667.
     assert mean == 16.67 / 100
@@ -93,4 +130,290 @@ def test_mean_uses_dspy_rounding():
 
 def test_empty_examples_raise():
     with pytest.raises(ValueError, match="at least one example"):
-        score_holdout(Echo(), [], lambda ex, pred: 1.0, None)
+        score_holdout(Echo(), [], lambda ex, pred: 1.0, None, on_unscored="score_zero")
+
+
+def incomplete(module, exs, metric, **kwargs) -> HoldoutIncomplete:
+    with pytest.raises(HoldoutIncomplete) as info:
+        score_holdout(module, exs, metric, None, on_unscored="raise", **kwargs)
+    return info.value
+
+
+THIRD = 33.33 / 100
+
+
+class TestUnscoredRows:
+    def test_raising_forward_scores_zero(self):
+        got = score_holdout(RaiseOnRow(1), examples(3), half, None, on_unscored="score_zero")
+
+        assert got == (THIRD, [0.5, 0.0, 0.5])
+
+    def test_raising_forward_raises_incomplete(self):
+        err = incomplete(RaiseOnRow(1), examples(3), half)
+
+        assert err.as_record() == {
+            "n_failed": 1,
+            "n_total": 3,
+            "failed_indices": [1],
+            "exception_types": {"RuntimeError": 1},
+        }
+
+    def test_raising_metric(self):
+        def metric(example, prediction):
+            if example.q == "2":
+                raise ValueError("bad judge reply")
+            return 0.5
+
+        err = incomplete(Echo(), examples(3), metric)
+
+        assert err.failed_indices == (2,)
+        assert err.exception_types == {"ValueError": 1}
+
+    def test_adapter_parse_error_is_unscored(self):
+        exc = AdapterParseError(
+            adapter_name="JSONAdapter", signature=dspy.Signature("q -> a"), lm_response="nope",
+        )
+
+        err = incomplete(RaiseOnRow(0, exc), examples(3), half)
+
+        assert err.exception_types == {"AdapterParseError": 1}
+
+    def test_real_zero_is_kept(self):
+        def metric(example, prediction):
+            return 0.0 if example.q == "1" else 0.5
+
+        got = score_holdout(Echo(), examples(3), metric, None, on_unscored="raise")
+
+        assert got == (THIRD, [0.5, 0.0, 0.5])
+
+    def test_order_at_four_threads_with_failures(self):
+        err = incomplete(LastRowFirst(20, frozenset({3, 17})), examples(20), half, num_threads=4)
+
+        assert err.failed_indices == (3, 17)
+        assert err.exception_types == {"RuntimeError": 2}
+
+    @staticmethod
+    def _straggler(monkeypatch, *, first_raises: bool):
+        """Row 0's first attempt blocks until the test releases it, so the executor
+        resubmits it; the resubmission always finishes first."""
+        monkeypatch.setattr(
+            holdout_eval, "ParallelExecutor", functools.partial(ParallelExecutor, timeout=0.05),
+        )
+        lock = threading.Lock()
+        attempts: list[int] = []
+        gate = SimpleNamespace(
+            release=threading.Event(), resubmission_done=threading.Event(),
+            first_done=threading.Event(),
+        )
+
+        class Straggler(Echo):
+            def __call__(self, **kw):
+                if kw["q"] != "0":
+                    return super().__call__(**kw)
+                with lock:
+                    attempts.append(1)
+                    first = len(attempts) == 1
+                if first:
+                    try:
+                        assert gate.release.wait(30), "first attempt never released"
+                        if first_raises:
+                            raise RuntimeError("blocked attempt failed")
+                        return super().__call__(**kw)
+                    finally:
+                        gate.first_done.set()
+                try:
+                    if first_raises:
+                        return super().__call__(**kw)
+                    raise RuntimeError("resubmitted attempt failed")
+                finally:
+                    gate.resubmission_done.set()
+
+        return Straggler(), gate
+
+    def test_straggler_stores_the_failed_resubmission(self, monkeypatch):
+        module, gate = self._straggler(monkeypatch, first_raises=False)
+
+        try:
+            err = incomplete(module, examples(2), lambda ex, pred: 0.9)
+        finally:
+            gate.release.set()
+
+        assert gate.resubmission_done.is_set()
+        assert err.failed_indices == (0,)
+        assert err.n_failed == 1
+        assert gate.first_done.wait(30)
+
+    def test_straggler_stores_the_scored_resubmission(self, monkeypatch):
+        module, gate = self._straggler(monkeypatch, first_raises=True)
+
+        try:
+            got = score_holdout(module, examples(2), lambda ex, pred: 0.9, None, on_unscored="raise")
+        finally:
+            gate.release.set()
+
+        assert gate.resubmission_done.is_set()
+        assert got == (0.9, [0.9, 0.9])
+        # The blocked attempt raising after the executor returned changes nothing.
+        assert gate.first_done.wait(30)
+        assert got == (0.9, [0.9, 0.9])
+
+    @pytest.mark.parametrize("num_threads", [1, 4])
+    def test_base_exception_passes_through(self, num_threads):
+        with pytest.raises(_Kill):
+            score_holdout(
+                RaiseOnRow(1, _Kill()), examples(3), half, None,
+                on_unscored="raise", num_threads=num_threads,
+            )
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_score_is_unscored(self, value):
+        def metric(example, prediction):
+            return value if example.q == "0" else 0.5
+
+        err = incomplete(Echo(), examples(3), metric)
+        mean, per = score_holdout(Echo(), examples(3), metric, None, on_unscored="score_zero")
+
+        assert err.exception_types == {"NonFiniteScore": 1}
+        assert per == [0.0, 0.5, 0.5]
+        assert math.isfinite(mean)
+        assert mean == THIRD
+
+    @pytest.mark.parametrize(
+        ("value", "exception_type"),
+        [(None, "TypeError"), ("abc", "ValueError"), (SimpleNamespace(score=None), "TypeError")],
+    )
+    def test_unconvertible_metric_value_is_unscored(self, value, exception_type):
+        def metric(example, prediction):
+            return value if example.q == "0" else 0.5
+
+        err = incomplete(Echo(), examples(3), metric)
+
+        assert err.exception_types == {exception_type: 1}
+
+    def test_every_row_unscored(self):
+        def metric(example, prediction):
+            raise RuntimeError("judge down")
+
+        err = incomplete(Echo(), examples(3), metric)
+        got = score_holdout(Echo(), examples(3), metric, None, on_unscored="score_zero")
+
+        assert err.failed_indices == (0, 1, 2)
+        assert got == (0.0, [0.0, 0.0, 0.0])
+
+    def test_base_exception_wins_over_unscored_rows(self):
+        class TwoFailures(Echo):
+            def __call__(self, **kw):
+                if kw["q"] == "0":
+                    raise RuntimeError("down")
+                if kw["q"] == "4":
+                    raise _Kill()
+                return super().__call__(**kw)
+
+        with pytest.raises(_Kill):
+            score_holdout(TwoFailures(), examples(6), half, None, on_unscored="raise", num_threads=4)
+
+    def test_exception_types_sorted_by_name_and_str_format(self):
+        def metric(example, prediction):
+            if example.q == "0":
+                raise ValueError("x")
+            if example.q in ("1", "3"):
+                raise AttributeError("y")
+            return 0.5
+
+        err = incomplete(Echo(), examples(4), metric)
+
+        assert list(err.exception_types) == ["AttributeError", "ValueError"]
+        assert list(err.as_record()) == ["n_failed", "n_total", "failed_indices", "exception_types"]
+        assert str(err) == "3 of 4 holdout rows could not be scored: AttributeError=2, ValueError=1"
+
+    def test_unknown_policy_is_rejected(self):
+        with pytest.raises(ValueError, match="on_unscored"):
+            score_holdout(RaiseOnRow(1), examples(3), half, None, on_unscored="raises")
+
+
+class _ShortExecutor:
+    """Returns fewer slots than examples, as a misbehaving executor might."""
+
+    def __init__(self, **_kwargs):
+        pass
+
+    def execute(self, function, data):
+        return [None, holdout_eval._Scored(0.5)]
+
+
+class TestShortExecutorResult:
+    def test_missing_and_empty_slots_are_unscored(self, monkeypatch):
+        monkeypatch.setattr(holdout_eval, "ParallelExecutor", _ShortExecutor)
+
+        err = incomplete(Echo(), examples(3), half)
+
+        assert err.n_total == 3
+        assert err.failed_indices == (0, 2)
+        assert err.exception_types == {"NotExecuted": 2}
+
+    def test_missing_and_empty_slots_score_zero(self, monkeypatch):
+        monkeypatch.setattr(holdout_eval, "ParallelExecutor", _ShortExecutor)
+
+        _, per = score_holdout(Echo(), examples(3), half, None, on_unscored="score_zero")
+
+        assert per == [0.0, 0.5, 0.0]
+
+
+class TestRowLog:
+    def test_raised_row_logs_label_and_traceback(self, caplog):
+        with caplog.at_level(logging.WARNING, logger=holdout_eval.__name__):
+            incomplete(RaiseOnRow(1), examples(3), half, label="evolved")
+
+        (record,) = caplog.records
+        assert record.getMessage().startswith("Holdout row 1 (evolved) could not be scored")
+        assert record.exc_info is not None
+        assert isinstance(record.exc_info[1], RuntimeError)
+
+    def test_non_finite_row_logs_without_traceback(self, caplog):
+        def metric(example, prediction):
+            return float("nan") if example.q == "0" else 0.5
+
+        with caplog.at_level(logging.WARNING, logger=holdout_eval.__name__):
+            incomplete(Echo(), examples(2), metric, label="band[3]")
+
+        (record,) = caplog.records
+        assert record.getMessage().startswith("Holdout row 0 (band[3]) could not be scored")
+        assert record.exc_info is None
+
+    def test_unlabelled_row_log(self, caplog):
+        with caplog.at_level(logging.WARNING, logger=holdout_eval.__name__):
+            incomplete(RaiseOnRow(0), examples(2), half)
+
+        assert caplog.records[0].getMessage().startswith("Holdout row 0 could not be scored")
+
+
+class TestHoldoutIncompleteInvariants:
+    def test_fields_are_read_only(self):
+        err = HoldoutIncomplete(n_total=5, failed_indices=[1, 3], exception_types={"E": 2})
+
+        assert err.failed_indices == (1, 3)
+        with pytest.raises(TypeError):
+            err.exception_types["F"] = 1
+        record = err.as_record()
+        assert record["failed_indices"] == [1, 3]
+        assert type(record["failed_indices"]) is list
+        assert type(record["exception_types"]) is dict
+
+    @pytest.mark.parametrize(
+        ("failed_indices", "exception_types"),
+        [
+            ([], {}),
+            ([3, 1], {"E": 2}),
+            ([1, 1], {"E": 2}),
+            ([-1], {"E": 1}),
+            ([5], {"E": 1}),
+            ([1, 3], {"E": 1}),
+            ([1], {"E": 1, "F": 1}),
+        ],
+        ids=["empty", "unsorted", "duplicate", "negative", "out_of_range", "undercount", "overcount"],
+    )
+    def test_inconsistent_record_is_rejected(self, failed_indices, exception_types):
+        with pytest.raises(ValueError):
+            HoldoutIncomplete(
+                n_total=5, failed_indices=failed_indices, exception_types=exception_types,
+            )
