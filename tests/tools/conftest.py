@@ -1,13 +1,14 @@
 """Shared fixtures for the tool-evolution tests."""
 import pytest
 
+from tests.hermes_state_db import pin_hermes_home
+
 
 @pytest.fixture(autouse=True)
-def _isolate_hermes_state_db(tmp_path, monkeypatch):
-    """``iter_hermes_sessions`` reads ``~/.hermes/state.db`` first; a real db on the
-    dev/CI box would hijack the JSON-fixture and dry-run tests. Default ``STATE_DB``
-    to an absent path for every tools test; tests that need a populated db override
-    it explicitly (``patch.object(HermesSessionImporter, "STATE_DB", ...)``)."""
-    from evolution.core.external_importers import HermesSessionImporter
+def _isolate_hermes_home(tmp_path, monkeypatch):
+    """Pin ``HOME``, ``SESSION_DIR`` and ``STATE_DB`` inside ``tmp_path``.
 
-    monkeypatch.setattr(HermesSessionImporter, "STATE_DB", tmp_path / "no_state.db")
+    The class attributes are frozen to the real home at import, so a test that patches
+    neither would read the developer's Hermes history.
+    """
+    pin_hermes_home(tmp_path, monkeypatch)

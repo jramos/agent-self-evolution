@@ -53,3 +53,11 @@ class TestDependabotKeepsDspyAndGepaManual:
         rules = _uv_ignore_rules().get("gepa", [])
         assert len(rules) == 1
         assert "versions" not in rules[0] and "update-types" not in rules[0]
+
+
+class TestCiIsolatesHome:
+    def test_pytest_step_runs_under_a_runner_temp_home(self):
+        wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text())
+        (step,) = [s for s in wf["jobs"]["test"]["steps"] if s.get("name") == "Run pytest"]
+        assert 'mkdir -p "$RUNNER_TEMP/home"' in step["run"]
+        assert 'env HOME="$RUNNER_TEMP/home" pytest tests/ -q' in step["run"]

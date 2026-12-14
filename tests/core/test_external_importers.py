@@ -16,7 +16,7 @@ Tests cover:
 
 import hashlib
 import json
-import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
@@ -43,6 +43,7 @@ from evolution.core.external_importers import (
     MIN_DATASET_SIZE,
 )
 from evolution.core.dataset_builder import EvalExample
+from tests.hermes_state_db import make_hermes_state_db, populate_hermes_home, pin_hermes_home
 
 
 
@@ -628,45 +629,30 @@ class TestIterHermesSessions:
 
 # --- state.db sourcing (triage #102) -------------------------------------------------
 
-def _make_hermes_state_db(path, sessions):
-    """Write a minimal hermes-shaped ``state.db``.
-
-    ``sessions``: list of ``(session_id, source, started_at, messages)``. Each message
-    is ``{"role", "content"?, "tool_calls"?, "tool_calls_raw"?}`` — ``tool_calls`` is
-    JSON-serialized; ``tool_calls_raw`` is inserted verbatim (to exercise malformed text).
-    """
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, started_at REAL);"
-        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
-        "role TEXT, content TEXT, tool_calls TEXT);"
-    )
-    for session_id, source, started_at, messages in sessions:
-        conn.execute(
-            "INSERT INTO sessions (id, source, model, started_at) VALUES (?, ?, ?, ?)",
-            (session_id, source, "m", started_at),
-        )
-        for m in messages:
-            if "tool_calls_raw" in m:
-                tc = m["tool_calls_raw"]
-            elif m.get("tool_calls") is not None:
-                tc = json.dumps(m["tool_calls"])
-            else:
-                tc = None
-            conn.execute(
-                "INSERT INTO messages (session_id, role, content, tool_calls) VALUES (?, ?, ?, ?)",
-                (session_id, m["role"], m.get("content"), tc),
-            )
-    conn.commit()
-    conn.close()
-
-
 @pytest.fixture(autouse=True)
-def _isolate_hermes_state_db(tmp_path, monkeypatch):
-    """``iter_hermes_sessions`` now reads ``~/.hermes/state.db`` first; a real db on the
-    dev/CI box would hijack the JSON-fixture tests. Default ``STATE_DB`` to an absent
-    path — the state.db tests below override it explicitly."""
-    monkeypatch.setattr(HermesSessionImporter, "STATE_DB", tmp_path / "no_state.db")
+def _isolate_hermes_home(tmp_path, monkeypatch):
+    """Pin ``HOME``, ``SESSION_DIR`` and ``STATE_DB`` inside ``tmp_path``.
+
+    The class attributes are frozen to the real home at import, so a test that patches
+    neither would read the developer's Hermes history.
+    """
+    pin_hermes_home(tmp_path, monkeypatch)
+
+
+class TestHermesHomeIsolation:
+    def test_hermes_paths_are_pinned_inside_tmp_path(self, tmp_path):
+        home = tmp_path / "home"
+        assert Path.home() == home
+        assert HermesSessionImporter.SESSION_DIR == home / ".hermes" / "sessions"
+        assert HermesSessionImporter.STATE_DB == home / ".hermes" / "state.db"
+
+    def test_populated_home_outside_tmp_path_is_not_read(self, tmp_path, tmp_path_factory, monkeypatch):
+        decoy = tmp_path_factory.mktemp("decoy_home")
+        assert not decoy.is_relative_to(tmp_path)
+        populate_hermes_home(decoy)
+        monkeypatch.setenv("HOME", str(decoy))
+        assert list(iter_hermes_sessions()) == []
+        assert HermesSessionImporter.extract_messages() == []
 
 
 class TestIterHermesSessionsFromDb:
@@ -674,7 +660,7 @@ class TestIterHermesSessionsFromDb:
 
     def test_pairs_user_assistant_from_db(self, tmp_path, monkeypatch):
         db = tmp_path / "state.db"
-        _make_hermes_state_db(db, [
+        make_hermes_state_db(db, [
             ("s1", "cli", 1.0, [
                 {"role": "user", "content": "Refactor the auth module please"},
                 {"role": "assistant", "content": "Done — extracted a helper."},
@@ -690,7 +676,7 @@ class TestIterHermesSessionsFromDb:
 
     def test_mines_all_sessions_source_agnostic(self, tmp_path, monkeypatch):
         db = tmp_path / "state.db"
-        _make_hermes_state_db(db, [
+        make_hermes_state_db(db, [
             ("s1", "cli", 1.0, [
                 {"role": "user", "content": "First task with enough length"},
                 {"role": "assistant", "content": "First answer."},
@@ -708,7 +694,7 @@ class TestIterHermesSessionsFromDb:
         note = ("[Note: model was just switched from openai/gpt-5.4 to claude-opus-4-7 "
                 "via Anthropic. Adjust your self-identification accordingly.]")
         db = tmp_path / "state.db"
-        _make_hermes_state_db(db, [
+        make_hermes_state_db(db, [
             ("s1", "cli", 1.0, [
                 {"role": "user", "content": f"{note}\n\nPlease summarize the changelog"},
                 {"role": "assistant", "content": "Here is the summary."},
@@ -724,7 +710,7 @@ class TestIterHermesSessionsFromDb:
         note = ("[Note: model was just switched from a to b via c. "
                 "Adjust your self-identification accordingly.]")
         db = tmp_path / "state.db"
-        _make_hermes_state_db(db, [
+        make_hermes_state_db(db, [
             ("s1", "cli", 1.0, [
                 {"role": "user", "content": note},  # nothing real after stripping
                 {"role": "assistant", "content": "ok"},
@@ -735,7 +721,7 @@ class TestIterHermesSessionsFromDb:
 
     def test_tool_calls_decoded_as_list(self, tmp_path, monkeypatch):
         db = tmp_path / "state.db"
-        _make_hermes_state_db(db, [
+        make_hermes_state_db(db, [
             ("s1", "cli", 1.0, [
                 {"role": "user", "content": "Find the config file for me"},
                 {"role": "assistant", "content": "",
@@ -749,7 +735,7 @@ class TestIterHermesSessionsFromDb:
 
     def test_malformed_tool_calls_become_none(self, tmp_path, monkeypatch):
         db = tmp_path / "state.db"
-        _make_hermes_state_db(db, [
+        make_hermes_state_db(db, [
             ("s1", "cli", 1.0, [
                 {"role": "user", "content": "Do the thing with enough length"},
                 {"role": "assistant", "content": "x", "tool_calls_raw": "{not json"},
@@ -761,7 +747,7 @@ class TestIterHermesSessionsFromDb:
 
     def test_falls_back_to_json_when_db_empty(self, tmp_path, monkeypatch):
         db = tmp_path / "state.db"
-        _make_hermes_state_db(db, [])  # tables exist, no rows
+        make_hermes_state_db(db, [])  # tables exist, no rows
         monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
         json_dir = tmp_path / "sessions"
         json_dir.mkdir()

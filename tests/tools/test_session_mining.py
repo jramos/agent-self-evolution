@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -23,6 +22,7 @@ from evolution.tools.session_mining import (
     build_tool_dataset_from_sessions,
 )
 from evolution.tools.tool_source import ToolManifest
+from tests.hermes_state_db import MINEABLE_TURNS, make_hermes_state_db, populate_hermes_home
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 
@@ -53,28 +53,29 @@ class TestHermesToolImporterFromStateDb:
 
     def test_extracts_candidate_from_state_db(self, manifest, tmp_path):
         db = tmp_path / "state.db"
-        conn = sqlite3.connect(db)
-        conn.executescript(
-            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, started_at REAL);"
-            "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
-            "role TEXT, content TEXT, tool_calls TEXT);"
-        )
-        conn.execute(
-            "INSERT INTO sessions (id, source, model, started_at) VALUES ('s1', 'cli', 'm', 1.0)"
-        )
-        conn.execute(
-            "INSERT INTO messages (session_id, role, content, tool_calls) VALUES (?, ?, ?, ?)",
-            ("s1", "user", "Find every TODO comment in the source tree", None),
-        )
-        conn.execute(
-            "INSERT INTO messages (session_id, role, content, tool_calls) VALUES (?, ?, ?, ?)",
-            ("s1", "assistant", "", json.dumps([{"function": {"name": "search_files"}}])),
-        )
-        conn.commit()
-        conn.close()
+        make_hermes_state_db(db, [("s1", "cli", 1.0, MINEABLE_TURNS)])
         with patch.object(HermesSessionImporter, "STATE_DB", db):
             candidates, _drops = HermesToolImporter.extract_candidates(manifest)
         assert len(candidates) == 1
+
+
+class TestToolMinerHomeIsolation:
+    def test_hermes_paths_are_pinned_inside_tmp_path(self, tmp_path):
+        home = tmp_path / "home"
+        assert Path.home() == home
+        assert HermesSessionImporter.SESSION_DIR == home / ".hermes" / "sessions"
+        assert HermesSessionImporter.STATE_DB == home / ".hermes" / "state.db"
+
+    def test_populated_home_outside_tmp_path_is_not_read(
+        self, manifest, tmp_path, tmp_path_factory, monkeypatch
+    ):
+        decoy = tmp_path_factory.mktemp("decoy_home")
+        assert not decoy.is_relative_to(tmp_path)
+        populate_hermes_home(decoy)
+        monkeypatch.setenv("HOME", str(decoy))
+        candidates, drops = HermesToolImporter.extract_candidates(manifest)
+        assert candidates == []
+        assert all(v == 0 for v in drops.values())
 
 
 class TestImporterDedup:
