@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -107,22 +106,34 @@ class TestUnchangedCandidateRejected:
 _FLOOR_TEXT = "Test."
 
 
-def _floor_report(floor_per_example: list[float]):
-    return dataclasses.replace(
-        _weak_signal_report(), floor_per_example=floor_per_example,
+def _floor_report(floor_per_example: list[float], **overrides):
+    fields = dict(
+        floor_per_example=floor_per_example,
+        floor_baseline_per_example=(
+            _weak_signal_report().closed_loop_per_example[:len(floor_per_example)]
+        ),
     )
+    fields.update(overrides)
+    return dataclasses.replace(_weak_signal_report(), **fields)
 
 
 @contextlib.contextmanager
 def _compiled_floor():
     """Stub the suite-compiler seams so ``--compile-floor`` yields a known
-    floor without reading a real suite file."""
-    suite = SimpleNamespace(path="fake_suite.jsonl", sha256="0" * 64, tasks=("t1", "t2"))
+    floor without reading a real suite file. The gate holdout is the seven
+    tasks ``_fake_validation_report`` scores."""
+    from evolution.validation.task import Task, TaskSuite
+
+    train = [Task(task_id="train_0", user_message="m")]
+    holdout = [Task(task_id=f"task_{i}", user_message="m") for i in range(7)]
+    suite = TaskSuite(
+        path=Path("fake_suite.jsonl"), sha256="0" * 64, tasks=tuple(train + holdout)
+    )
     with patch(
         "evolution.validation.task.TaskSuite.from_jsonl", return_value=suite,
     ), patch(
         "evolution.validation.task.split_train_holdout",
-        return_value=(["t1"], ["t2"]),
+        return_value=(train, holdout),
     ), patch(
         "evolution.validation.suite_compiler.compile_suite_floor",
         return_value=_FLOOR_TEXT,
@@ -182,6 +193,85 @@ class TestUnchangedCandidateWithCompiledFloor:
         payload = _latest_gate_decision(tmp_path)
         assert (payload["decision"], payload["reason"]) == ("reject", "unchanged_candidate")
         assert not (_latest_run_dir(tmp_path) / "evolved_skill.md").exists()
+
+
+    def _run_floor(self, skills_root: Path, tmp_path: Path, sat_report) -> dict:
+        fake_cache = MagicMock()
+        fake_cache.is_cached.return_value = True
+        fake_cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True, True, True, True, True, False, False],
+            evolved_pass=[True, True, True, True, True, False, False],
+        )
+        with _patch_stack(
+            sat_report=sat_report,
+            fake_cache=fake_cache,
+            evolved_body=_BASELINE_BODY,
+        ), _compiled_floor():
+            _run_evolve(skill_dir=skills_root, extra_kwargs={"compile_floor": True})
+        return _latest_gate_decision(tmp_path)
+
+    def test_floor_judged_against_its_own_baseline(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """The floor's draw also scored the baseline 7/7, so its 7/7 is no
+        gain, whatever the pre-flight's own baseline draw scored."""
+        monkeypatch.chdir(tmp_path)
+        payload = self._run_floor(
+            skill_dir, tmp_path, _floor_report([1.0] * 7, floor_baseline_per_example=[1.0] * 7),
+        )
+
+        assert payload["decision"] == "reject"
+        assert "deployed_artifact" not in payload
+        assert not (_latest_run_dir(tmp_path) / "evolved_skill.md").exists()
+        assert payload["baseline_cl_pairing"] == "gate_paired"
+        # The split suite's gate cache never served the search.
+        assert payload["evolved_cl_draw_provenance"] == "cache_hit_of_preflight_draw"
+
+    def test_floor_deploy_records_its_own_baseline(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Pre-flight and gate baselines both pass 5/7; the floor's own draw
+        scored the baseline 3/7, and that is the count the record carries."""
+        monkeypatch.chdir(tmp_path)
+        floor_baseline = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+        payload = self._run_floor(
+            skill_dir, tmp_path,
+            _floor_report([1.0] * 7, floor_baseline_per_example=floor_baseline),
+        )
+
+        assert payload["deployed_artifact"] == "compiled_floor"
+        assert payload["floor_fallback"]["baseline_cl_passes"] == 3
+        assert payload["floor_fallback"]["floor_cl_passes"] == 7
+
+    def test_floor_skipped_when_its_baseline_abstained(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    ):
+        monkeypatch.chdir(tmp_path)
+        payload = self._run_floor(
+            skill_dir, tmp_path, _floor_report([1.0] * 7, floor_baseline_abstained=["t1"]),
+        )
+
+        assert payload["floor_skipped_reason"] == "baseline_abstained"
+        assert payload["floor_baseline_abstained_tasks"] == ["t1"]
+        assert "floor fallback skipped: baseline_abstained (t1)" in capsys.readouterr().out
+        assert "deployed_artifact" not in payload
+        assert payload["decision"] == "reject"
+
+    def test_floor_skipped_without_a_paired_baseline(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        payload = self._run_floor(
+            skill_dir, tmp_path, _floor_report([1.0] * 7, floor_baseline_per_example=None),
+        )
+
+        assert payload["floor_skipped_reason"] == "no_paired_baseline"
+        assert "floor_baseline_abstained_tasks" not in payload
+        assert "deployed_artifact" not in payload
 
 
 class TestUnchangedCandidateRecordKeeping:

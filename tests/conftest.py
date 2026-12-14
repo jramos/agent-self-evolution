@@ -28,6 +28,7 @@ out below.
 
 from __future__ import annotations
 
+import os
 import threading
 import traceback
 from collections.abc import Iterator
@@ -177,3 +178,22 @@ def _isolate_hermes_env(
     monkeypatch.setattr(_hermes_home_mod, "_blank_env_warned", False)
     monkeypatch.setattr(_hermes_home_mod, "_unreadable_warned", False)
     return decoy
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _repo_holdout_ledger_untouched() -> Iterator[None]:
+    ledger = _REPO_ROOT / "output" / "holdout_looks.jsonl"
+
+    def snapshot():
+        try:
+            st = os.stat(ledger)
+        except FileNotFoundError:
+            return None
+        return (st.st_size, st.st_mtime_ns)
+
+    before = snapshot()
+    yield
+    assert snapshot() == before, (
+        "a test appended to the repo's real output/holdout_looks.jsonl; "
+        "run it under tmp_path"
+    )

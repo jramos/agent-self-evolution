@@ -32,6 +32,11 @@ def _minimal_manifest_dir(tmp_path: Path) -> Path:
     return tools_dir
 
 
+@pytest.fixture(autouse=True)
+def _run_in_tmp_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def manifest_dir(tmp_path):
     return _minimal_manifest_dir(tmp_path)

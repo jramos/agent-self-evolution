@@ -14,6 +14,11 @@ from click.testing import CliRunner
 from evolution.skills.evolve_skill import main as evolve_skill_main
 
 
+@pytest.fixture(autouse=True)
+def _run_in_tmp_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def skill_dir(tmp_path):
     """Write a minimal SKILL.md so skill discovery succeeds."""

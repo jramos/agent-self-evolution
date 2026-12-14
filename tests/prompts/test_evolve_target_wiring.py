@@ -309,7 +309,7 @@ def test_run_inputs_holdout_ratio_default_and_pinned_explicit(tmp_path):
                                     "--agent-tools", "Skill"])
     assert res.exit_code == 0, res.output
     ri = json.loads((out / "gate_decision.json").read_text())["run_inputs"]
-    assert (ri["holdout_ratio"], ri["split"], ri["valset"]) == (0.5, "ratio", "holdout")
+    assert (ri["holdout_ratio"], ri["split"], ri["valset"]) == (0.5, "ratio", "train")
     assert ri["agent_tools"] == ["Skill"]
     (tmp_path / "p").mkdir()
     pinned = _pinned_dry_run(tmp_path / "p", "--holdout-ratio", "0.5")

@@ -55,6 +55,7 @@ from evolution.core.pr_automation import (
     pr_block_from_result,
 )
 from evolution.core.quality_gate import (
+    CL_NULL_FALSE_PASS_WARN_RATE,
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
     append_cl_decision_fields,
@@ -97,6 +98,13 @@ from evolution.core.power_report import (
     write_power_diagnostics,
 )
 from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete, score_holdout
+from evolution.core.holdout_looks import (
+    holdout_digest,
+    prior_looks_warnings,
+    record_holdout_looks,
+    synthetic_holdout_rows,
+    task_holdout_rows,
+)
 from evolution.core.stats import paired_bootstrap
 from evolution.core.fitness import LLMJudge, make_skill_fitness_metric
 from evolution.core.credentials import redact_new_credentials
@@ -607,6 +615,44 @@ def _should_use_cl_primary(
     )
 
 
+def _gate_primary_usage_problem(
+    closed_loop_suite_path: Optional[Path], *, skip_saturation_check: bool
+) -> Optional[str]:
+    """Why a --closed-loop-gate-primary run cannot start, or None when it can."""
+    if skip_saturation_check:
+        return (
+            "--closed-loop-gate-primary cannot run with --no-saturation-check: the "
+            "gate routes on the pre-flight's closed-loop baseline, and without it the "
+            "run would silently gate on the synthetic judge"
+        )
+    if closed_loop_suite_path is None:
+        return None
+    from evolution.validation.task import TaskSuite
+
+    n_cl_tasks = len(TaskSuite.from_jsonl(closed_loop_suite_path).tasks)
+    if n_cl_tasks < 2:
+        return (
+            f"--closed-loop-gate-primary needs at least 2 closed-loop tasks (got "
+            f"{n_cl_tasks}) so the suite splits into a non-empty train split and "
+            "gate holdout"
+        )
+    return None
+
+
+def _paired_cl_vectors(report: Any) -> tuple[list[float], list[float]]:
+    """(baseline, evolved) pass vectors from the two arms of one validation report.
+
+    Raises ``ValueError`` when the arms list different task ids, so a gain is
+    never computed over misaligned tasks.
+    """
+    if [t.task_id for t in report.baseline.tasks] != [t.task_id for t in report.evolved.tasks]:
+        raise ValueError("gate report arms list different tasks")
+    return (
+        [1.0 if t.passed else 0.0 for t in report.baseline.tasks],
+        [1.0 if t.passed else 0.0 for t in report.evolved.tasks],
+    )
+
+
 def _build_closed_loop_validator_skill(
     *,
     skill_name: str,
@@ -715,9 +761,10 @@ def _maybe_build_closed_loop_cache_skill(
         agent_model=agent_model,
         agent_timeout_seconds=agent_timeout_seconds,
     )
-    # suite_override is the run's loaded suite, or its --compile-floor holdout
-    # split so baseline/evolved/floor scoring stays on held-out tasks;
-    # suite_path is read only when no suite is given.
+    # suite_override is the run's loaded suite, or one side of its split under
+    # --compile-floor or --closed-loop-gate-primary: the gate holdout, so
+    # baseline/evolved/floor scoring stays on held-out tasks, or GEPA's train
+    # split for the metric cache. suite_path is read only when no suite is given.
     suite = suite_override if suite_override is not None else TaskSuite.from_jsonl(suite_path)
     return ClosedLoopFeedbackCache(
         validator=validator,
@@ -742,9 +789,9 @@ def _load_behavioral_examples_from_suite(
     with ``SkillModule.forward(task_input=...)`` — tool-side uses ``"task"``.
     Local-import path keeps the validation stack out of the cold path.
 
-    ``suite_override`` is that suite, or its --compile-floor train split so
-    GEPA never trains on the floor's holdout; ``suite_path`` is read only
-    when no suite is given.
+    ``suite_override`` is that suite, or its GEPA train split under
+    --compile-floor or --closed-loop-gate-primary so GEPA never trains on the
+    gate holdout; ``suite_path`` is read only when no suite is given.
     """
     from evolution.core.behavioral_example import build_behavioral_examples
     from evolution.validation.task import TaskSuite
@@ -845,6 +892,12 @@ def evolve(
         )
     if regression_guard is None:
         regression_guard = closed_loop_suite_path is not None
+    if closed_loop_gate_primary:
+        problem = _gate_primary_usage_problem(
+            closed_loop_suite_path, skip_saturation_check=skip_saturation_check
+        )
+        if problem is not None:
+            raise ValueError(problem)
     # Skill closed-loop installs are whole SKILL.md files; recorded so these runs
     # can be told apart from earlier body-only ones.
     closed_loop_artifact_format = "whole_file" if closed_loop_suite_path is not None else None
@@ -1129,10 +1182,12 @@ def evolve(
                 "always" if closed_loop_mode in ("trainset", "both") else "sampled"
             )
 
-            # --- Compiled-floor split (opt-in: --compile-floor + a CL suite) ---
-            # Score baseline/evolved/floor all on a held-out split so the floor
-            # (compiled from the train split) is judged on tasks it wasn't
-            # derived from — never in-sample. The cache's suite becomes the
+            # --- Closed-loop train/holdout split (--compile-floor or
+            # --closed-loop-gate-primary, with a CL suite) ---
+            # Score the deploy gate (and the floor) on a held-out split GEPA
+            # never searched against, so the verdict is not the draw that
+            # selected the winner and the floor (compiled from the train split)
+            # is never judged in-sample. The gate cache's suite becomes the
             # holdout; GEPA's behavioral examples come from train only.
             floor_text: Optional[str] = None
             closed_loop_suite = None
@@ -1142,14 +1197,15 @@ def evolve(
                 closed_loop_suite = TaskSuite.from_jsonl(closed_loop_suite_path)
             cl_holdout_suite = closed_loop_suite
             cl_train_suite = closed_loop_suite
-            if compile_floor and closed_loop_suite is not None:
-                from evolution.validation.suite_compiler import (
-                    assert_no_holdout_leakage,
-                    compile_suite_floor,
-                )
-                from evolution.validation.task import split_train_holdout
+            split_cl = closed_loop_suite is not None and (compile_floor or closed_loop_gate_primary)
+            # None when no ratio was applied: no split, or a suite that pins its sides.
+            cl_split_holdout_ratio: Optional[float] = None
+            if split_cl:
+                from evolution.validation.task import is_pinned, split_train_holdout
 
                 _cl_suite = closed_loop_suite
+                if not is_pinned(_cl_suite.tasks):
+                    cl_split_holdout_ratio = config.holdout_ratio
                 _cl_train, _cl_holdout = split_train_holdout(
                     _cl_suite.tasks, holdout_ratio=config.holdout_ratio, seed=config.seed
                 )
@@ -1159,6 +1215,12 @@ def evolve(
                 cl_train_suite = TaskSuite(
                     path=_cl_suite.path, sha256=_cl_suite.sha256, tasks=tuple(_cl_train)
                 )
+            if compile_floor and split_cl:
+                from evolution.validation.suite_compiler import (
+                    assert_no_holdout_leakage,
+                    compile_suite_floor,
+                )
+
                 _ft = compile_suite_floor(_cl_train)
                 assert_no_holdout_leakage(_ft, _cl_holdout)
                 floor_text = _ft or None  # empty floor → no fallback
@@ -1184,14 +1246,14 @@ def evolve(
                 suite_override=cl_holdout_suite,
             )
 
-            # Under --compile-floor the deploy/floor cache is scoped to the
-            # HOLDOUT split (above), so it must NOT also feed GEPA's metric —
-            # GEPA's behavioral examples and feedback augmentation would then be
-            # scored on the floor's holdout, leaking it into the search the
-            # deploy gate evaluates against. Give the metric its own TRAIN-scoped
-            # cache so GEPA learns from train CL signal and the holdout stays
-            # held out. Without --compile-floor both are the same whole-suite cache.
-            if compile_floor and closed_loop_cache is not None:
+            # On a split suite the deploy/floor cache is scoped to the HOLDOUT
+            # split (above), so it must NOT also feed GEPA's metric — GEPA's
+            # behavioral examples and feedback augmentation would then be scored
+            # on the gate's holdout, leaking it into the search the deploy gate
+            # evaluates against. Give the metric its own TRAIN-scoped cache so
+            # GEPA learns from train CL signal and the holdout stays held out.
+            # Without a split both are the same whole-suite cache.
+            if split_cl and closed_loop_cache is not None:
                 metric_cache = _maybe_build_closed_loop_cache_skill(
                     skill_name=skill_name,
                     skill_path=skill_path,
@@ -1293,7 +1355,10 @@ def evolve(
                 if sat_report.closed_loop_abstained:
                     write_cl_baseline_incomplete_abort(
                         sat_report, output_dir=output_dir, run_inputs=_build_run_inputs(),
-                        extra_fields={"dataset": _dataset_payload(dataset)},
+                        extra_fields={
+                            "dataset": _dataset_payload(dataset),
+                            "baseline_errored_draw": "preflight",
+                        },
                     )
                     record_saturation_telemetry(
                         output_dir, sat_report, artifact=skill_name,
@@ -1600,6 +1665,7 @@ def evolve(
             # spurious pass-count gain from the suite's A/A floor. 0.0 → the gate
             # is byte-identical to the legacy +1-task rule.
             cl_noise_floor_passes = 0.0
+            cl_noise_missing_task_ids: list[str] = []
             if noise_aware_gate and closed_loop_suite_path is not None:
                 from evolution.validation.noise_calibration import (
                     load_noise_sidecar,
@@ -1607,11 +1673,22 @@ def evolve(
                 )
                 _sidecar = load_noise_sidecar(closed_loop_suite_path)
                 if _sidecar is not None:
-                    cl_noise_floor_passes = noise_floor_pass_count(_sidecar)
+                    _gate_ids = [t.task_id for t in cl_holdout_suite.tasks]
+                    cl_noise_floor_passes = noise_floor_pass_count(_sidecar, task_ids=_gate_ids)
+                    if not _sidecar.get("is_degenerate"):
+                        cl_noise_missing_task_ids = sorted(
+                            set(_gate_ids) - set(_sidecar.get("per_task_flip") or {})
+                        )
 
             evolved_cl_report = None
             evolved_cl_per_example: Optional[list[float]] = None
+            # The baseline arm of the same report as the evolved arm; the
+            # pre-flight vector (cached_baseline_cl_per_example) is a separate
+            # draw and only routes the band.
+            gate_baseline_cl_per_example: Optional[list[float]] = None
             evolved_cl_errored_task_ids: list[str] = []
+            gate_baseline_errored: list[str] = []
+            floor_skipped_reason: Optional[str] = None
             evolved_cl_was_cached: bool = False
             cl_eval_cost_before: float = 0.0
             cl_eval_cost_usd: Optional[float] = None
@@ -1627,8 +1704,8 @@ def evolve(
                     "(weak_signal band → CL-primary gate)"
                 )
                 cl_eval_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
-                # Probe BEFORE force_run: a cache hit means the verdict reuses
-                # the search-phase draw that selected this winner (winner's curse).
+                # Probe before force_run, which fills the cache on a miss; the
+                # provenance label below records which earlier draw a hit reused.
                 evolved_cl_was_cached = closed_loop_cache.is_cached(evolved_body)
                 try:
                     # Bodies are the cache key (the preflight keyed the baseline
@@ -1665,6 +1742,13 @@ def evolve(
                     return
                 cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
 
+                gate_baseline_cl_per_example, evolved_cl_per_example = _paired_cl_vectors(
+                    evolved_cl_report
+                )
+                if [t.task_id for t in evolved_cl_report.evolved.tasks] != [
+                    t.task_id for t in cl_holdout_suite.tasks
+                ]:
+                    raise ValueError("gate report tasks differ from the closed-loop gate suite")
                 # Any abstained rep leaves a task incomplete, even when its
                 # scored reps passed: a runner flake is not a quality verdict,
                 # and the missing rep could have gone either way. Hard-fail
@@ -1672,14 +1756,19 @@ def evolve(
                 evolved_cl_errored_task_ids = list(
                     abstained_task_reps(evolved_cl_report.evolved.tasks)
                 )
-                evolved_cl_per_example = [
-                    1.0 if t.passed else 0.0 for t in evolved_cl_report.evolved.tasks
-                ]
-                if evolved_cl_errored_task_ids:
-                    console.print(
-                        f"[red]✗ {len(evolved_cl_errored_task_ids)} evolved CL task(s) errored "
-                        f"({', '.join(evolved_cl_errored_task_ids)}) — writing aborted decision[/red]"
-                    )
+                gate_baseline_errored = list(
+                    abstained_task_reps(evolved_cl_report.baseline.tasks)
+                )
+                if evolved_cl_errored_task_ids or gate_baseline_errored:
+                    for _arm, _ids in (
+                        ("evolved", evolved_cl_errored_task_ids),
+                        ("baseline", gate_baseline_errored),
+                    ):
+                        if _ids:
+                            console.print(
+                                f"[red]✗ {len(_ids)} {_arm} CL task(s) errored "
+                                f"({', '.join(_ids)}) — writing aborted decision[/red]"
+                            )
                     failed_path = output_dir / "evolved_FAILED.md"
                     failed_path.write_text(evolved_full)
                     console.print(f"  Saved failed variant to {failed_path}")
@@ -1690,9 +1779,10 @@ def evolve(
                         "decision_signal": "closed_loop",
                         "stage": "gate",
                         "evolved_closed_loop_errored_tasks": evolved_cl_errored_task_ids,
-                        "baseline_closed_loop_errored_tasks": [],
+                        "baseline_closed_loop_errored_tasks": gate_baseline_errored,
+                        **({"baseline_errored_draw": "gate"} if gate_baseline_errored else {}),
                         "evolved_closed_loop_per_example": evolved_cl_per_example,
-                        "baseline_closed_loop_per_example": cached_baseline_cl_per_example,
+                        "baseline_closed_loop_per_example": gate_baseline_cl_per_example,
                         "evolved_cl_eval_cost_usd": cl_eval_cost_usd,
                         "band_trigger_score": {
                             "holdout": preflight_holdout_score,
@@ -1714,7 +1804,7 @@ def evolve(
                     )
                     return
 
-                baseline_cl_passes = int(sum(cached_baseline_cl_per_example))
+                baseline_cl_passes = int(sum(gate_baseline_cl_per_example))
                 evolved_cl_passes = int(sum(evolved_cl_per_example))
                 cl_constraint = _check_cl_primary_gate(
                     baseline_cl_passes=baseline_cl_passes,
@@ -1738,45 +1828,61 @@ def evolve(
                 )
 
                 # Compiled-floor verdict (same noise-aware rule as evolved,
-                # scored on the same holdout the cache used). The floor is
+                # scored on the same holdout the cache used), against the
+                # baseline arm of the floor's own draw. The floor is
                 # zero-LM, so its synthetic mean == baseline's (synth Δ = 0).
                 # A floor deploy must also clear the static + char-ceiling
                 # checks evolved gets, so an oversized/malformed floor can't ship.
                 if floor_text and sat_report is not None and sat_report.floor_per_example:
-                    floor_full = reassemble_skill(
-                        skill["frontmatter"], skill["body"] + "\n\n" + floor_text
-                    )
-                    floor_cl_passes = int(sum(sat_report.floor_per_example))
-                    floor_growth_pct = (len(floor_full) - baseline_chars) / max(1, baseline_chars)
-                    _floor_cl = _check_cl_primary_gate(
-                        baseline_cl_passes=baseline_cl_passes,
-                        evolved_cl_passes=floor_cl_passes,
-                        baseline_synth_mean=avg_baseline,
-                        evolved_synth_mean=avg_baseline,
-                        growth_pct=floor_growth_pct,
-                        noise_floor_passes=cl_noise_floor_passes,
-                    )
-                    _floor_static = validator.validate_candidate_static(floor_full, "skill", baseline=skill["raw"])
-                    _floor_ceiling = validator._check_absolute_chars(floor_full, baseline_chars)
-                    _floor_static_failures = [c for c in _floor_static if not c.passed]
-                    _floor_ok = (
-                        _floor_cl.passed
-                        and not _floor_static_failures
-                        and _floor_ceiling.passed
-                    )
-                    # Surface the specific failing check so a rejected floor is
-                    # debuggable, not a generic "static/ceiling" string.
-                    if _floor_ok:
-                        _floor_msg = "floor cleared CL + static + ceiling"
-                    elif not _floor_cl.passed:
-                        _floor_msg = _floor_cl.message
-                    elif _floor_static_failures:
-                        _floor_msg = "; ".join(c.message for c in _floor_static_failures)
+                    if sat_report.floor_baseline_per_example is None:
+                        floor_skipped_reason = "no_paired_baseline"
+                    elif sat_report.floor_baseline_abstained:
+                        floor_skipped_reason = "baseline_abstained"
                     else:
-                        _floor_msg = _floor_ceiling.message
-                    floor_gate = ConstraintResult(
-                        passed=_floor_ok, constraint_name="floor_gate", message=_floor_msg,
-                    )
+                        floor_full = reassemble_skill(
+                            skill["frontmatter"], skill["body"] + "\n\n" + floor_text
+                        )
+                        floor_cl_passes = int(sum(sat_report.floor_per_example))
+                        floor_growth_pct = (len(floor_full) - baseline_chars) / max(1, baseline_chars)
+                        _floor_cl = _check_cl_primary_gate(
+                            baseline_cl_passes=int(sum(sat_report.floor_baseline_per_example)),
+                            evolved_cl_passes=floor_cl_passes,
+                            baseline_synth_mean=avg_baseline,
+                            evolved_synth_mean=avg_baseline,
+                            growth_pct=floor_growth_pct,
+                            noise_floor_passes=cl_noise_floor_passes,
+                        )
+                        _floor_static = validator.validate_candidate_static(floor_full, "skill", baseline=skill["raw"])
+                        _floor_ceiling = validator._check_absolute_chars(floor_full, baseline_chars)
+                        _floor_static_failures = [c for c in _floor_static if not c.passed]
+                        _floor_ok = (
+                            _floor_cl.passed
+                            and not _floor_static_failures
+                            and _floor_ceiling.passed
+                        )
+                        # Surface the specific failing check so a rejected floor is
+                        # debuggable, not a generic "static/ceiling" string.
+                        if _floor_ok:
+                            _floor_msg = "floor cleared CL + static + ceiling"
+                        elif not _floor_cl.passed:
+                            _floor_msg = _floor_cl.message
+                        elif _floor_static_failures:
+                            _floor_msg = "; ".join(c.message for c in _floor_static_failures)
+                        else:
+                            _floor_msg = _floor_ceiling.message
+                        floor_gate = ConstraintResult(
+                            passed=_floor_ok, constraint_name="floor_gate", message=_floor_msg,
+                        )
+                    if floor_skipped_reason is not None:
+                        _abstained = (
+                            f" ({', '.join(sat_report.floor_baseline_abstained)})"
+                            if floor_skipped_reason == "baseline_abstained"
+                            else ""
+                        )
+                        console.print(
+                            f"  [yellow]floor fallback skipped: {floor_skipped_reason}"
+                            f"{_abstained}[/yellow]"
+                        )
 
             if evaluate_band_on_holdout and knee_pick is not None:
                 console.print(
@@ -2115,7 +2221,7 @@ def evolve(
                     "deployed_chars": len(deployed_full),
                     "floor_growth_pct": (len(deployed_full) - baseline_chars)
                     / max(1, baseline_chars),
-                    "baseline_cl_passes": int(sum(cached_baseline_cl_per_example)),
+                    "baseline_cl_passes": int(sum(sat_report.floor_baseline_per_example)),
                     "floor_cl_passes": int(sum(sat_report.floor_per_example)),
                     "evolved_cl_passes": (
                         int(sum(evolved_cl_per_example))
@@ -2124,9 +2230,17 @@ def evolve(
                 }
 
             if use_cl_primary:
+                if not evolved_cl_was_cached:
+                    evolved_cl_draw_provenance = "fresh_gate_draw"
+                elif cl_holdout_suite is not closed_loop_suite:
+                    # A split suite gives the gate its own cache, which the
+                    # search never filled, so a hit is a pre-flight draw.
+                    evolved_cl_draw_provenance = "cache_hit_of_preflight_draw"
+                else:
+                    evolved_cl_draw_provenance = "cache_hit_of_search_draw"
                 append_cl_decision_fields(
                     decision_payload,
-                    cached_baseline_cl_per_example=cached_baseline_cl_per_example,
+                    baseline_cl_per_example=gate_baseline_cl_per_example,
                     evolved_cl_per_example=evolved_cl_per_example,
                     avg_baseline=avg_baseline,
                     avg_evolved=avg_evolved,
@@ -2136,12 +2250,38 @@ def evolve(
                     preflight_cl_score=preflight_cl_score,
                     closed_loop_agent_model=closed_loop_agent_model,
                     noise_floor_passes=cl_noise_floor_passes,
-                    evolved_cl_draw_provenance=(
-                        "cache_hit_of_search_draw"
-                        if evolved_cl_was_cached
-                        else "fresh_gate_draw"
-                    ),
+                    evolved_cl_draw_provenance=evolved_cl_draw_provenance,
+                    baseline_cl_pairing="gate_paired",
+                    preflight_baseline_cl_per_example=cached_baseline_cl_per_example,
+                    n_gate_tasks=len(cl_holdout_suite.tasks),
                 )
+                decision_payload["closed_loop_gate_scope"] = {
+                    "split": "holdout" if split_cl else "whole_suite",
+                    "n_gate_tasks": len(cl_holdout_suite.tasks),
+                    "n_train_tasks": len(cl_train_suite.tasks) if split_cl else None,
+                    "holdout_ratio": cl_split_holdout_ratio,
+                }
+                _null_pass = decision_payload.get("cl_gate_null_false_pass")
+                if _null_pass is not None and _null_pass["rate"] > CL_NULL_FALSE_PASS_WARN_RATE:
+                    console.print(
+                        f"  [yellow]⚠ CL-primary gate null false-pass ≈ {_null_pass['rate']:.0%} "
+                        f"({_null_pass['n_gate_tasks']} gate task(s), reps=1, gain ≥ "
+                        f"{_null_pass['required_gain']}; worst case "
+                        f"p={_null_pass['worst_case_p']})[/yellow]"
+                    )
+                if cl_noise_missing_task_ids:
+                    decision_payload["noise_floor_missing_task_ids"] = cl_noise_missing_task_ids
+                    console.print(
+                        f"  [yellow]⚠ {len(cl_noise_missing_task_ids)} gate task(s) missing "
+                        f"from the noise sidecar ({', '.join(cl_noise_missing_task_ids)}); "
+                        "the noise bar counts only the tasks it measured[/yellow]"
+                    )
+                if floor_skipped_reason is not None:
+                    decision_payload["floor_skipped_reason"] = floor_skipped_reason
+                if floor_skipped_reason == "baseline_abstained":
+                    decision_payload["floor_baseline_abstained_tasks"] = list(
+                        sat_report.floor_baseline_abstained
+                    )
 
             if not use_cl_primary and preflight_band is None:
                 # User passed --no-saturation-check; record why CL-primary
@@ -2155,6 +2295,27 @@ def evolve(
                 evolved_skill_path = output_dir / "evolved_skill.md"
                 evolved_sha256 = write_artifact(evolved_skill_path, deployed_full)
                 baseline_sha256 = write_artifact(output_dir / "baseline_skill.md", skill["raw"])
+
+            holdout_surfaces: dict[str, tuple[str, int]] = {}
+            if dataset.holdout:
+                holdout_surfaces["synthetic"] = (
+                    holdout_digest(synthetic_holdout_rows(dataset.holdout)),
+                    len(dataset.holdout),
+                )
+            if use_cl_primary and cl_holdout_suite is not None and cl_holdout_suite.tasks:
+                holdout_surfaces["closed_loop"] = (
+                    holdout_digest(task_holdout_rows(cl_holdout_suite.tasks)),
+                    len(cl_holdout_suite.tasks),
+                )
+            decision_payload["holdout_looks"] = record_holdout_looks(
+                output_dir,
+                surfaces=holdout_surfaces,
+                artifact=skill_name,
+                artifact_type="skill",
+                decision=decision_payload["decision"],
+            )
+            for warning in prior_looks_warnings(decision_payload["holdout_looks"]):
+                console.print(f"[yellow]⚠ {warning}[/yellow]")
 
             # Run PR automation BEFORE writing gate_decision.json so the PR
             # outcome lands in the same single-write block — calibration
@@ -2282,7 +2443,7 @@ def evolve(
                 f"[{row_color}]{improvement:+.3f}[/{row_color}]",
             )
             if use_cl_primary:
-                baseline_cl = int(sum(cached_baseline_cl_per_example))
+                baseline_cl = int(sum(gate_baseline_cl_per_example))
                 evolved_cl = int(sum(evolved_cl_per_example))
                 table.add_row(
                     "Closed-loop (behavioral)",
@@ -2555,7 +2716,9 @@ def evolve(
     type=float,
     help="Advanced: override EvolutionConfig.holdout_ratio (default 0.50). "
     "Fraction of the dataset reserved for the deploy-gate's holdout "
-    "evaluation, after train/val are taken.",
+    "evaluation, after train/val are taken. Under --compile-floor or "
+    "--closed-loop-gate-primary it also sizes the closed-loop suite's gate "
+    "holdout (a suite that pins 'split' keeps its own sides).",
 )
 @click.option(
     "--evaluate-band-on-holdout/--no-evaluate-band-on-holdout",
@@ -2841,7 +3004,11 @@ def evolve(
          "skips the synthetic-holdout-size guard, and proceeds past a non-healthy "
          "synthetic band — for surfaces where the behavioral suite is ground truth "
          "(e.g. a pass/fail convention oracle that can't land in the weak_signal "
-         "window). Requires --closed-loop-during-evolution.",
+         "window). Requires --closed-loop-during-evolution. Splits the closed-loop "
+         "suite train/holdout (--holdout-ratio): GEPA learns on train, the gate "
+         "scores a fresh paired draw on the holdout. At reps=1 the +1-task rule "
+         "passes a no-better candidate up to ~31-39% of the time on 2-6 gate tasks; "
+         "the rate is recorded per run.",
 )
 @click.option(
     "--closed-loop-regression-guard/--no-closed-loop-regression-guard",
@@ -2924,6 +3091,12 @@ def main(skill, iterations, eval_source, dataset_path, output_dir, optimizer_mod
             "--closed-loop-regression-guard requires --closed-loop-during-evolution "
             "(the suite whose tasks the guard re-runs on the candidate)."
         )
+    if closed_loop_gate_primary:
+        problem = _gate_primary_usage_problem(
+            closed_loop_suite_path, skip_saturation_check=skip_saturation_check
+        )
+        if problem is not None:
+            raise click.UsageError(problem)
     try:
         evolve(
             skill_name=skill,

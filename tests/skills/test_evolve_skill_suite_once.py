@@ -13,7 +13,7 @@ import pytest
 
 from evolution.skills import evolve_skill
 from evolution.validation.report import PhaseResult, TaskResult, ValidationReport, WinLoss
-from evolution.validation.task import TaskSuite
+from evolution.validation.task import TaskSuite, split_train_holdout
 from tests.skills.test_evolve_skill_cl_aware_gate import (
     _healthy_report,
     _latest_gate_decision,
@@ -21,7 +21,7 @@ from tests.skills.test_evolve_skill_cl_aware_gate import (
     _run_evolve,
     skill_dir,  # noqa: F401 — pytest fixture, used by name
 )
-from tests.skills.test_evolve_skill_regression_guard import _cl_cache
+from tests.skills.test_evolve_skill_closed_loop import _report_over
 from tests.skills.test_evolve_skill_unchanged_candidate import _floor_report
 
 _IDS = ("t1", "t2", "t3", "t4")
@@ -122,12 +122,19 @@ def test_a_plain_run_parses_once_and_shares_the_suite(skill_dir, suite_file, tmp
 
 def test_a_compile_floor_run_derives_both_views_from_the_one_parse(skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.chdir(tmp_path)
+    _, gate_tasks = split_train_holdout(
+        TaskSuite.from_jsonl(suite_file).tasks, holdout_ratio=0.2, seed=42
+    )
+    cache = MagicMock()
+    cache.force_run.return_value = _report_over(
+        [t.task_id for t in gate_tasks],
+        baseline_pass=[True] * len(gate_tasks), evolved_pass=[True] * len(gate_tasks),
+    )
     with patch("evolution.validation.suite_compiler.compile_suite_floor", return_value="Always run X."), \
             patch("evolution.validation.suite_compiler.assert_no_holdout_leakage"):
         parsed, raw_reads, builds, loader, guard = _run(
             skill_dir, suite_file, sat_report=_floor_report([1.0] * 7),
-            cache=_cl_cache([True, True, True, True, True, False, False]),
-            extra={"compile_floor": True},
+            cache=cache, extra={"compile_floor": True},
         )
     assert len(parsed) == 1 and raw_reads == []
     loaded = parsed[0]

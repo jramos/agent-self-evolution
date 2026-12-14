@@ -106,6 +106,7 @@ The `evolution/<tier>/` directories form **a clean layering**: `evolution/core/`
 | Hermes home resolution (`HERMES_HOME` → active profile → platform default), shared by provider, miners and runner | `evolution/core/hermes_home.py` |
 | Fail-closed holdout scorer (unscored rows → `HoldoutIncomplete`) | `evolution/core/holdout_eval.py` |
 | Deploy gate (static + growth-quality) | `evolution/core/constraints.py` |
+| Holdout digest + look ledger (`output/holdout_looks.jsonl`) | `evolution/core/holdout_looks.py` |
 | Preset table + gate-decision persistence (shared by skill/tool) | `evolution/core/quality_gate.py` |
 | Abstained-rep counting shared by every closed-loop gate | `evolution/core/abstention.py` |
 | Paired-bootstrap CI | `evolution/core/stats.py` |
@@ -170,7 +171,7 @@ Inferred from the existing source — follow these unless you have a specific re
 
 `[meta:test-workflow]` Cross-ref: [docs/interfaces.md](docs/interfaces.md), [docs/workflows.md Workflow 8](docs/workflows.md)
 
-- Run all tests: `uv run pytest tests/ -q` from the repo root (CI runs this on Python 3.10–3.13). Currently ~1,614 tests.
+- Run all tests: `uv run pytest tests/ -q` from the repo root (CI runs this on Python 3.10–3.13). Currently ~3,440 tests.
 - All tests use mocks/fixtures for LM + agent calls — no API keys, no live `hermes`/`claude` required (the Claude runner tests parse captured stream-json; the sandbox/refusal paths are unit-tested without spawning a subprocess).
 - Live runs (not the test suite) need `OPENAI_API_KEY` (reflection/judge LMs); the Claude backend additionally needs `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and macOS `sandbox-exec` for containment.
 - The `_skill_source_env` autouse fixture (defined per-module, e.g., `tests/core/test_constraints.py:9`) sets `SKILL_SOURCES_HERMES_REPO` to a `tmp_path` fake repo so discovery doesn't pick up real `~/.hermes` / `~/.claude` installs. Add this fixture to any new test that touches `EvolutionConfig`.
@@ -240,6 +241,8 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 | `metrics.json` | deploy only | Top-level run summary |
 | `evolved_FAILED.md` | reject, or an abort after GEPA (`holdout_incomplete`, `cl_eval_failed`, gate-stage `cl_eval_incomplete`, `regression_guard_failed`, `regression_guard_incomplete`) | The proposed body that failed (for inspection) |
 
+`output/holdout_looks.jsonl` is one ledger shared by every run under `output/`: forward-only, digests and counts only, locked with `fcntl` (POSIX-only), and counting this machine's runs only. A run dir outside `output/` records `prior_looks: null`.
+
 `output/<skill>/gepa_failure.log` is written *only* when GEPA exceptions trigger MIPROv2 fallback. Path is per-skill, not per-timestamp.
 
 `datasets/skills/<skill>/{train,val,holdout}.jsonl` are reused across runs — delete to force regeneration.
@@ -252,7 +255,7 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 - **The Claude backend uses `sandbox-exec`, NOT the Claude Code `sandbox` *setting*** — the setting only confines Bash, so the native Write/Edit tools escape it (verified). Containment is a kernel-level `sandbox-exec` write-restrict profile around the `claude -p` subprocess; the runner *refuses to run* (`SandboxUnavailableError`) when OS sandboxing is unavailable rather than running an agent unconfined.
 - **`claude -p` reports `$0` cost on subscription/OAuth auth** — the runner falls back to a litellm token-pricing estimate (`computed`) so spend still meters against `--max-cost-usd`; a true `$0`-with-no-tokens run is flagged `uncaptured`, not silently free.
 - **Prompt-section validation uses the installer's throwaway file, never the user's real artifact** — for Claude, candidates are injected via a workdir `--append-system-prompt-file`; only `--apply` writes the real `CLAUDE.md`. `install_candidate` (validation) and `deploy` (`--apply`) target different files and must not be merged.
-- **An abstained rep is not a tie.** `decide()` returns a verdict only when every outcome of the missing reps agrees; otherwise `incomplete`. An `incomplete` gate aborts a prompt-section run and the standalone closed-loop CLI exits 1, while GEPA feedback and the A/A noise probe carry on with it. The skill/tool pre-flight aborts on any abstained baseline rep before the band is used, and the skill/tool CL-primary gate on any abstained evolved rep.
+- **An abstained rep is not a tie.** `decide()` returns a verdict only when every outcome of the missing reps agrees; otherwise `incomplete`. An `incomplete` gate aborts a prompt-section run and the standalone closed-loop CLI exits 1, while GEPA feedback and the A/A noise probe carry on with it. The skill/tool pre-flight aborts on any abstained baseline rep before the band is used, and the skill/tool CL-primary gate on any abstained evolved rep. The skill gate also aborts on a baseline task that abstained in its own paired gate draw (`baseline_errored_draw: "gate"`).
 - **`logging.basicConfig` at module import** — `evolve_skill.py:30-34` configures the root logger when imported. Side effect, intentional for the CLI; surprising if you `from evolution.skills.evolve_skill import evolve` in a notebook.
 - **`val_ratio + holdout_ratio + train_ratio = 1.40`** — looks like a bug; isn't. `split_examples()` normalizes the three ratios so they sum to 1; the synthetic, sessiondb, and golden paths all go through the same helper.
 - **`split_examples` assigns whole groups, not rows** — rows sharing an `EvalExample.split_group` (the session miners key it by conversation) always land in one split, so sessiondb sizes only approximate the ratios. Ungrouped rows are their own groups and split exactly as a plain row shuffle; an oracle test in `tests/core/test_dataset_builder.py` pins that equivalence, so don't "simplify" the group walk without it.

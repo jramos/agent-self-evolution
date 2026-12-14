@@ -211,6 +211,13 @@ class TestGrowthGateDecisionSchema:
                 "worst_regression": -0.05,
                 "worst_improvement": 0.10,
             },
+            "holdout_looks": {
+                "ledger_scope": "shared",
+                "counter": "local_ledger",
+                "surfaces": {
+                    "synthetic": {"sha256": "ab" * 32, "n": 53, "prior_looks": 0},
+                },
+            },
         }
         path = _write_gate_decision(tmp_path, payload)
         loaded = json.loads(path.read_text())
@@ -222,7 +229,7 @@ class TestGrowthGateDecisionSchema:
             "growth_pct", "required_improvement",
             "baseline_chars", "evolved_chars",
             "growth_free_threshold", "growth_quality_slope",
-            "bootstrap", "knee_point", "dataset",
+            "bootstrap", "knee_point", "dataset", "holdout_looks",
         ):
             assert required in loaded, f"missing {required}"
         assert loaded["schema_version"] == "5"
@@ -1060,6 +1067,10 @@ class TestGepaAcceptanceFlag:
             "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
         )
         return skills_root
+
+    @pytest.fixture(autouse=True)
+    def _run_in_tmp_cwd(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
 
     def _run_with_capture(self, skill_dir: Path, extra_cli_args: list[str]):
         captured: dict = {}

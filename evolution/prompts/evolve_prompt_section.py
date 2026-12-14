@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -42,6 +43,12 @@ from evolution.core.hermes_provider import (
     HermesProviderError,
     instantiate_lm,
     resolve_default_lm,
+)
+from evolution.core.holdout_looks import (
+    holdout_digest,
+    prior_looks_warnings,
+    record_holdout_looks,
+    task_holdout_rows,
 )
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
@@ -123,6 +130,21 @@ def _behavioral_examples(tasks: list[Task]) -> list[dspy.Example]:
         ).with_inputs("task", "closed_loop_task_id")
         for t in tasks
     ]
+
+
+def _check_selection_sets(
+    train_ids: Sequence[str], val_ids: Sequence[str], holdout_ids: Sequence[str]
+) -> None:
+    """Reject a train/valset/holdout setup that breaks selection hygiene: duplicate
+    train ids, a valset that is not the train split, or overlap with the holdout."""
+    dupes = {i for i, n in Counter(train_ids).items() if n > 1}
+    if dupes:
+        raise ValueError(f"train split repeats task id(s): {sorted(dupes)}")
+    if list(val_ids) != list(train_ids):
+        raise ValueError("GEPA's valset must be exactly the train split")
+    shared = set(train_ids) & set(holdout_ids)
+    if shared:
+        raise ValueError(f"train and holdout share task id(s): {sorted(shared)}")
 
 
 def _make_layer2_factory(judge: Optional[SaveCallJudge]):
@@ -583,7 +605,7 @@ def evolve_prompt_section(
         "baseline_sha256": hashlib.sha256(baseline_text.encode("utf-8")).hexdigest(),
         "skills_src_tree_sha256": skills_tree_sha256(skills_src) if skills_src else None,
         "row_skills_src_tree_sha256": _row_catalog_hashes(suite),
-        "valset": "train" if pinned_split else "holdout",
+        "valset": "train",
         "agent_tools": agent_tools,
         "agent_model": getattr(backend.runner, "model", agent_model),
     })
@@ -689,9 +711,14 @@ def evolve_prompt_section(
         section_name, baseline_chars=baseline_chars, max_growth=max_growth
     )
     trainset = _behavioral_examples(train_tasks)
-    # A pinned holdout is reserved for the deploy gate: selecting the candidate on
-    # it too would bias the gate's measurement toward whatever GEPA picked.
-    valset = _behavioral_examples(train_tasks if pinned_split else holdout_tasks)
+    # Selecting on the train split is deliberate: the holdout is the gate's only
+    # unbiased measurement.
+    valset = _behavioral_examples(train_tasks)
+    _check_selection_sets(
+        [t.task_id for t in train_tasks],
+        [e.closed_loop_task_id for e in valset],
+        [t.task_id for t in holdout_tasks],
+    )
 
     # Derived from the saturation pre-flight's per-example baseline scores (no
     # extra agent runs); stays None when the pre-flight is skipped.
@@ -1136,6 +1163,18 @@ def evolve_prompt_section(
         **({"routing": routing} if routing is not None else {}),
         **section_payload,
     }
+    if not aborted:
+        decision_payload["holdout_looks"] = record_holdout_looks(
+            output_dir,
+            surfaces={
+                "closed_loop": (holdout_digest(task_holdout_rows(holdout_tasks)), len(holdout_tasks)),
+            },
+            artifact=section_name,
+            artifact_type="prompt_section",
+            decision=decision_payload["decision"],
+        )
+        for warning in prior_looks_warnings(decision_payload["holdout_looks"]):
+            console.print(f"[yellow]⚠ {warning}[/yellow]")
     gate_path = write_gate_decision(output_dir, decision_payload)
     console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
 

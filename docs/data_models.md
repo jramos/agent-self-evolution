@@ -794,10 +794,19 @@ Written by `evolution/core/quality_gate.py::append_cl_decision_fields` when the 
 
 | Field | Type | Notes |
 |---|---|---|
-| `baseline_closed_loop_per_example` | `list[float]` | Cached per-task closed-loop scores for the baseline artifact (0.0/1.0 per task). |
+| `baseline_closed_loop_per_example` | `list[float]` | Per-task closed-loop scores (0.0/1.0) for the baseline artifact. On the skill path this is the gate draw's own baseline arm (`baseline_cl_pairing: "gate_paired"`); on the tool path it is the pre-flight vector (`preflight_unpaired`). |
+| `preflight_baseline_closed_loop_per_example` | `list[float]` | The pre-flight's baseline vector, recorded beside the paired baseline for contrast only. Present on every skill CL-primary verdict; absent on the tool path, where the baseline is the pre-flight vector. |
+| `baseline_cl_pairing` | `"gate_paired" \| "preflight_unpaired"` | Whether both arms come from one gate report (`gate_paired`, every skill CL-primary verdict) or the baseline is a separate, earlier draw (`preflight_unpaired`). `append_cl_decision_fields` raises `ValueError` on any other value. |
+| `evolved_cl_draw_provenance` | `"fresh_gate_draw" \| "cache_hit_of_search_draw" \| "cache_hit_of_preflight_draw"` | How the evolved arm was obtained. A cache hit of the search draw is the draw that selected the winner. On a split suite (`--closed-loop-gate-primary` or `--compile-floor`) the gate cache never serves the search, so the draw is fresh unless the winner's text equals the baseline or baseline+floor, which the pre-flight already drew (`cache_hit_of_preflight_draw`). |
+| `closed_loop_gate_scope` | `dict` | Skill CL-primary verdicts (including `--closed-loop-gate-primary`). `split` (`"holdout"` when the suite was split, else `"whole_suite"`), `n_gate_tasks`, `n_train_tasks` (`null` when not split) and `holdout_ratio` (`null` when not split, and when the suite pins its `split` sides, since no ratio was applied). |
+| `cl_gate_null_false_pass` | `dict` | Skill CL-primary verdicts (including `--closed-loop-gate-primary`). `n_gate_tasks`, `reps` (1), `required_gain`, `worst_case_p` (0.5) and `rate`: the exact trinomial tail chance that the required gain passes a candidate no better than baseline. See the table below. |
+| `floor_skipped_reason` | `"baseline_abstained" \| "no_paired_baseline"` | Skill CL-primary verdicts only. Present when a `--compile-floor` fallback was not judged: the floor's own draw had an abstained baseline task, or the verdict had no paired baseline. |
+| `floor_baseline_abstained_tasks` | `list[str]` | Present only with `floor_skipped_reason: "baseline_abstained"`: the baseline task ids that abstained in the floor's draw. |
+| `noise_floor_missing_task_ids` | `list[str]` | Skill CL-primary verdicts with `--noise-aware-gate` only, and only when non-empty: gate task ids the noise sidecar has no per-task flip for (sorted). The noise bar sums only the tasks the sidecar measured, so these tasks add nothing to it. |
 | `evolved_closed_loop_per_example` | `list[float]` | Per-task closed-loop scores for the evolved artifact (0.0/1.0 per task). Same length and task order as `baseline_closed_loop_per_example`. |
 | `evolved_closed_loop_errored_tasks` | `list` | Task identifiers (or empty) of evolved closed-loop tasks with at least one abstained rep. Empty list is the common case; a non-empty list aborts the run (`reason: "cl_eval_incomplete"`, `stage: "gate"`). |
-| `baseline_closed_loop_errored_tasks` | `list` | Baseline tasks with at least one abstained rep in the pre-flight closed-loop run. Non-empty only on the pre-flight abort (`reason: "cl_eval_incomplete"`, `stage: "preflight"`), which is written before the band is acted on and before any GEPA or optimization spend (the pre-flight's own spend has already happened). `[]` on the gate-stage `cl_eval_incomplete` payload; deploy and reject CL-primary payloads do not carry it. |
+| `baseline_closed_loop_errored_tasks` | `list` | Baseline tasks with at least one abstained rep. On the pre-flight abort (`reason: "cl_eval_incomplete"`, `stage: "preflight"`, `baseline_errored_draw: "preflight"`) it is written before the band is acted on and before any GEPA or optimization spend (the pre-flight's own spend has already happened). On a skill gate-stage abort (`stage: "gate"`) it lists the baseline tasks that abstained in the gate draw, with `baseline_errored_draw: "gate"`; it is `[]` there when only the evolved arm abstained. The tool path's gate-stage abort always writes `[]`; the gate-draw baseline list is skill-path only. Deploy and reject CL-primary payloads do not carry it. |
+| `baseline_errored_draw` | `"preflight" \| "gate"` | Which draw the baseline abstention was found in. Present with a non-empty `baseline_closed_loop_errored_tasks` on the skill path. |
 | `stage` | `"preflight" \| "gate"` | On every `cl_eval_incomplete` payload: where the abstention was found. |
 | `cl_tasks_gained` | `int` | `int(sum(evolved)) - int(sum(baseline))` — the net delta of tasks passing closed-loop. The CL-primary gate requires this to meet `cl_required_gain`. |
 | `cl_required_gain` | `int` | The CL-primary threshold the run had to clear, computed from `growth_pct` via the CL-primary slope/free-threshold constants. At least `1` for any non-zero growth. |
@@ -805,6 +814,41 @@ Written by `evolution/core/quality_gate.py::append_cl_decision_fields` when the 
 | `evolved_cl_eval_cost_usd` | `float` | LM cost in USD attributable to the evolved closed-loop evaluation pass — surfaces the CL-primary path's incremental spend. |
 | `band_trigger_score` | `dict` | Pre-flight scores that decided whether CL-primary fired. Keys: `holdout` (`float \| None`), `closed_loop` (`float \| None`). |
 | `validator_agent_model` | `str` | The LiteLLM model id used for the closed-loop validator agent. Recorded so historical decisions stay analysable if the default changes. |
+
+`cl_gate_null_false_pass.rate` is the worst case (`p = 0.5` per task win or loss) chance that `evolved - baseline >= required_gain` for a candidate no better than baseline, at one rep per task. The table is for `required_gain` 1, the `+1` rule, where the rate is at least 25% for any gate size; growth or `--noise-aware-gate` can raise `required_gain`, and the recorded `rate` uses the actual value:
+
+| Gate tasks | Required gain | Null false-pass rate |
+|---|---|---|
+| 2 | 1 | 5/16 (31.3%) |
+| 3 | 1 | 11/32 (34.4%) |
+| 4 | 1 | 93/256 (36.3%) |
+| 5 | 1 | 193/512 (37.7%) |
+| 6 | 1 | 793/2048 (38.7%) |
+
+The console warns (`CL-primary gate null false-pass ...`) above 10%, so the warning fires on every skill CL-primary verdict at `required_gain` 1; it is a disclosure, not a stop.
+
+### `holdout_looks` block (all three tiers)
+
+Present on deploy and reject verdicts written at an evolver's final `gate_decision.json` write; absent from aborts, dry runs and early unchanged-candidate or static-constraint rejects. Written by `evolution/core/holdout_looks.py::record_holdout_looks`. The skill and tool paths record it before `--create-pr` runs, so the PR's gate decision carries the same block.
+
+```json
+"holdout_looks": {
+  "ledger_scope": "shared",
+  "counter": "local_ledger",
+  "surfaces": {
+    "synthetic": {"sha256": "9f2c...", "n": 53, "prior_looks": 2}
+  }
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `ledger_scope` | `"shared" \| "run_local"` | `shared`: the run dir sits under an `output/` tree and the verdict was appended to `output/holdout_looks.jsonl`. `run_local`: no `output/` ancestor (or the run dir is named `output`), so nothing is appended. |
+| `counter` | `"local_ledger"` | Counts this machine's ledger only; reruns elsewhere are invisible. |
+| `surfaces` | `dict` | Keyed by holdout surface name. Each entry: `sha256` (digest of the scored holdout content), `n` (row count) and `prior_looks` (earlier verdicts with the same surface and digest; `null` when `run_local` or the ledger failed). Surfaces: `synthetic` (the synthetic holdout) and, when the gate decided on closed-loop signal, `closed_loop` (the gate suite) for skills and tools; `closed_loop` (the holdout suite) for prompt sections. |
+| `ledger_error` | `str` | Present only when ledger I/O raised an `OSError`; the exception type name. The failing surface and every later one get `prior_looks: null` (earlier surfaces keep their real counts), and the verdict is unaffected. Undecodable bytes in the ledger are not an error: they are skipped like any malformed line. |
+
+Each ledger line in `output/holdout_looks.jsonl` is `{surface, sha256, n, artifact, artifact_type, run_id, decision}`: digests, counts and ids, never task text. The ledger is shared, forward-only and POSIX-locked. A prior look prints a warning; it never blocks a deploy.
 
 ### Prompt-section additions (`artifact_type == "prompt_section"`)
 
@@ -856,7 +900,7 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
 | `closed_loop` | `dict` | `{decision, decision_reasons, baseline_pass_rate, evolved_pass_rate, n_wins, n_losses, n_ties, abstained_reps, abstained_tasks, noise_aware}` — the deploy gate's primary evidence (sourced from `ValidationReport` over the behavioral suite). `abstained_reps` is the abstained-rep total per arm and `abstained_tasks` the tasks with at least one abstained rep, so a run that finished with abstentions is visible on every outcome. |
 | `sentinel_failures` | `int` | Count of reflection-LM proposals rejected for failing sentinel preservation (same meaning as the tool path). |
 | `elapsed_seconds` / `cost` | float / dict | Wall-clock + per-model cost ledger. |
-| `run_inputs` | `dict` | Reproduction inputs. Besides the shared keys (seed, iterations, models, `eval_source: "closed_loop"`) it carries `split` (`"pinned"` when every suite row sets `split`, else `"ratio"`), `holdout_ratio` (the effective ratio, `null` when pinned), `n_train` / `n_holdout`, `fitness_reps`, `gate_reps`, `max_growth`, `saturation_ceiling`, `suite_sha256`, `baseline_sha256` (of the starting text: the override file's contents when given, else the live section), `skills_src_tree_sha256` (`skills_tree_sha256` of the run-wide catalog, `null` without one), `row_skills_src_tree_sha256` (suite-relative path → tree hash of every distinct row-level `skills_src`), `valset` (`"train"` for a pinned suite, whose holdout is reserved for the gate; else `"holdout"`), `agent_tools` and `agent_model`. Written identically on every outcome. |
+| `run_inputs` | `dict` | Reproduction inputs. Besides the shared keys (seed, iterations, models, `eval_source: "closed_loop"`) it carries `split` (`"pinned"` when every suite row sets `split`, else `"ratio"`), `holdout_ratio` (the effective ratio, `null` when pinned), `n_train` / `n_holdout`, `fitness_reps`, `gate_reps`, `max_growth`, `saturation_ceiling`, `suite_sha256`, `baseline_sha256` (of the starting text: the override file's contents when given, else the live section), `skills_src_tree_sha256` (`skills_tree_sha256` of the run-wide catalog, `null` without one), `row_skills_src_tree_sha256` (suite-relative path → tree hash of every distinct row-level `skills_src`), `valset` (always `"train"`: GEPA selects on the train split for every suite), `agent_tools` and `agent_model`. Written identically on every outcome. |
 | `saturation_preflight` | `dict` | Present on every outcome after the saturation pre-flight ran (absent with `--skip-saturation-check` and on dry runs): `holdout_score` (the baseline's mean per-task pass rate on the holdout at `fitness_reps`, abstained reps excluded per task, a fully abstained task scoring 0.0), `holdout_n`, `thresholds` (the band thresholds used; `no_headroom_synthetic` is the one this path reads, replaced by `--saturation-ceiling` when set), `ceiling`, `reps` / `expected_reps` / `abstained_reps` (agent runs during the pre-flight, and `holdout_n × fitness_reps`) and `valid` (`reps == expected_reps > 0` and `abstained_reps / reps <= 0.05`; a task whose scorer raised is scored 0.0 under `on_unscored="score_zero"` and shows up only as missing reps). With `--saturation-ceiling`, an invalid pre-flight denies the run (`reason: "invalid_preflight"`). |
 | `routing` | `dict` | Present when the holdout has `skill_select` tasks (main path only — it needs the gate's report). `arms.{baseline,evolved}.{positive,negative}`: `tasks`, `attempted_reps`, `scored_reps`, `abstained_reps`, `abstention_rate`, `passed_reps`, `builtin_calls` (Skill calls without the `cl-candidate:` prefix, `<invalid>` excluded), `per_task` (pass rate, `null` with no scored rep). `deltas.positive` (`metric: "accuracy"`, better when > 0) and `deltas.negative` (`metric: "false_trigger_rate"`, evolved − baseline of 1 − pass rate, better when < 0): `pairs`, `dropped_one_arm`, `dropped_both_arms`, `mean`, `lower_bound`, `upper_bound` — a 90% paired bootstrap over tasks (2000 resamples, seed 42) on tasks both arms scored; `null` with no pair. `validity`: `valid`, `reasons`, `max_abstention_rate` (0.05), `max_unpaired_fraction` (0.10) — invalid when any arm/class abstains above the first, any class loses more than the second of its tasks to unpaired drops, or a class has no paired task (no interval). `bootstrap`: the interval settings. |
 | `pr_created` | `dict` | Shape-stable with the skill/tool path, but the prompt-section path currently emits a `status: "skipped"` block (PR automation for in-place `prompt_builder.py` splices is not wired). |

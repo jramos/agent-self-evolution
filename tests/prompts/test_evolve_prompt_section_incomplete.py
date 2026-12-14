@@ -101,6 +101,13 @@ class TestIncompleteGate:
         assert not (out / "dossier.md").exists()
         assert not (resolve_ledger_root(out) / LEDGER_NAME).exists()
 
+    def test_incomplete_records_no_holdout_look(self, tmp_path):
+        out = tmp_path / "output" / "prompts" / "MEMORY_GUIDANCE" / "r1"
+        _, gate, _, _ = _run_hermes(tmp_path, _CHANGED, [_incomplete()], out=out)
+        assert gate["decision"] == "aborted"
+        assert "holdout_looks" not in gate
+        assert not (tmp_path / "output" / "holdout_looks.jsonl").exists()
+
     def test_incomplete_never_calls_lineage_dossier_or_telemetry(self, tmp_path):
         with patch(f"{_MOD}.build_lineage") as lineage, \
                 patch(f"{_MOD}.write_dossier") as dossier, \

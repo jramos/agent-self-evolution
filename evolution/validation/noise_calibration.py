@@ -23,7 +23,7 @@ import json
 import statistics
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Iterable, Optional, Protocol
 
 from evolution.validation.report import ValidationReport
 from evolution.validation.task import TaskSuite
@@ -199,13 +199,22 @@ def noise_tolerances(
     return per_task, aggregate
 
 
-def noise_floor_pass_count(sidecar: dict[str, Any], *, multiplier: float = 1.0) -> float:
+def noise_floor_pass_count(
+    sidecar: dict[str, Any],
+    *,
+    multiplier: float = 1.0,
+    task_ids: Optional[Iterable[str]] = None,
+) -> float:
     """Expected spurious pass-COUNT gain from the A/A floor = sum of per-task flips.
 
     For the pass-count CL-primary gate (evolve_tool/evolve_skill): a deploy gain
     smaller than this many tasks is plausibly noise. Degenerate sidecar → 0.0.
+    ``task_ids`` restricts the sum to the tasks the gate actually scores.
     """
     per_task, _ = noise_tolerances(sidecar, multiplier=multiplier)
+    if task_ids is not None:
+        wanted = set(task_ids)
+        per_task = {tid: flip for tid, flip in per_task.items() if tid in wanted}
     return sum(per_task.values())
 
 

@@ -382,24 +382,23 @@ def _cl_cache(evolved_pass: list[bool]) -> MagicMock:
 
 
 class TestClosedLoopPrimary:
-    def test_a_net_gain_cannot_hide_a_lost_guard(self, skill_dir, suite_file, tmp_path, monkeypatch, capsys):  # noqa: F811
+    def test_a_net_gain_cannot_hide_a_lost_guard(self, skill_dir, tmp_path, monkeypatch, capsys):  # noqa: F811
         monkeypatch.chdir(tmp_path)
-        fake = _FakeGuardValidator(_HELD, {"t1": (0, 3), "t2": (3, 3)})
+        held = {"task_0": (3, 3), "task_1": (3, 3)}
+        fake = _FakeGuardValidator(held, {"task_0": (0, 3), "task_1": (3, 3)})
         with _patch_stack(
             sat_report=_weak_signal_report(),
             fake_cache=_cl_cache([True, True, True, True, False, True, True]),
             evolved_body=_EVOLVED,
         ), _guard(fake):
-            _run_evolve(skill_dir=skill_dir, extra_kwargs={
-                "closed_loop_suite_path": suite_file, "regression_guard": True,
-            })
+            _run_evolve(skill_dir=skill_dir, extra_kwargs={"regression_guard": True})
 
         payload = _latest_gate_decision(tmp_path)
         assert payload["decision_signal"] == "closed_loop"
         assert (payload["decision"], payload["reason"]) == ("reject", "regression_guard")
         out = " ".join(capsys.readouterr().out.split())
         assert "Evolution rejected: CL gain" not in out
-        assert "regression_guard" in out and "t1" in out
+        assert "regression_guard" in out and "task_0" in out
 
 
 class TestCompiledFloor:
@@ -421,7 +420,7 @@ class TestCompiledFloor:
         payload = _latest_gate_decision(tmp_path)
         assert (payload["decision"], payload["reason"]) == ("deploy", "floor_fallback")
         assert _FLOOR_TEXT in fake.calls[0]["candidate"]
-        assert fake.calls[0]["n_tasks"] == 2
+        assert fake.calls[0]["n_tasks"] == 8  # the stub suite: 1 train + 7 holdout
         assert payload["regression_guard"]["artifact"] == "compiled_floor"
 
     def test_a_vetoed_floor_is_saved_as_the_failed_artifact(self, skill_dir, tmp_path, monkeypatch):  # noqa: F811
