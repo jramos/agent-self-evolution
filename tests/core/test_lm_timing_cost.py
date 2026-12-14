@@ -29,10 +29,14 @@ from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
     CostLedger,
+    UnpricedModelRefused,
     _CallContext,
     _log_litellm_cost,
     _record_response,
+    enforce_unpriced_model_policy,
+    is_local_endpoint,
     uncaptured_cost_note,
+    unpriced_remote_models,
 )
 
 
@@ -737,8 +741,10 @@ def _model_response() -> ModelResponse:
 
 
 class _StubLM(BaseLM):
-    def __init__(self, response_factory=_model_response):
-        super().__init__(model="openai/gpt-4o-mini", cache=False)
+    def __init__(
+        self, response_factory=_model_response, *, model="openai/gpt-4o-mini", **kwargs,
+    ):
+        super().__init__(model=model, cache=False, **kwargs)
         self._response_factory = response_factory
 
     def forward(self, prompt=None, messages=None, **kwargs):
@@ -877,3 +883,286 @@ class TestRunGeneration:
         )
         assert ledger.summary()["by_model"]["m"]["calls"] == 1
         assert ledger.summary()["total_usd"] == 0.5
+
+
+class TestLocalEndpoint:
+    @pytest.mark.parametrize(
+        ("api_base", "local"),
+        [
+            ("http://localhost:11434/v1", True),
+            ("http://LocalHost:8000", True),
+            ("http://127.0.0.1:8000/v1", True),
+            ("http://[::1]:8000/v1", True),
+            ("http://10.0.0.5/v1", True),
+            ("http://192.168.1.2:8080", True),
+            ("http://169.254.1.1", True),
+            ("http://[fe80::1]:8000", True),
+            ("http://[fe80::1%25en0]:8000", True),
+            ("http://[::ffff:127.0.0.1]:8000", True),
+            ("http://[::ffff:10.0.0.1]", True),
+            ("127.0.0.1:11434/v1", True),
+            ("http://user:pw@127.0.0.1:8000", True),
+            (None, False),
+            ("", False),
+            ("http://0.0.0.0:8000", False),
+            ("http://[::]:8000", False),
+            ("https://api.together.xyz/v1", False),
+            ("https://api.openai.com/v1", False),
+            ("http://8.8.8.8", False),
+            ("http://my-gpu-box:8000", False),
+            ("http://gpu.internal:8000", False),
+            ("http://ollama.local:11434", False),
+            ("http://127.0.0.1.evil.com", False),
+            ("http://[::1", False),
+            ("http://[", False),
+        ],
+    )
+    def test_classification(self, api_base, local):
+        assert is_local_endpoint(api_base) is local
+
+
+def _record_unpriced_at(ledger: CostLedger, model: str, *, local_endpoint: bool) -> None:
+    ledger.record(
+        model=model, prompt_tokens=10, cached_tokens=0, completion_tokens=5,
+        reasoning_tokens=0, cost_usd=None, local_endpoint=local_endpoint,
+    )
+
+
+def _record_priced(ledger: CostLedger, model: str, usd: float) -> None:
+    ledger.record(
+        model=model, prompt_tokens=10, cached_tokens=0, completion_tokens=5,
+        reasoning_tokens=0, cost_usd=usd,
+    )
+
+
+class TestUnpricedRefusal:
+    """With a ceiling armed and unpriced models disallowed, the first remote
+    call litellm cannot price trips the same abort as an overrun."""
+
+    @staticmethod
+    def _armed() -> CostLedger:
+        ledger = CostLedger()
+        ledger.set_ceiling(5.0)
+        ledger.set_allow_unpriced(False)
+        return ledger
+
+    def test_remote_unpriced_trips_when_disallowed(self):
+        ledger = self._armed()
+        _record_unpriced_at(ledger, "qwen3-8b", local_endpoint=False)
+        exc = ledger.abort_exception()
+        assert isinstance(exc, CostCeilingExceeded)
+        assert exc.reason == "unpriced_model"
+        assert exc.model == "qwen3-8b"
+        assert exc.total_usd == 0.0
+        assert exc.ceiling_usd == 5.0
+        assert "--allow-unpriced-models" in str(exc)
+        assert str(exc) == (
+            "model 'qwen3-8b' has no litellm price, so the $5.0000 cost ceiling "
+            "cannot meter it — aborting (pass --allow-unpriced-models to run it "
+            "unmetered)"
+        )
+
+    def test_local_unpriced_never_trips(self, caplog):
+        caplog.set_level(logging.WARNING, logger="evolution.core.lm_timing_callback")
+        ledger = self._armed()
+        _record_unpriced_at(ledger, "qwen3-8b", local_endpoint=True)
+        assert ledger.abort_exception() is None
+        assert ledger.summary()["n_lm_cost_uncaptured"] == 1
+        assert [w.getMessage() for w in _unpriced_warnings(caplog)] == [
+            "model 'qwen3-8b' at a local endpoint has no litellm price; its calls "
+            "count as uncaptured and are treated as free"
+        ]
+
+    def test_allowed_unpriced_only_warns(self, caplog):
+        caplog.set_level(logging.WARNING, logger="evolution.core.lm_timing_callback")
+        ledger = CostLedger()
+        ledger.set_ceiling(5.0)
+        ledger.set_allow_unpriced(True)
+        _record_unpriced_at(ledger, "qwen3-8b", local_endpoint=False)
+        assert ledger.abort_exception() is None
+        assert ledger.get_abort_state() is None
+        warnings = _unpriced_warnings(caplog)
+        assert len(warnings) == 1
+        assert "the $5.0000 cost ceiling cannot meter it" in warnings[0].getMessage()
+
+    def test_no_ceiling_never_trips(self):
+        ledger = CostLedger()
+        ledger.set_allow_unpriced(False)
+        _record_unpriced_at(ledger, "qwen3-8b", local_endpoint=False)
+        assert ledger.get_abort_state() is None
+        assert ledger.abort_exception() is None
+
+    def test_default_policy_is_allow(self):
+        ledger = CostLedger()
+        assert ledger._allow_unpriced is True
+        ledger.set_ceiling(5.0)
+        _record_unpriced_at(ledger, "qwen3-8b", local_endpoint=False)
+        assert ledger.abort_exception() is None
+
+    def test_first_trip_reason_wins(self):
+        overrun_first = self._armed()
+        _record_priced(overrun_first, "gpt-4o-mini", 6.0)
+        _record_unpriced_at(overrun_first, "qwen3-8b", local_endpoint=False)
+        exc = overrun_first.abort_exception()
+        assert exc.reason == "cost_ceiling_exceeded"
+        assert exc.model is None
+
+        unpriced_first = self._armed()
+        _record_unpriced_at(unpriced_first, "qwen3-8b", local_endpoint=False)
+        _record_unpriced_at(unpriced_first, "llama3", local_endpoint=False)
+        _record_priced(unpriced_first, "gpt-4o-mini", 6.0)
+        exc = unpriced_first.abort_exception()
+        assert exc.reason == "unpriced_model"
+        assert exc.model == "qwen3-8b"
+        assert exc.total_usd == 6.0
+
+    def test_reset_restores_policy_and_clears_abort_reason(self):
+        ledger = self._armed()
+        _record_unpriced_at(ledger, "qwen3-8b", local_endpoint=False)
+        assert ledger.abort_exception().reason == "unpriced_model"
+        ledger.reset()
+        assert ledger.abort_exception() is None
+        ledger.set_ceiling(0.0)
+        _record_priced(ledger, "gpt-4o-mini", 1.0)
+        exc = ledger.abort_exception()
+        assert exc.reason == "cost_ceiling_exceeded"
+        assert exc.model is None
+        assert ledger._allow_unpriced is True
+
+    def test_disarmed_ceiling_drops_pending_abort(self):
+        ledger = CostLedger()
+        ledger.set_ceiling(0.0)
+        _record_priced(ledger, "gpt-4o-mini", 1.0)
+        ledger.set_ceiling(None)
+        assert ledger.abort_exception() is None
+        assert ledger.get_abort_state() is None
+
+    def test_overrun_exception_unchanged(self):
+        exc = CostCeilingExceeded(1.5, 1.0)
+        assert str(exc) == "cost $1.5000 exceeded ceiling $1.0000 — aborting"
+        assert exc.reason == "cost_ceiling_exceeded"
+        assert exc.model is None
+
+    def test_guard_raises_the_unpriced_abort(self, monkeypatch):
+        monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+        COST_LEDGER.reset()
+        try:
+            COST_LEDGER.set_ceiling(5.0)
+            COST_LEDGER.set_allow_unpriced(False)
+            _record_unpriced_at(COST_LEDGER, "qwen3-8b", local_endpoint=False)
+            with pytest.raises(CostCeilingExceeded) as exc_info:
+                _UnreachableLM(model="stub")("p")
+            assert exc_info.value.reason == "unpriced_model"
+            assert exc_info.value.model == "qwen3-8b"
+        finally:
+            COST_LEDGER.reset()
+
+    @pytest.mark.parametrize(
+        ("bases", "tripped"),
+        [
+            (("http://127.0.0.1:8000/v1", "https://gw.example.com/v1"), True),
+            (("http://127.0.0.1:8000/v1", "http://10.0.0.5:8000/v1"), False),
+        ],
+        ids=["local-and-remote", "both-local"],
+    )
+    def test_locality_is_per_call_across_threads(self, monkeypatch, bases, tripped):
+        monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def synced():
+            barrier.wait(timeout=5.0)
+            return _model_response()
+
+        def run(lm):
+            try:
+                lm("p")
+            except BaseException as exc:  # noqa: BLE001 — surfaced via `errors`
+                errors.append(exc)
+
+        COST_LEDGER.reset()
+        try:
+            COST_LEDGER.set_ceiling(5.0)
+            COST_LEDGER.set_allow_unpriced(False)
+            with patch(
+                "evolution.core.lm_timing_callback.litellm.completion_cost",
+                side_effect=Exception("This model isn't mapped yet"),
+            ):
+                threads = [
+                    threading.Thread(
+                        target=run,
+                        args=(_StubLM(synced, model="openai/qwen3-8b", api_base=base),),
+                    )
+                    for base in bases
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+            assert errors == []
+            exc = COST_LEDGER.abort_exception()
+            if tripped:
+                assert exc is not None
+                assert exc.model == "qwen3-8b"
+            else:
+                assert exc is None
+            assert COST_LEDGER.summary()["n_lm_cost_uncaptured"] == 2
+        finally:
+            COST_LEDGER.reset()
+
+    def test_acall_context_carries_endpoint_locality(self):
+        seen: list[bool] = []
+
+        class _CapturingLM(_UnreachableLM):
+            async def aforward(self, *args, **kwargs):
+                seen.append(_CALL_CONTEXT.get().local_endpoint)
+                raise RuntimeError("stop after capture")
+
+        COST_LEDGER.reset()
+        try:
+            for base in ("http://localhost:11434/v1", "https://gw.example.com/v1"):
+                with pytest.raises(RuntimeError, match="stop after capture"):
+                    asyncio.run(_CapturingLM(model="stub", api_base=base).acall(prompt="x"))
+            assert seen == [True, False]
+        finally:
+            COST_LEDGER.reset()
+
+
+class TestPreflight:
+    def test_unpriced_remote_models(self):
+        models = [
+            ("openai/gpt-4o-mini", None),
+            ("openai/qwen3-8b", None),
+            ("openai/llama3", "http://127.0.0.1:11434/v1"),
+            ("openai/qwen3-8b", None),
+            ("ollama/llama3", None),
+            ("openai/Hermes-4-405B", "https://inference-api.nousresearch.com/v1"),
+        ]
+        assert unpriced_remote_models(models) == ["openai/qwen3-8b", "openai/Hermes-4-405B"]
+
+    @pytest.mark.parametrize(
+        ("ceiling", "allow", "raises"),
+        [(5.0, False, True), (None, False, False), (5.0, True, False)],
+    )
+    def test_enforce_raises_only_with_ceiling_and_no_opt_out(self, ceiling, allow, raises):
+        ledger = CostLedger()
+        ledger._allow_unpriced = not allow
+        models = [("openai/gpt-4o-mini", None), ("openai/qwen3-8b", None)]
+        if raises:
+            with pytest.raises(UnpricedModelRefused) as exc_info:
+                enforce_unpriced_model_policy(
+                    models, ceiling_usd=ceiling, allow_unpriced=allow, ledger=ledger,
+                )
+            assert exc_info.value.models == ["openai/qwen3-8b"]
+            assert exc_info.value.ceiling_usd == 5.0
+            assert str(exc_info.value) == (
+                "A $5.0000 cost ceiling is set, but litellm has no price for: "
+                "openai/qwen3-8b. Their calls would not count toward the ceiling. "
+                "Use a priced model, or pass --allow-unpriced-models to run them "
+                "unmetered."
+            )
+        else:
+            enforce_unpriced_model_policy(
+                models, ceiling_usd=ceiling, allow_unpriced=allow, ledger=ledger,
+            )
+        assert ledger._allow_unpriced is allow

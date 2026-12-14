@@ -30,7 +30,6 @@ import litellm
 from evolution.core.hermes_home import display_path, get_hermes_home
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
-    CostCeilingExceeded,
     CostLedger,
 )
 from evolution.validation.agent_runner import (
@@ -168,6 +167,11 @@ class HermesAgentRunner:
             self.model = None
 
     def run(self, ctx: TaskRunContext) -> AgentRunResult:
+        # A row the executor queued before the ceiling tripped must not
+        # launch another paid agent run.
+        pending = self.cost_ledger.abort_exception()
+        if pending is not None:
+            raise pending
         message = ctx.user_message
         sandbox = Path(tempfile.mkdtemp(prefix="cl_hermes_home_"))
         try:
@@ -238,9 +242,9 @@ class HermesAgentRunner:
         # Enforce the ceiling eagerly: Layer-1/test_command scoring makes no
         # in-process LM call, so the BaseLM.__call__ guard would never fire for
         # an agent-cost overrun. Check + raise here instead.
-        state = self.cost_ledger.get_abort_state()
-        if state is not None:
-            raise CostCeilingExceeded(*state)
+        exc = self.cost_ledger.abort_exception()
+        if exc is not None:
+            raise exc
         return result
 
     def _prime_sandbox(self, sandbox: Path, ctx: TaskRunContext) -> None:

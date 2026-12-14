@@ -60,6 +60,10 @@ class ResolvedLM:
     ``"openai-codex"``) used to look up the right recovery command in the
     auth-error path. When ``None``, the provider hint is derived from the
     LiteLLM model prefix instead.
+
+    ``endpoint`` is the inference base a factory-built LM will call, since
+    its ``lm_kwargs`` are empty; ``effective_api_base`` reads it, falling back
+    to ``lm_kwargs["api_base"]``.
     """
 
     model: str
@@ -67,6 +71,11 @@ class ResolvedLM:
     source: str
     lm_factory: Optional[Callable[[], Any]] = None
     provider_hint: Optional[str] = None
+    endpoint: Optional[str] = None
+
+    @property
+    def effective_api_base(self) -> Optional[str]:
+        return self.endpoint or self.lm_kwargs.get("api_base")
 
 
 class HermesProviderError(BaseException):
@@ -725,6 +734,7 @@ def _resolve_codex_lm(
         source=f"hermes-config:openai-codex(base_url={effective_base_url})",
         lm_factory=_factory,
         provider_hint="openai-codex",
+        endpoint=effective_base_url,
     )
 
 
@@ -830,6 +840,7 @@ def _maybe_resolve_nous_lm(
         source=f"hermes-config:nous(inference_base_url={inference_base_url})",
         lm_factory=_factory,
         provider_hint="nous",
+        endpoint=inference_base_url,
     )
 
 

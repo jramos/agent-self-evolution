@@ -23,6 +23,12 @@ from evolution.core.hermes_provider import (
     ResolvedLM,
     resolve_default_lm,
 )
+from evolution.core.lm_timing_callback import (
+    CostLedger,
+    UnpricedModelRefused,
+    enforce_unpriced_model_policy,
+    is_local_endpoint,
+)
 from evolution.core.nous_lm import NousLM, _reset_state_for_tests
 
 
@@ -154,6 +160,55 @@ class TestNousResolutionWithOAuth:
         resolved = resolve_default_lm(role="optimizer", hermes_home=hermes_home)
         nous_lm = resolved.lm_factory()
         assert nous_lm.kwargs["api_base"] == "https://custom-nous.example.com/v1"
+
+
+class TestEffectiveEndpoint:
+    """The resolved LM names the inference endpoint its factory will call, so
+    a preflight can tell a local gateway from the hosted Nous Portal."""
+
+    @staticmethod
+    def _resolve(hermes_home, inference_base_url):
+        _write_config(
+            hermes_home,
+            """
+            model:
+              default: Hermes-4-405B
+              provider: nous
+            """,
+        )
+        _write_nous_pool(
+            hermes_home,
+            agent_key="fresh-key",
+            agent_key_expires_at="2099-12-01T00:00:00+00:00",
+            inference_base_url=inference_base_url,
+        )
+        return resolve_default_lm(role="optimizer", hermes_home=hermes_home)
+
+    @pytest.mark.parametrize(
+        ("inference_base_url", "expected", "local"),
+        [
+            ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1", True),
+            ("https://custom-nous.example.com/v1", "https://custom-nous.example.com/v1", False),
+            (None, "https://inference-api.nousresearch.com/v1", False),
+        ],
+        ids=["local", "custom-remote", "default"],
+    )
+    def test_effective_api_base(self, hermes_home, inference_base_url, expected, local):
+        resolved = self._resolve(hermes_home, inference_base_url)
+        assert resolved.effective_api_base == expected
+        assert is_local_endpoint(resolved.effective_api_base) is local
+
+    def test_nous_default_is_refused_under_ceiling(self, hermes_home):
+        r = self._resolve(hermes_home, None)
+        with pytest.raises(UnpricedModelRefused) as exc_info:
+            enforce_unpriced_model_policy(
+                [(r.model, r.effective_api_base)],
+                ceiling_usd=150.0,
+                allow_unpriced=False,
+                ledger=CostLedger(),
+            )
+        assert exc_info.value.models == ["openai/Hermes-4-405B"]
+        assert "openai/Hermes-4-405B" in str(exc_info.value)
 
 
 # ---------------------------------------------------------------------------

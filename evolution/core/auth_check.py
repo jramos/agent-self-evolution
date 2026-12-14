@@ -263,14 +263,17 @@ def _probe_chat(
     output limit was reached"). 16 is plenty for an empty-ish response
     and still costs ~$0.0001.
     """
-    completion_fn(
-        model=lm.model,
-        messages=[{"role": "user", "content": "."}],
-        max_tokens=16,
-        num_retries=0,
-        timeout=timeout,
-        **lm.lm_kwargs,
-    )
+    from evolution.core.lm_timing_callback import direct_call_endpoint  # noqa: PLC0415
+
+    with direct_call_endpoint(lm.effective_api_base):
+        completion_fn(
+            model=lm.model,
+            messages=[{"role": "user", "content": "."}],
+            max_tokens=16,
+            num_retries=0,
+            timeout=timeout,
+            **lm.lm_kwargs,
+        )
 
 
 def _probe_responses(
@@ -284,15 +287,18 @@ def _probe_responses(
     Strips ``model_type`` from kwargs since it's a dspy-internal marker,
     not a litellm.responses parameter.
     """
+    from evolution.core.lm_timing_callback import direct_call_endpoint  # noqa: PLC0415
+
     kwargs = {k: v for k, v in lm.lm_kwargs.items() if k != "model_type"}
-    responses_fn(
-        model=lm.model,
-        input=[{"role": "user", "content": "."}],
-        max_output_tokens=16,
-        num_retries=0,
-        timeout=timeout,
-        **kwargs,
-    )
+    with direct_call_endpoint(lm.effective_api_base):
+        responses_fn(
+            model=lm.model,
+            input=[{"role": "user", "content": "."}],
+            max_output_tokens=16,
+            num_retries=0,
+            timeout=timeout,
+            **kwargs,
+        )
 
 
 def _probe_via_factory(*, lm: ResolvedLM, timeout: float) -> None:

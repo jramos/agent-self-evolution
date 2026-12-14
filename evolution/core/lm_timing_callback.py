@@ -30,13 +30,16 @@ Three surfaces:
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
+import ipaddress
 import logging
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import litellm
 from dspy.utils.callback import BaseCallback
@@ -55,19 +58,81 @@ _HEARTBEAT_TIERS: tuple[tuple[int, int], ...] = (
 
 
 class CostCeilingExceeded(BaseException):
-    """Cumulative LM cost exceeded ``--max-total-cost-usd``.
+    """Cumulative LM cost exceeded ``--max-total-cost-usd``, or (with
+    ``reason="unpriced_model"``) the armed ceiling met a remote model it
+    cannot price.
 
     Inherits from ``BaseException`` so routine ``except Exception:`` in
     litellm callbacks, DSPy callbacks, and ``dspy.Evaluate``'s per-call
     error swallower can't absorb the abort.
     """
 
-    def __init__(self, total_usd: float, ceiling_usd: float):
+    def __init__(
+        self,
+        total_usd: float,
+        ceiling_usd: float,
+        *,
+        reason: str = "cost_ceiling_exceeded",
+        model: str | None = None,
+    ):
         self.total_usd = total_usd
         self.ceiling_usd = ceiling_usd
+        self.reason = reason
+        self.model = model
+        if reason == "unpriced_model":
+            message = (
+                f"model '{model}' has no litellm price, so the ${ceiling_usd:.4f} "
+                "cost ceiling cannot meter it — aborting (pass "
+                "--allow-unpriced-models to run it unmetered)"
+            )
+        else:
+            message = f"cost ${total_usd:.4f} exceeded ceiling ${ceiling_usd:.4f} — aborting"
+        super().__init__(message)
+
+
+class UnpricedModelRefused(Exception):
+    """A cost ceiling is armed but litellm cannot price some remote models
+    the run would call, so the ceiling could not meter them."""
+
+    def __init__(self, models: list[str], ceiling_usd: float):
+        self.models = models
+        self.ceiling_usd = ceiling_usd
         super().__init__(
-            f"cost ${total_usd:.4f} exceeded ceiling ${ceiling_usd:.4f} — aborting"
+            f"A ${ceiling_usd:.4f} cost ceiling is set, but litellm has no price "
+            f"for: {', '.join(models)}. Their calls would not count toward the "
+            "ceiling. Use a priced model, or pass --allow-unpriced-models to run "
+            "them unmetered."
         )
+
+
+def is_local_endpoint(api_base: str | None) -> bool:
+    """Whether ``api_base`` points at this machine or a private network:
+    ``localhost``, or a loopback, private or link-local IP literal.
+
+    Nothing is resolved, so any hostname other than ``localhost`` (including
+    private DNS names such as ``gpu.internal``) is treated as remote.
+    Unspecified addresses (``0.0.0.0``, ``::``) are bind addresses, not
+    endpoints, so they are remote too.
+    """
+    if not api_base:
+        return False
+    try:
+        host = urllib.parse.urlsplit(api_base if "//" in api_base else "//" + api_base).hostname
+    except ValueError:
+        return False
+    if host is None:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(urllib.parse.unquote(host))
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
 class LMTimingCallback(BaseCallback):
@@ -247,6 +312,9 @@ class CostLedger:
         self._by_model: dict[str, _ModelCostRow] = {}
         self._ceiling_usd: Optional[float] = None
         self._abort_requested: bool = False
+        self._abort_reason: str = "cost_ceiling_exceeded"
+        self._abort_model: Optional[str] = None
+        self._allow_unpriced: bool = True
         # Mid-run auth-abort sentinel: when a litellm.failure_callback
         # observes an auth-shaped exception, it sets this. The patched
         # BaseLM.__call__ checks it and raises HermesProviderError so the
@@ -287,6 +355,9 @@ class CostLedger:
             self._by_model.clear()
             self._ceiling_usd = None
             self._abort_requested = False
+            self._abort_reason = "cost_ceiling_exceeded"
+            self._abort_model = None
+            self._allow_unpriced = True
             self._auth_abort_message = None
             self._agent_cost_usd = 0.0
             self._n_agent_runs = 0
@@ -328,6 +399,14 @@ class CostLedger:
         with self._lock:
             self._ceiling_usd = usd
 
+    def set_allow_unpriced(self, allow: bool) -> None:
+        """Whether an armed ceiling tolerates calls to remote models litellm
+        cannot price. When ``False``, the first such call trips the abort with
+        reason ``"unpriced_model"``. Calls to a local endpoint never trip it.
+        """
+        with self._lock:
+            self._allow_unpriced = allow
+
     def _combined_total(self) -> float:
         """In-process LM cost + agent-side cost. Must be called under _lock."""
         return sum(r.cost_usd for r in self._by_model.values()) + self._agent_cost_usd
@@ -342,6 +421,7 @@ class CostLedger:
         reasoning_tokens: int,
         cost_usd: float | None,
         generation: int | None = None,
+        local_endpoint: bool = False,
     ) -> None:
         """Record one in-process LM call.
 
@@ -349,6 +429,8 @@ class CostLedger:
         for the model: tokens and the call still count, nothing is added to
         the total, and the call is tallied as uncaptured (the recorded total
         becomes a lower bound). The first such call per model logs a warning.
+        With a ceiling armed and unpriced models disallowed, such a call trips
+        the abort unless ``local_endpoint`` says it went to a local server.
 
         ``generation`` is the run generation the call started in; a record
         from an earlier generation is dropped and counted as stale. ``None``
@@ -372,6 +454,15 @@ class CostLedger:
                 if cost_usd is None:
                     row.cost_uncaptured_calls += 1
                     self._n_lm_cost_uncaptured += 1
+                    if (
+                        not local_endpoint
+                        and not self._allow_unpriced
+                        and self._ceiling_usd is not None
+                        and not self._abort_requested
+                    ):
+                        self._abort_requested = True
+                        self._abort_reason = "unpriced_model"
+                        self._abort_model = model
                 else:
                     row.cost_usd += cost_usd
                 if self._ceiling_usd is not None and not self._abort_requested:
@@ -387,7 +478,13 @@ class CostLedger:
             logger.debug("dropped a cost record from an earlier run (model=%s)", model)
             return
         if should_warn:
-            if ceiling is None:
+            if local_endpoint:
+                logger.warning(
+                    "model '%s' at a local endpoint has no litellm price; its calls "
+                    "count as uncaptured and are treated as free",
+                    model,
+                )
+            elif ceiling is None:
                 logger.warning(
                     "model '%s' has no litellm price; its calls are not counted "
                     "toward the cost total (recorded total is a lower bound)",
@@ -427,15 +524,29 @@ class CostLedger:
     def get_abort_state(self) -> Optional[tuple[float, float]]:
         """If a cost-ceiling abort is pending, return ``(total_usd,
         ceiling_usd)`` for the exception payload. Returns ``None``
-        otherwise. The flag is not cleared by reading — every LM call
-        after the ceiling trip will keep aborting until ``reset()``.
+        otherwise, including when the ceiling was disarmed after the trip.
+        The flag is not cleared by reading — every LM call after the ceiling
+        trip will keep aborting until ``reset()``.
         """
         with self._lock:
-            if not self._abort_requested:
+            if not self._abort_requested or self._ceiling_usd is None:
                 return None
-            # _ceiling_usd is non-None when _abort_requested is True (set
-            # together inside the lock in record()), so the cast is safe.
-            return self._combined_total(), float(self._ceiling_usd)  # type: ignore[arg-type]
+            return self._combined_total(), float(self._ceiling_usd)
+
+    def abort_exception(self) -> CostCeilingExceeded | None:
+        """The ``CostCeilingExceeded`` a pending abort should raise, carrying
+        the reason and (for ``"unpriced_model"``) the model of the first trip;
+        ``None`` when no abort is pending or the ceiling was disarmed after
+        the trip.
+        """
+        with self._lock:
+            if not self._abort_requested or self._ceiling_usd is None:
+                return None
+            total = self._combined_total()
+            ceiling = float(self._ceiling_usd)
+            reason = self._abort_reason
+            model = self._abort_model
+        return CostCeilingExceeded(total, ceiling, reason=reason, model=model)
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
@@ -513,6 +624,7 @@ def _extract_usage_fields(
 @dataclass(frozen=True)
 class _CallContext:
     generation: int
+    local_endpoint: bool = False
 
 
 # Set for the duration of a guarded dspy LM call. litellm runs its success
@@ -520,6 +632,12 @@ class _CallContext:
 # guarded call (already recorded) from a direct litellm call.
 _CALL_CONTEXT: contextvars.ContextVar[_CallContext | None] = contextvars.ContextVar(
     "cost_ledger_call", default=None
+)
+
+# Whether a direct litellm call made in this context goes to a local
+# endpoint. Read by the success callback under the copied calling context.
+_DIRECT_CALL_LOCAL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cost_ledger_direct_call_local", default=False
 )
 
 _COST_RECORDING: bool = False
@@ -544,6 +662,7 @@ def _record_response(
     model: str,
     response: Any,
     generation: int | None,
+    local_endpoint: bool = False,
 ) -> None:
     """Record one LM response's usage + cost into ``ledger`` and log it."""
     prompt_t, cached_t, completion_t, reasoning_t = _extract_usage_fields(response)
@@ -564,6 +683,7 @@ def _record_response(
         reasoning_tokens=reasoning_t,
         cost_usd=cost,
         generation=generation,
+        local_endpoint=local_endpoint,
     )
     logger.info(
         "[LM cost] model=%s tokens=%d+%d(cached=%d)→%d cost=%s",
@@ -592,7 +712,21 @@ def _log_litellm_cost(
         model=kwargs.get("model") or getattr(completion_response, "model", "<unknown>"),
         response=completion_response,
         generation=None,
+        local_endpoint=_DIRECT_CALL_LOCAL.get(),
     )
+
+
+@contextlib.contextmanager
+def direct_call_endpoint(api_base: str | None) -> Iterator[None]:
+    """Declare the endpoint of direct litellm calls made inside the block, so
+    the cost callback exempts a local one from the unpriced-model policy.
+    Without it a direct call counts as remote.
+    """
+    token = _DIRECT_CALL_LOCAL.set(is_local_endpoint(api_base))
+    try:
+        yield
+    finally:
+        _DIRECT_CALL_LOCAL.reset(token)
 
 
 def register_litellm_cost_callback() -> None:
@@ -613,12 +747,49 @@ def register_litellm_cost_callback() -> None:
             litellm.success_callback = callbacks + [_log_litellm_cost]
 
 
+def unpriced_remote_models(models: Iterable[tuple[str, str | None]]) -> list[str]:
+    """The models in ``(model, api_base)`` pairs that litellm cannot price,
+    de-duplicated in first-seen order. Models at a local endpoint are skipped.
+    """
+    seen: set[str] = set()
+    unpriced: list[str] = []
+    for model, api_base in models:
+        if is_local_endpoint(api_base) or model in seen:
+            continue
+        seen.add(model)
+        try:
+            litellm.cost_per_token(model=model, prompt_tokens=1, completion_tokens=1)
+        except Exception:  # noqa: BLE001 — litellm raises a wide range for unmapped models
+            unpriced.append(model)
+    return unpriced
+
+
+def enforce_unpriced_model_policy(
+    models: Iterable[tuple[str, str | None]],
+    *,
+    ceiling_usd: float | None,
+    allow_unpriced: bool,
+    ledger: CostLedger | None = None,
+) -> None:
+    """Set the ledger's unpriced-model policy, then refuse the run up front
+    when a ceiling is armed, unpriced models are disallowed, and some remote
+    model in ``(model, api_base)`` pairs has no litellm price.
+
+    Raises ``UnpricedModelRefused`` naming those models.
+    """
+    (ledger or COST_LEDGER).set_allow_unpriced(allow_unpriced)
+    if ceiling_usd is not None and not allow_unpriced:
+        unpriced = unpriced_remote_models(models)
+        if unpriced:
+            raise UnpricedModelRefused(unpriced, ceiling_usd)
+
+
 def _raise_if_aborted() -> None:
     """Raise ``CostCeilingExceeded`` if the ceiling has tripped, else
     ``HermesProviderError`` if a mid-run auth abort is pending."""
-    state = COST_LEDGER.get_abort_state()
-    if state is not None:
-        raise CostCeilingExceeded(*state)
+    exc = COST_LEDGER.abort_exception()
+    if exc is not None:
+        raise exc
     # Mid-run auth-abort: HermesProviderError is BaseException-derived
     # so dspy.Evaluate's `except Exception` cannot swallow it — the
     # abort propagates out of the worker pool to the top-level CLI
@@ -627,6 +798,24 @@ def _raise_if_aborted() -> None:
     if auth_msg is not None:
         from evolution.core.hermes_provider import HermesProviderError
         raise HermesProviderError(auth_msg)
+
+
+@contextlib.contextmanager
+def _guarded_call(lm: Any) -> Iterator[None]:
+    """Count ``lm``'s call in flight and publish its run generation and
+    endpoint locality in ``_CALL_CONTEXT`` until the call ends, however it
+    ends.
+    """
+    local = is_local_endpoint((getattr(lm, "kwargs", None) or {}).get("api_base"))
+    generation = COST_LEDGER._call_started()
+    try:
+        token = _CALL_CONTEXT.set(_CallContext(generation, local_endpoint=local))
+        try:
+            yield
+        finally:
+            _CALL_CONTEXT.reset(token)
+    finally:
+        COST_LEDGER._call_finished()
 
 
 def _install_cost_ceiling_lm_guard() -> None:
@@ -644,13 +833,8 @@ def _install_cost_ceiling_lm_guard() -> None:
         @functools.wraps(original_call)
         def call_with_cost_ceiling_check(self, *args, **kwargs):
             _raise_if_aborted()
-            generation = COST_LEDGER._call_started()
-            token = _CALL_CONTEXT.set(_CallContext(generation))
-            try:
+            with _guarded_call(self):
                 return original_call(self, *args, **kwargs)
-            finally:
-                _CALL_CONTEXT.reset(token)
-                COST_LEDGER._call_finished()
 
         call_with_cost_ceiling_check._cost_ceiling_guarded = True  # type: ignore[attr-defined]
         BaseLM.__call__ = call_with_cost_ceiling_check
@@ -661,13 +845,8 @@ def _install_cost_ceiling_lm_guard() -> None:
         @functools.wraps(original_acall)
         async def acall_with_cost_ceiling_check(self, *args, **kwargs):
             _raise_if_aborted()
-            generation = COST_LEDGER._call_started()
-            token = _CALL_CONTEXT.set(_CallContext(generation))
-            try:
+            with _guarded_call(self):
                 return await original_acall(self, *args, **kwargs)
-            finally:
-                _CALL_CONTEXT.reset(token)
-                COST_LEDGER._call_finished()
 
         acall_with_cost_ceiling_check._cost_ceiling_guarded = True  # type: ignore[attr-defined]
         BaseLM.acall = acall_with_cost_ceiling_check
@@ -686,6 +865,7 @@ def _install_cost_ceiling_lm_guard() -> None:
                     model=_ledger_key(self),
                     response=response,
                     generation=ctx.generation if ctx else None,
+                    local_endpoint=ctx.local_endpoint if ctx else False,
                 )
             return original_process(self, response, prompt, messages, **kwargs)
 

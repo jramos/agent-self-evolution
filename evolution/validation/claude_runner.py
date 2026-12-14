@@ -41,7 +41,6 @@ import litellm
 
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
-    CostCeilingExceeded,
     CostLedger,
 )
 from evolution.core.sandbox import (  # noqa: F401 — re-exported at its historical import site
@@ -123,6 +122,11 @@ class ClaudeCodeAgentRunner:
         self.require_sandbox = require_sandbox
 
     def run(self, ctx: TaskRunContext) -> AgentRunResult:
+        # A row the executor queued before the ceiling tripped must not
+        # launch another paid agent run.
+        pending = self.cost_ledger.abort_exception()
+        if pending is not None:
+            raise pending
         home = Path(tempfile.mkdtemp(prefix="cl_claude_home_"))
         try:
             (home / ".claude").mkdir(parents=True, exist_ok=True)
@@ -189,9 +193,9 @@ class ClaudeCodeAgentRunner:
         # makes no in-process LM call, so the BaseLM.__call__ guard would never
         # fire for an agent-cost overrun. Check + raise here instead.
         self.cost_ledger.record_agent_cost(result.agent_cost_usd)
-        state = self.cost_ledger.get_abort_state()
-        if state is not None:
-            raise CostCeilingExceeded(*state)
+        exc = self.cost_ledger.abort_exception()
+        if exc is not None:
+            raise exc
         self._track_stubs(result)
         return result
 

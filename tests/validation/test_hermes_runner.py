@@ -1083,7 +1083,7 @@ class TestHermesAgentRunnerCostLedger:
         from evolution.core.lm_timing_callback import CostLedger
 
         fake_ledger = MagicMock(spec=CostLedger)
-        fake_ledger.get_abort_state.return_value = None
+        fake_ledger.abort_exception.return_value = None
         runner = HermesAgentRunner(
             user_config_path=tmp_path / "nonexistent",
             cost_ledger=fake_ledger,
@@ -1108,7 +1108,7 @@ class TestHermesAgentRunnerCostLedger:
         from evolution.core.lm_timing_callback import CostLedger
 
         fake_ledger = MagicMock(spec=CostLedger)
-        fake_ledger.get_abort_state.return_value = None
+        fake_ledger.abort_exception.return_value = None
         runner = HermesAgentRunner(
             user_config_path=tmp_path / "nonexistent",
             cost_ledger=fake_ledger,
@@ -1133,7 +1133,7 @@ class TestHermesAgentRunnerCostLedger:
         from evolution.core.lm_timing_callback import CostLedger
 
         fake_ledger = MagicMock(spec=CostLedger)
-        fake_ledger.get_abort_state.return_value = None
+        fake_ledger.abort_exception.return_value = None
         runner = HermesAgentRunner(
             timeout_seconds=1,
             user_config_path=tmp_path / "nonexistent",
@@ -1158,7 +1158,7 @@ class TestHermesAgentRunnerCostLedger:
         from evolution.core.lm_timing_callback import CostLedger
 
         fake_ledger = MagicMock(spec=CostLedger)
-        fake_ledger.get_abort_state.return_value = None
+        fake_ledger.abort_exception.return_value = None
         runner = HermesAgentRunner(
             hermes_command="no-such-hermes",
             user_config_path=tmp_path / "nonexistent",
@@ -1228,6 +1228,30 @@ class TestHermesAgentRunnerCostLedger:
         assert result.error is None
         assert ledger.get_abort_state() is None
 
+    def test_pending_abort_raises_before_spawning(self, fixture_dir, tmp_path):
+        """A row queued after the ceiling tripped raises at no cost: no sandbox,
+        no hermes subprocess, nothing recorded."""
+        from evolution.core.lm_timing_callback import CostCeilingExceeded, CostLedger
+
+        ledger = CostLedger()
+        ledger.set_ceiling(0.005)
+        ledger.record_agent_cost(0.01)
+        runner = HermesAgentRunner(
+            user_config_path=tmp_path / "nonexistent",
+            cost_ledger=ledger,
+        )
+        with patch(
+            "evolution.validation.hermes_runner.subprocess.run",
+            side_effect=AssertionError("hermes spawned after the ceiling tripped"),
+        ) as spawn, patch(
+            "evolution.validation.hermes_runner.tempfile.mkdtemp",
+            side_effect=AssertionError("sandbox created after the ceiling tripped"),
+        ):
+            with pytest.raises(CostCeilingExceeded):
+                runner.run(TaskRunContext(user_message="spend", fixture_dir=fixture_dir))
+        spawn.assert_not_called()
+        assert ledger.summary()["n_agent_runs"] == 1
+
     def test_unexpected_parse_failure_records_once_and_does_not_crash(
         self, fixture_dir, tmp_path
     ):
@@ -1238,7 +1262,7 @@ class TestHermesAgentRunnerCostLedger:
         from evolution.core.lm_timing_callback import CostLedger
 
         fake_ledger = MagicMock(spec=CostLedger)
-        fake_ledger.get_abort_state.return_value = None
+        fake_ledger.abort_exception.return_value = None
         runner = HermesAgentRunner(
             user_config_path=tmp_path / "nonexistent",
             cost_ledger=fake_ledger,
