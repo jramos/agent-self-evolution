@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from evolution.core.dataset_builder import EvalDataset, EvalExample
+from evolution.core.dataset_builder import EvalDataset, EvalExample, split_examples
 from evolution.core import external_importers
 from evolution.core.external_importers import HermesSessionImporter
 from evolution.tools.session_mining import (
@@ -779,6 +779,81 @@ class TestToolMiningSplitGroup:
 
         reloaded = EvalDataset.load(out_dir)
         assert {ex.split_group for ex in reloaded.all_examples} == set(slots)
+
+    def test_examples_key_on_lineage_id(self, manifest, mock_dspy_for_filter):
+        rf = _make_filter_with_scorer(manifest, _AGREEING_SCORING)
+        candidates = [
+            {"task_input": "Find Python tests", "invoked_tool": "search_files",
+             "source": "hermes", "session_id": "s1", "lineage_id": "root"},
+            {"task_input": "Find Rust tests", "invoked_tool": "search_files",
+             "source": "hermes", "session_id": "s2", "lineage_id": "root"},
+        ]
+
+        examples, _ = rf.filter_and_score(candidates, max_examples=10)
+
+        assert {ex.split_group for ex in examples} == {"hermes:session:root"}
+
+
+def _chain_turns(prompt: str) -> list[dict]:
+    return [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "done",
+         "tool_calls": [{"function": {"name": "search_files"}}]},
+    ]
+
+
+class TestToolLineageMining:
+    def _chained_db(self, tmp_path, chains: int = 1, loners: int = 0):
+        sessions, parents = [], {}
+        for k in range(chains):
+            for j, name in enumerate(("a", "b", "c")):
+                sid = f"{name}{k}"
+                sessions.append((sid, "cli", float(k * 10 + j),
+                                 _chain_turns(f"Find the test files for module {k} step {name}")))
+                if j:
+                    parents[sid] = f"{'abc'[j - 1]}{k}"
+        for k in range(loners):
+            sessions.append((f"solo{k}", "cli", 1000.0 + k,
+                             _chain_turns(f"Find the config files for service {k}")))
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, sessions, parents=parents)
+        return db
+
+    def test_candidates_carry_the_lineage(self, manifest, tmp_path):
+        db = self._chained_db(tmp_path)
+        with patch.object(HermesSessionImporter, "STATE_DB", db):
+            candidates, _ = HermesToolImporter.extract_candidates(manifest)
+
+        assert {c["lineage_id"] for c in candidates} == {"a0"}
+        assert {c["session_id"] for c in candidates} == {"a0", "b0", "c0"}
+
+    def test_chain_lands_in_one_split(self, manifest, mock_dspy_for_filter, tmp_path):
+        db = self._chained_db(tmp_path, chains=30)
+        with patch.object(HermesSessionImporter, "STATE_DB", db):
+            candidates, _ = HermesToolImporter.extract_candidates(manifest)
+        rf = _make_filter_with_scorer(manifest, _AGREEING_SCORING)
+        examples, _ = rf.filter_and_score(candidates, max_examples=1000)
+        assert len(examples) == 90
+
+        dataset = split_examples(
+            examples, seed=42, train_ratio=0.5, val_ratio=0.2, holdout_ratio=0.3,
+        )
+
+        slots: dict[str, set[str]] = {}
+        for split in ("train", "val", "holdout"):
+            for ex in getattr(dataset, split):
+                slots.setdefault(ex.split_group, set()).add(split)
+        assert set(slots) == {f"hermes:session:a{k}" for k in range(30)}
+        assert all(len(s) == 1 for s in slots.values()), slots
+
+    def test_tool_miner_logs_one_merge_record(self, manifest, tmp_path, caplog):
+        db = self._chained_db(tmp_path, loners=1)
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            with patch.object(HermesSessionImporter, "STATE_DB", db):
+                HermesToolImporter.extract_candidates(manifest)
+
+        merges = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Merged ")]
+        assert merges == ["Merged 4 physical Hermes sessions into 2 lineages"]
 
 
 _CANDIDATE = {"task_input": "Find Python tests", "invoked_tool": "search_files", "source": "hermes"}
