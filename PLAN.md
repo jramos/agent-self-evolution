@@ -1237,6 +1237,15 @@ the agent already has it.
       is specced and deferred until the path produces enough organic
       `weak_signal` firings to calibrate against.
 
+      **Update — the gate-primary draw is task-disjoint and paired.** On the
+      skill path `--closed-loop-gate-primary` now splits the closed-loop suite:
+      GEPA learns on train, the gate scores a fresh draw on the held-out side,
+      and both arms come from one report (`baseline_cl_pairing: "gate_paired"`),
+      with the floor judged against its own draw's baseline. The reps=1 rule's
+      null false-pass rate (5/16 to 793/2048 for 2–6 gate tasks) is disclosed
+      per run as `cl_gate_null_false_pass`, not removed. The reps ≥ 3 rule change
+      is the next step; the tool path's CL-primary stays on provenance only.
+
 10. **Closed-loop parallelism behind an A/A fidelity gate.** Splice happens
     once per phase and each rep is tempdir-isolated, so the real risks are
     cost-ledger races and ceiling overshoot, not splice corruption.
