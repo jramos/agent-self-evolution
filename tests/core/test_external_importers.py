@@ -17,6 +17,7 @@ Tests cover:
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ import pytest
 from click.testing import CliRunner
 
 from evolution.core.external_importers import (
+    SECRET_PATTERNS,
     contains_secret,
     _is_relevant_to_skill,
     parse_scoring_json,
@@ -170,6 +172,60 @@ class TestSecretDetection:
 
     def test_detects_database_url_env_var(self):
         assert contains_secret("DATABASE_URL=postgres://user:pass@host/db")
+
+    @pytest.mark.parametrize("text", [
+        "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
+        "use gho_abcdef123456", "ghs_abcdef123456", "ghr_abcdef123456",
+        "Authorization: Basic dXNlcjpwYXNz",
+        '{"Authorization": "Bearer abc123"}',
+        "headers = {'Authorization':'Basic dXNlcjpwYXNz'}",
+        "curl -H 'authorization: bearer short'",
+        "Proxy-Authorization: Basic dXNlcjpwYXNz",
+        "xoxp-1234-5678-abcdef", "xoxa-2-abcdef", "xoxe.xoxp-1-abcdef",
+        "xoxe-1-abcdef", "xoxr-abcdef",
+    ])
+    def test_detects_github_token_families_and_authorization_headers(self, text):
+        assert contains_secret(text)
+
+    @pytest.mark.parametrize("text", [
+        "my_authorization: Basic xyz", "authorization: pending review",
+        "Basic usage", "rename my_xgho_abc_var",
+        "see the disk-usage-report-generator-script",
+        "foo-ghp_abc is a branch name", "call get_github_pat_status() first",
+        "foo-authorization: Bearer x", "not-authorization: Basic xyz",
+        "the xoxo-gossip thread",
+    ])
+    def test_ignores_embedded_prefixes_and_header_lookalikes(self, text):
+        assert not contains_secret(text)
+
+    def test_pattern_has_no_quantified_groups(self):
+        assert not re.search(r"\)[*+{]", SECRET_PATTERNS.pattern)
+
+    @pytest.mark.parametrize("text", [
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "Authorization: Token abc123def",
+        'Authorization: Digest username="x"',
+    ])
+    def test_detects_private_key_headers_and_authorization_schemes(self, text):
+        assert contains_secret(text)
+
+    def test_drops_an_authorization_header_holding_a_shell_variable(self):
+        assert contains_secret('curl -H "Authorization: Bearer $TOKEN"')
+
+    def test_keeps_an_authorization_scheme_without_a_credential(self):
+        assert not contains_secret("Authorization: Bearer")
+
+    @pytest.mark.parametrize("text", [
+        "X-Api-Key: abcd1234efgh5678",
+        "HF_TOKEN=hf_abcdefghijklmnop",
+        "postgres://u:p@h/db",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+    ])
+    @pytest.mark.xfail(strict=True, reason="not covered by SECRET_PATTERNS")
+    def test_known_misses(self, text):
+        assert contains_secret(text)
 
 
 
@@ -645,7 +701,7 @@ class TestIterHermesSessions:
         assert [sid for sid, _ in results] == ["new", "old"]
 
 
-# --- state.db sourcing (triage #102) -------------------------------------------------
+# --- state.db sourcing -------------------------------------------------
 
 @pytest.fixture(autouse=True)
 def _isolate_hermes_home(tmp_path, monkeypatch):
