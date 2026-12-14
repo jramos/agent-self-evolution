@@ -613,12 +613,28 @@ def register_litellm_cost_callback() -> None:
             litellm.success_callback = callbacks + [_log_litellm_cost]
 
 
+def _raise_if_aborted() -> None:
+    """Raise ``CostCeilingExceeded`` if the ceiling has tripped, else
+    ``HermesProviderError`` if a mid-run auth abort is pending."""
+    state = COST_LEDGER.get_abort_state()
+    if state is not None:
+        raise CostCeilingExceeded(*state)
+    # Mid-run auth-abort: HermesProviderError is BaseException-derived
+    # so dspy.Evaluate's `except Exception` cannot swallow it — the
+    # abort propagates out of the worker pool to the top-level CLI
+    # catch.
+    auth_msg = COST_LEDGER.get_auth_abort_message()
+    if auth_msg is not None:
+        from evolution.core.hermes_provider import HermesProviderError
+        raise HermesProviderError(auth_msg)
+
+
 def _install_cost_ceiling_lm_guard() -> None:
-    """Patch ``BaseLM.__call__`` to raise ``CostCeilingExceeded`` when the
-    ledger has flagged an abort, and ``BaseLM._process_lm_response`` to
-    record each call's cost. Callbacks can't raise — DSPy and litellm both
-    swallow callback exceptions — so the check has to live in the call path
-    itself. Idempotent.
+    """Patch ``BaseLM.__call__`` and ``BaseLM.acall`` to raise
+    ``CostCeilingExceeded`` when the ledger has flagged an abort, and
+    ``BaseLM._process_lm_response`` to record each call's cost. Callbacks
+    can't raise — DSPy and litellm both swallow callback exceptions — so the
+    check has to live in the call path itself. Idempotent.
     """
     from dspy.clients.base_lm import BaseLM
 
@@ -627,17 +643,7 @@ def _install_cost_ceiling_lm_guard() -> None:
 
         @functools.wraps(original_call)
         def call_with_cost_ceiling_check(self, *args, **kwargs):
-            state = COST_LEDGER.get_abort_state()
-            if state is not None:
-                raise CostCeilingExceeded(*state)
-            # Mid-run auth-abort: HermesProviderError is BaseException-derived
-            # so dspy.Evaluate's `except Exception` cannot swallow it — the
-            # abort propagates out of the worker pool to the top-level CLI
-            # catch.
-            auth_msg = COST_LEDGER.get_auth_abort_message()
-            if auth_msg is not None:
-                from evolution.core.hermes_provider import HermesProviderError
-                raise HermesProviderError(auth_msg)
+            _raise_if_aborted()
             generation = COST_LEDGER._call_started()
             token = _CALL_CONTEXT.set(_CallContext(generation))
             try:
@@ -648,6 +654,23 @@ def _install_cost_ceiling_lm_guard() -> None:
 
         call_with_cost_ceiling_check._cost_ceiling_guarded = True  # type: ignore[attr-defined]
         BaseLM.__call__ = call_with_cost_ceiling_check
+
+    if not getattr(BaseLM.acall, "_cost_ceiling_guarded", False):
+        original_acall = BaseLM.acall
+
+        @functools.wraps(original_acall)
+        async def acall_with_cost_ceiling_check(self, *args, **kwargs):
+            _raise_if_aborted()
+            generation = COST_LEDGER._call_started()
+            token = _CALL_CONTEXT.set(_CallContext(generation))
+            try:
+                return await original_acall(self, *args, **kwargs)
+            finally:
+                _CALL_CONTEXT.reset(token)
+                COST_LEDGER._call_finished()
+
+        acall_with_cost_ceiling_check._cost_ceiling_guarded = True  # type: ignore[attr-defined]
+        BaseLM.acall = acall_with_cost_ceiling_check
 
     if not getattr(BaseLM._process_lm_response, "_cost_ceiling_guarded", False):
         original_process = BaseLM._process_lm_response

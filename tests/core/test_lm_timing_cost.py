@@ -11,6 +11,7 @@ they survive litellm version bumps that change the price table.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -382,6 +383,74 @@ class TestCostCeiling:
 
         assert _StubLM(model="stub")(prompt="hello") == ["ok"]
         assert called["forward"] is True
+
+    def test_baselm_acall_raises_when_abort_pending(self):
+        COST_LEDGER.reset()
+        try:
+            COST_LEDGER.set_ceiling(0.0)
+            with patch(
+                "evolution.core.lm_timing_callback.litellm.completion_cost",
+                return_value=1.00,
+            ):
+                _log_litellm_cost(
+                    {}, _make_response(prompt_tokens=10, completion_tokens=5),
+                    None, None,
+                )
+            stub = _UnreachableLM(model="stub")
+            with pytest.raises(CostCeilingExceeded) as exc_info:
+                asyncio.run(stub.acall(prompt="x"))
+            assert exc_info.value.ceiling_usd == 0.0
+            assert exc_info.value.total_usd == pytest.approx(1.00)
+        finally:
+            COST_LEDGER.reset()
+
+    def test_baselm_acall_raises_auth_abort(self):
+        from evolution.core.hermes_provider import HermesProviderError
+
+        COST_LEDGER.reset()
+        try:
+            COST_LEDGER._set_auth_abort("token expired")
+            stub = _UnreachableLM(model="stub")
+            with pytest.raises(HermesProviderError, match="expired"):
+                asyncio.run(stub.acall(prompt="x"))
+        finally:
+            COST_LEDGER.reset()
+
+    def test_guard_install_is_idempotent_for_acall(self):
+        ltc._install_cost_ceiling_lm_guard()
+        guarded = BaseLM.acall
+        ltc._install_cost_ceiling_lm_guard()
+        assert BaseLM.acall is guarded
+        assert BaseLM.acall._cost_ceiling_guarded is True
+
+    def test_acall_sets_and_clears_call_context(self):
+        seen: list[int] = []
+
+        class _CapturingLM(_UnreachableLM):
+            async def aforward(self, *args, **kwargs):
+                seen.append(_CALL_CONTEXT.get().generation)
+                raise RuntimeError("stop after capture")
+
+        async def outer():
+            with pytest.raises(RuntimeError, match="stop after capture"):
+                await _CapturingLM(model="stub").acall(prompt="x")
+            return _CALL_CONTEXT.get()
+
+        COST_LEDGER.reset()
+        try:
+            assert asyncio.run(outer()) is None
+            assert seen == [COST_LEDGER.generation]
+            assert COST_LEDGER._inflight == 0
+        finally:
+            COST_LEDGER.reset()
+
+
+class _UnreachableLM(BaseLM):
+    def forward(self, *args, **kwargs):
+        raise AssertionError("must not be reached")
+
+    async def aforward(self, *args, **kwargs):
+        raise AssertionError("must not be reached")
 
 
 class TestAgentCostCapture:
