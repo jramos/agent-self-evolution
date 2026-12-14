@@ -62,7 +62,8 @@ def _write_session(dir_path: Path, name: str, messages: list[dict], session_id: 
 
 
 class TestHermesToolImporterFromStateDb:
-    """The tool path mines ``state.db`` too — iter_hermes_sessions is DB-first."""
+    """The tool path reads ``state.db`` when present; ``iter_hermes_sessions`` is shared
+    with the skill path."""
 
     def test_extracts_candidate_from_state_db(self, manifest, tmp_path):
         db = tmp_path / "state.db"

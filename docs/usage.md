@@ -113,7 +113,7 @@ uv run python -m evolution.prompts.evolve_prompt_section \
 # Skills: pulls real usage from Claude Code (~/.claude/history.jsonl), Copilot, and Hermes session logs
 uv run python -m evolution.skills.evolve_skill --skill github-code-review --iterations 10 --eval-source sessiondb
 
-# Tool descriptions: mines Hermes session JSON for (user_task, invoked_tool) pairs, re-judges against the manifest
+# Tool descriptions: mines Hermes sessions for (user_task, invoked_tool) pairs, re-judges against the manifest
 uv run python -m evolution.tools.evolve_tool --tool search_files --manifest /path/to/mcp-tools.json --eval-source sessiondb
 ```
 

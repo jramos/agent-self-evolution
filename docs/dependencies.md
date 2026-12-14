@@ -173,9 +173,9 @@ Closed-loop validation and prompt-section evolution shell out to a real agent CL
 |---|---|---|
 | Claude Code | `~/.claude/history.jsonl` | JSONL, one user message per line |
 | Copilot CLI | `~/.copilot/session-state/<id>/{events.jsonl, workspace.yaml}` | JSONL events + YAML metadata |
-| Hermes Agent | `~/.hermes/sessions/*.json` | OpenAI-format message list |
+| Hermes Agent | `~/.hermes/state.db` (legacy `~/.hermes/sessions/*.json` only when `state.db` is absent) | SQLite `sessions` + `messages`; legacy: OpenAI-format message list |
 
-All reads are best-effort — missing files / dirs result in empty message lists, not errors.
+All reads are best-effort — missing files / dirs result in empty message lists, not errors. The exception is a present but unreadable or empty Hermes `state.db`, which yields no Hermes sessions and a warning instead of falling back to the legacy files.
 
 ### Skill source filesystem reads
 

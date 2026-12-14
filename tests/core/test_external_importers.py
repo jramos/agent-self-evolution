@@ -701,8 +701,6 @@ class TestIterHermesSessions:
         assert [sid for sid, _ in results] == ["new", "old"]
 
 
-# --- state.db sourcing -------------------------------------------------
-
 @pytest.fixture(autouse=True)
 def _isolate_hermes_home(tmp_path, monkeypatch):
     """Pin ``HOME``, ``SESSION_DIR`` and ``STATE_DB`` inside ``tmp_path``.

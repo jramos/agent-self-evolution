@@ -1,11 +1,10 @@
 """Mine Hermes session logs for tool-selection evaluation data.
 
-The tool-path analog of ``evolution.core.external_importers``. Walks
-Hermes session JSON via the shared ``iter_hermes_sessions`` helper,
+The tool-path analog of ``evolution.core.external_importers``.
+Walks Hermes sessions via the shared ``iter_hermes_sessions`` helper,
 extracts ``(user_task, invoked_tool)`` tuples from
-``role: user → role: assistant.tool_calls`` sequences, and (in a follow-up
-commit) re-judges each tuple against the *current* manifest with a
-confidence-banded LLM judge.
+``role: user → role: assistant.tool_calls`` sequences, and re-judges each
+tuple against the *current* manifest with a confidence-banded LLM judge.
 
 Claude Code's ``~/.claude/history.jsonl`` and Copilot's
 ``~/.copilot/session-state/*/events.jsonl`` carry only user/assistant text, no
@@ -23,9 +22,6 @@ artifact that would poison GEPA, not a description defect. Turn-level
 tool-sequence evaluation (judge whole turns with context, confusable pairs
 only) is tracked as a separate roadmap item; the single-call miner is not
 viable for Claude.
-
-Tests monkeypatch the session directory via
-``evolution.core.external_importers.HermesSessionImporter.SESSION_DIR``.
 """
 
 from __future__ import annotations

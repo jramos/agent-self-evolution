@@ -56,7 +56,7 @@ below lands.
 - **2026-06-28** — #102 (skill/tool importer sourced stale JSON) **fixed**.
   `iter_hermes_sessions` read `~/.hermes/sessions/*.json` — request-error dumps with no
   `messages` key — so the skill *and* tool mining paths silently got zero sessions. Now reads
-  the canonical `state.db` first (JSON fallback), mines all sessions regardless of
+  the canonical `state.db` first (JSON fallback; since narrowed: JSON is read only when `state.db` is absent), mines all sessions regardless of
   `sessions.source`, and strips the prepended model-switch note while keeping the real
   instruction. End-to-end: the importer went 0 → real pairs; full non-slow suite green.
   The #26 `RelevanceFilter` recall improvement remains a follow-up.
@@ -165,7 +165,7 @@ below lands.
     that. Promoted to an action item (REBUILD, recommended).
   - **#143** (diegokolling, "read Hermes session history from state.db, not dead JSON") — **our #102**, already
     done; `iter_hermes_sessions`/`_iter_state_db_sessions` read `state.db` **read-only** (`mode=ro`,
-    `external_importers.py:414`) with JSON fallback. #143's only extras are cross-platform DB discovery
+    `external_importers.py:414`) with JSON fallback (since narrowed: JSON is read only when `state.db` is absent). #143's only extras are cross-platform DB discovery
     (`HERMES_STATE_DB` env override + Windows `%LOCALAPPDATA%`) — marginal for our macOS/Linux posture; the
     one-line env override is a trivial optional pickup, not worth a cycle. SKIP.
   - **#144 / #145** (Sunwo0u, "HSE … sanitized evidence packet") — report-bundle-only PRs (9 and 13 files, all
@@ -1135,6 +1135,19 @@ below lands.
   carries `cost_summary`, and each failed row logs a warning with its traceback in `run.log`. Left out: the
   prompt-section pre-flight keeps its `score_zero` behaviour, aborted runs still exit 0, and GEPA's own valset
   scoring still counts a failed row as 0.0 during candidate selection.
+- **2026-12-13** — session-importer hygiene (ideas from upstream #220 and #216, rebuilt) **fixed**. A present but
+  unusable `state.db` now stops instead of falling back to the legacy JSON files, which are request-error dumps
+  and mine to nothing useful. The reader returns a status and decides absence by `lstat`/`stat`, so a dangling
+  symlink or a non-regular file counts as unreadable and a FIFO is never opened; the warning names the cause and
+  hints when the database is busy. The f-string read-only URI, which for a path containing `?` dropped `mode=ro`
+  and created a stray database, is replaced by `as_uri()`. Malformed `tool_calls` and non-text content rows are
+  skipped rather than crashing the miner. The secret filter gains the GitHub token families, all Slack `xox?`
+  families, any `PRIVATE KEY` header and header-anchored `(Proxy-)Authorization` schemes, with left boundaries on
+  token prefixes; the known misses (`X-Api-Key`, `HF_TOKEN`-style names, URL credentials, bare JWTs) are pinned as
+  strict expected failures. The suite no longer reads the real Hermes home: fixtures pin `HOME`, `SESSION_DIR` and
+  `STATE_DB`, and CI runs pytest under a runner-temp `HOME`. Left out: Hermes profile resolution and the
+  provider/importer home mismatch move to their own change (the Hermes-home row), and the session-data consent
+  flag stays parked as an owner policy decision.
 
 ## Action items (open)
 
@@ -1144,7 +1157,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | # | What | Why we'd benefit | Our-code anchor | Disposition | Status |
 |---|---|---|---|---|---|
 | #132 | **Parameter-description evolution** — AST reader/writer for `parameters.properties.{name}.description`; dot-labeled `[[tool.param]]` GEPA targets | A genuinely missing evolution axis. We have the constraint stub but no evolver touches param descriptions. | `evolution/core/constraints.py:112` (`max_param_desc_size` stub), `evolution/tools/tool_source.py` (treats `input_schema` read-only), `tool_module.py` | **Investigated → NULL** (axis saturated — param-description text doesn't move agent value-selection; see review log, 2026-06-28) | ✅ |
-| #102 (+ #26) | Skill importer reads Hermes **`state.db`** (SQLite) + filters machine-generated user messages; #26 adds a 3-stage relevance filter (LLM keyword expansion + full-corpus scan) | Our skill importer reads stale `~/.hermes/sessions/*.json`; our own validation path proves `state.db` is canonical. The skill path lags the tool path on data quality + recall. | `evolution/core/external_importers.py` (`HermesSessionImporter`, `RelevanceFilter`); cf. `evolution/validation/hermes_runner.py` (`parse_session_from_db`) | **DONE** — `iter_hermes_sessions` now reads `state.db` first; both skill + tool paths fixed (importer 0 → real pairs). #26 recall improvement deferred. | ✅ |
+| #102 (+ #26) | Skill importer reads Hermes **`state.db`** (SQLite) + filters machine-generated user messages; #26 adds a 3-stage relevance filter (LLM keyword expansion + full-corpus scan) | Our skill importer reads stale `~/.hermes/sessions/*.json`; our own validation path proves `state.db` is canonical. The skill path lags the tool path on data quality + recall. | `evolution/core/external_importers.py` (`HermesSessionImporter`, `RelevanceFilter`); cf. `evolution/validation/hermes_runner.py` (`parse_session_from_db`) | **DONE** — `iter_hermes_sessions` now reads `state.db`, falling back to the JSON files only when `state.db` is absent; both skill + tool paths fixed (importer 0 → real pairs). #26 recall improvement deferred. | ✅ |
 | #134 | Graduated / class-aware skill-size cap (soft target + hard ceiling + ramp) | Premise was a **pre-cap length-penalty cliff** in fitness that docks under-cap skills — but on our fork that penalty is dead code (no caller passes the size it needs, so it is always 0.0). Length pressure is handled deliberately by the proposer's length budget + two hard deploy ceilings. | `evolution/core/fitness.py` (the dead `length_penalty`), `evolution/core/constraints.py` (`_check_size`, `effective_absolute_char_ceiling`) | **Investigated → not applicable** (dead-code premise; removed the vestigial penalty rather than build the ramp; see review log, 2026-06-28) | ✅ |
 | #106 | `.github/dependabot.yml` + `.pre-commit-config.yaml` | Missing infra hygiene; we have neither. | `.github/`, repo root; reconcile with `.github/workflows/tests.yml` (py3.10–3.13 matrix) | **DONE** — added `dependabot.yml` (uv + github-actions) + `.pre-commit-config.yaml` (hygiene hooks); ruff **linter** later adopted as a follow-up (see review log, 2026-06-28); ruff-format + gitleaks (#107) deferred | ✅ |
 | #133 | Cross-phase orchestrator + unified `evolve_all` CLI — **shape only** (dependency-ordered phases, fault isolation, JSONL run history) | We had no unified driver sequencing skills→tools→prompts→code; only per-subsystem. | `evolution/orchestrator/` (new); borrows upstream's shape, keeps our gated evolvers + propose-only boundary | **DONE** — built native `python -m evolution.orchestrator` (subprocess-isolated phases, gate-grounded verdicts, JSONL history); rejected upstream's in-process coupling + bundled cruft + auto-scheduler | ✅ |
@@ -1177,7 +1190,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #211 (follow-up) | **Exact-prompt dedup of mined examples** — duplicate-example leakage | An identical prompt mined from two sessions, or from two sources, gets two `split_group` keys and can land in train and holdout. Union-find over session + prompt was rejected: a generic repeated prompt would chain many sessions into one group. | `evolution/core/external_importers.py` (`filter_and_score`), `evolution/tools/session_mining.py` | **DONE** — both miners keep one copy per prompt before the split (the tool miner drops a prompt mined with two tools); `dataset.cross_split_duplicate_prompts` audits every dataset — see review log, 2026-12-04 | ✅ |
 | #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **DONE** — grouped holdouts resample sessions; below 15 sessions there is no interval and the interval rules reject — see review log, 2026-12-06 | ✅ |
 | — (#218) | **Fail-closed holdout scoring** — a holdout that could not be scored must not read as a pass or a zero-delta | A skipped or failed holdout evaluation can otherwise reach the gate as an empty or neutral result and certify a deploy on no evidence. | `evolution/core/holdout_eval.py` (new), `evolve_skill.py` / `evolve_tool.py` holdout helpers, `saturation_check.py` | **DONE** — holdout rows that could not be scored now abort skill and tool runs with reason holdout_incomplete (any unscored row, including unparseable replies and a short executor result); band re-evaluation records failures per candidate; the prompt-section pre-flight is unchanged — see review log, 2026-12-13 | ✅ |
-| — (#216, #220) | **Session-importer hygiene (state.db boundary, secret coverage, test isolation)** | Importers and their tests must not read the real `~/.hermes`; `state.db` access needs a clear boundary; the secret patterns used on mined sessions need coverage; CI should run the suite against an isolated home. | `evolution/core/external_importers.py` (`iter_hermes_sessions`, `SECRET_PATTERNS`), test fixtures, `.github/workflows/tests.yml` | **REBUILD** | open |
+| — (#216, #220) | **Session-importer hygiene (state.db boundary, secret coverage, test isolation)** | Importers and their tests must not read the real `~/.hermes`; `state.db` access needs a clear boundary; the secret patterns used on mined sessions need coverage; CI should run the suite against an isolated home. | `evolution/core/external_importers.py` (`iter_hermes_sessions`, `SECRET_PATTERNS`), test fixtures, `.github/workflows/tests.yml` | **DONE** — a present but unusable `state.db` (unreadable, locked, malformed or empty) yields no sessions and one warning naming the cause instead of stale legacy files; the read-only URI uses `as_uri()`; `SECRET_PATTERNS` covers `gh[pousr]_`, `github_pat_`, Slack `xox?` tokens, any `PRIVATE KEY` header and `(Proxy-)Authorization: Bearer|Basic|Token|Digest`, with left boundaries on token prefixes; tests pin `HOME`/`SESSION_DIR`/`STATE_DB` and CI runs pytest under a runner-temp `HOME` — see review log, 2026-12-13 | ✅ |
 | — (#220) | **Hermes home resolution shared by session mining and the LM provider** | Session mining and the provider each decide where the Hermes home is, and they disagree: the provider takes a `hermes_home` parameter defaulting to `~/.hermes`, the importer hardcodes `~/.hermes`, and neither follows `HERMES_HOME` or Hermes's active profile. One resolver keeps them from drifting (and keeps tests isolatable). | `evolution/core/external_importers.py` (`HermesSessionImporter.SESSION_DIR` / `STATE_DB`, `_load_skill_text` default `skills_dir`), `evolution/core/hermes_provider.py` (`resolve_default_lm`, `hermes_home` default) | **REBUILD** | open |
 
 ## Optional / low-value (parked)
@@ -1243,7 +1256,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
   #85 (Claude subscription) looked genuinely new but is **SKIP** — re-exposing subscription
   OAuth is ToS-prohibited and server-side-blocked (see review log, 2026-06-28).
 - **Session-importer reconstructions** (#40, #143, #178, #179): the canonical fix is ours —
-  `iter_hermes_sessions` reads `state.db` read-only with a JSON fallback, mines all sessions
+  `iter_hermes_sessions` reads `state.db` read-only and falls back to the JSON files only when `state.db` is absent, mines all sessions
   regardless of `sessions.source`, and strips the model-switch note. Later PRs re-propose it;
   their only extras are cross-platform DB discovery. #179's test-isolation premise does not hold
   here (autouse fixtures already neutralize `STATE_DB`) — see review log, 2026-08-31.

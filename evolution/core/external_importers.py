@@ -9,7 +9,7 @@ already use.
 Supported sources:
   - Claude Code (~/.claude/history.jsonl) — user inputs only
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
-  - Hermes Agent (~/.hermes/sessions/*.json) — user + assistant + tool context
+  - Hermes Agent (~/.hermes/state.db, or legacy sessions/*.json when absent) — user + assistant turns
 
 Usage as standalone CLI:
     python -m evolution.core.external_importers \\
@@ -401,14 +401,14 @@ def _parse_copilot_events(
 
 
 class HermesSessionImporter:
-    """Import conversations from Hermes Agent session files.
+    """Import conversations from Hermes Agent sessions.
 
-    Hermes stores session transcripts as JSON files in ~/.hermes/sessions/.
-    Each file contains an OpenAI-format message list with user, assistant,
-    and tool messages — providing richer signal than Claude Code (user-only)
-    or Copilot (user+assistant without tool context).
+    Hermes persists sessions in the SQLite ``~/.hermes/state.db``; older installs
+    wrote OpenAI-format JSON files to ``~/.hermes/sessions/``, read only when
+    ``state.db`` is absent. Sessions carry user and assistant turns, with assistant
+    ``tool_calls`` preserved for the tool-path miner.
 
-    This mines user messages paired with the assistant's final response,
+    This mines user messages paired with the assistant's first non-empty reply,
     giving the LLM judge both the task and how it was actually handled.
     """
 
@@ -417,7 +417,7 @@ class HermesSessionImporter:
 
     @staticmethod
     def extract_messages(limit: int = 0) -> list[dict]:
-        """Read user/assistant pairs from Hermes session files.
+        """Read user/assistant pairs from Hermes sessions.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
@@ -476,6 +476,7 @@ def _strip_model_switch_note(content: str) -> str:
 
 HermesDbStatus = Literal["absent", "unreadable", "empty", "ok"]
 
+# Bounded so a db held by a running hermes fails as "unreadable" instead of hanging the miner.
 _STATE_DB_BUSY_TIMEOUT_S = 5.0
 
 
@@ -484,18 +485,28 @@ def _read_hermes_state_db(
 ) -> tuple[HermesDbStatus, list[tuple[str, list[dict]]], Optional[BaseException]]:
     """Read ``(session_id, messages)`` for every session in a Hermes ``state.db``.
 
-    ``state.db`` is the canonical store — modern ``hermes`` persists sessions here,
-    not to ``sessions/*.json``. Mines ALL sessions: it never reads or filters
-    ``sessions.source`` (that column records launch origin, not relevance; filtering
-    it would starve mining). Each message is ``{"role", "content", "tool_calls"}``
-    with ``tool_calls`` decoded to a list (``None`` if absent, malformed or not a list) — the same
-    shape the JSON path yields, so both the skill and tool consumers are unchanged.
-    Read-only. The returned status is ``absent`` (no such path entry), ``unreadable``
-    (present but not a regular file, or any stat/open/SQLite error), ``empty`` (every
-    query succeeded but no session had a user/assistant turn) or ``ok``. The third
-    element is the error behind ``unreadable`` (``None`` otherwise); a path that exists
-    but is not a regular file reports ``OSError("not a regular file")``.
+    ``state.db`` is the canonical store; older installs wrote ``sessions/*.json``. Mines
+    ALL sessions: it never reads or filters ``sessions.source`` (that column records
+    launch origin, not relevance; filtering it would starve mining). Each message is
+    ``{"role", "content", "tool_calls"}`` with ``tool_calls`` decoded to a list (``None``
+    if absent, malformed or not a list), the same shape the JSON path yields. Rows whose
+    ``content`` is not text are skipped. Opened read-only. Dangling symlinks and
+    non-regular files count as ``unreadable``; only a missing path or parent is
+    ``absent``.
+
+    Returns:
+        ``(status, sessions, error)``. ``status`` is one of:
+
+        - ``absent``: no such path, or its parent is missing or not a directory.
+        - ``unreadable``: present, but not a regular file or any stat/open/SQLite error.
+        - ``empty``: every query succeeded but no session had a user/assistant turn.
+        - ``ok``: at least one session was read.
+
+        ``error`` is the exception behind ``unreadable`` (``None`` otherwise); a path that
+        exists but is not a regular file reports ``OSError("not a regular file")``.
     """
+    # Classify the path before opening it: a FIFO would block sqlite3, and a dangling
+    # symlink is present-but-unusable, not absent.
     try:
         db_path.lstat()
     except (FileNotFoundError, NotADirectoryError):
@@ -509,6 +520,7 @@ def _read_hermes_state_db(
     if not stat.S_ISREG(st.st_mode):
         return "unreadable", [], OSError("not a regular file")
     try:
+        # as_uri() percent-encodes the path; an interpolated f-string would misparse "?" or "#".
         conn = sqlite3.connect(
             db_path.absolute().as_uri() + "?mode=ro",
             uri=True,
@@ -581,14 +593,13 @@ def _unusable_db_suffix(status: HermesDbStatus, exc: Optional[BaseException]) ->
 def iter_hermes_sessions():
     """Yield ``(session_id, messages)`` for each Hermes session.
 
-    Reads the canonical SQLite ``state.db``. Legacy ``~/.hermes/sessions/*.json``
-    files (newest-first by mtime) are read only when ``state.db`` is absent; a
-    present but unreadable or empty ``state.db`` yields nothing and logs one
-    warning, since stale legacy files would silently stand in for the real
-    history. The yielded
-    ``messages`` is a list of ``{"role", "content", "tool_calls"}`` dicts —
-    callers do their own pair / tool-call extraction. User turns have any
-    leading Hermes model-switch note removed on both paths.
+    Reads the canonical SQLite ``state.db``. Legacy ``~/.hermes/sessions/*.json`` files
+    (newest-first by mtime) are read only when ``state.db`` is absent. A present but
+    unreadable or empty ``state.db`` yields nothing and logs one warning per call, naming
+    the cause, since stale legacy files would silently stand in for the real history.
+    The yielded ``messages`` is a list of ``{"role", "content", "tool_calls"}`` dicts;
+    callers do their own pair / tool-call extraction. User turns have any leading Hermes
+    model-switch note removed on both paths.
 
     Shared by ``HermesSessionImporter`` (skill-path) and
     ``evolution.tools.session_mining`` (tool-path).

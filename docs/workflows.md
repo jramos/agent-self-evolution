@@ -283,7 +283,7 @@ sequenceDiagram
     Cop->>FS: read ~/.copilot/session-state/*/events.jsonl
     Cop-->>Build: list of (user, assistant) pairs
     Build->>H: extract_messages()
-    H->>FS: read ~/.hermes/sessions/*.json
+    H->>FS: read ~/.hermes/state.db (legacy sessions/*.json only if absent)
     H-->>Build: list of (user, assistant) pairs
 
     Build->>Filter: filter_and_score(all_messages, skill_name, skill_text)
