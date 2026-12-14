@@ -1576,7 +1576,7 @@ def evolve(
             if use_cl_primary:
                 append_cl_decision_fields(
                     decision_payload,
-                    cached_baseline_cl_per_example=cached_baseline_cl_per_example,
+                    baseline_cl_per_example=cached_baseline_cl_per_example,
                     evolved_cl_per_example=evolved_cl_per_example,
                     avg_baseline=avg_baseline,
                     avg_evolved=avg_evolved,

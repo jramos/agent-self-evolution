@@ -395,6 +395,110 @@ class TestSaturationPreflightWithClosedLoop:
         second_arg = cache.force_run.call_args_list[1].args[0]
         assert "baseline desc" in second_arg and "bin/check" in second_arg
 
+    def test_floor_records_its_paired_baseline(self):
+        from evolution.validation.report import (
+            PhaseResult, TaskResult, ValidationReport, WinLoss,
+        )
+
+        def _task(task_id, passed, abstained=False):
+            return TaskResult(
+                task_id=task_id, passed=passed, abstained=abstained,
+                tool_calls_seq=[], duration_seconds=0.0,
+            )
+
+        def _report(baseline_tasks, evolved_tasks):
+            def _phase(tasks):
+                return PhaseResult(
+                    pass_rate=0.0, n_passed=0, n_failed=0, n_abstained=0, tasks=tasks,
+                )
+            return ValidationReport(
+                schema_version="1", tool="t", task_suite_path="suite.jsonl",
+                task_suite_sha256="x" * 64,
+                baseline=_phase(baseline_tasks), evolved=_phase(evolved_tasks),
+                delta=WinLoss(n_wins=0, n_losses=0, n_ties=2, pass_rate_change=0.0),
+                decision="pass", decision_reasons=[],
+            )
+
+        reports = {
+            "baseline desc": _report(
+                [_task("t1", False), _task("t2", False)],
+                [_task("t1", False), _task("t2", False)],
+            ),
+            "baseline desc\n\nUse bin/check.": _report(
+                [_task("t1", True), _task("t2", False, abstained=True)],
+                [_task("t1", True), _task("t2", True)],
+            ),
+        }
+        cache = MagicMock()
+        cache.force_run.side_effect = lambda text: reports[text]
+        with patch(
+            "evolution.core.saturation_check._score_baseline_on_holdout",
+            return_value=(0.80, [1.0] * 5),
+        ):
+            report = saturation_preflight(
+                baseline_module=MagicMock(),
+                holdout_examples=[MagicMock() for _ in range(5)],
+                metric=MagicMock(), lm=MagicMock(),
+                closed_loop_cache=cache,
+                baseline_artifact_text="baseline desc",
+                floor_text="Use bin/check.",
+            )
+        assert report.floor_per_example == [1.0, 1.0]
+        assert report.floor_baseline_per_example == [1.0, 0.0]
+        assert report.floor_baseline_abstained == ["t2"]
+
+    def test_floor_arms_with_different_tasks_raise(self):
+        from evolution.validation.report import (
+            PhaseResult, TaskResult, ValidationReport, WinLoss,
+        )
+
+        def _phase(ids):
+            return PhaseResult(
+                pass_rate=0.0, n_passed=0, n_failed=0, n_abstained=0,
+                tasks=[
+                    TaskResult(
+                        task_id=i, passed=True, abstained=False,
+                        tool_calls_seq=[], duration_seconds=0.0,
+                    )
+                    for i in ids
+                ],
+            )
+
+        def _report(baseline_ids, evolved_ids):
+            return ValidationReport(
+                schema_version="1", tool="t", task_suite_path="suite.jsonl",
+                task_suite_sha256="x" * 64,
+                baseline=_phase(baseline_ids), evolved=_phase(evolved_ids),
+                delta=WinLoss(n_wins=0, n_losses=0, n_ties=2, pass_rate_change=0.0),
+                decision="pass", decision_reasons=[],
+            )
+
+        reports = {
+            "baseline desc": _report(["t1", "t2"], ["t1", "t2"]),
+            "baseline desc\n\nUse bin/check.": _report(["t1", "t2"], ["t2", "t1"]),
+        }
+        cache = MagicMock()
+        cache.force_run.side_effect = lambda text: reports[text]
+        with patch(
+            "evolution.core.saturation_check._score_baseline_on_holdout",
+            return_value=(0.80, [1.0] * 5),
+        ), pytest.raises(ValueError, match="floor report arms list different tasks"):
+            saturation_preflight(
+                baseline_module=MagicMock(),
+                holdout_examples=[MagicMock() for _ in range(5)],
+                metric=MagicMock(), lm=MagicMock(),
+                closed_loop_cache=cache,
+                baseline_artifact_text="baseline desc",
+                floor_text="Use bin/check.",
+            )
+
+    def test_no_floor_baseline_without_floor_text(self):
+        cache = MagicMock()
+        cache.force_run.return_value = self._make_validation_report(n_pass=3, n_fail=4)
+        report = self._preflight(cache)
+        assert report.floor_baseline_per_example is None
+        assert report.floor_baseline_abstained is None
+
     def test_no_floor_score_without_floor_text(self):
         cache = MagicMock()
         cache.force_run.return_value = self._make_validation_report(n_pass=3, n_fail=4)

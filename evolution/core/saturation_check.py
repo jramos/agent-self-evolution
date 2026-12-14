@@ -59,6 +59,10 @@ class SaturationReport:
     # abstained one is scored on its remaining reps, so this list is the only
     # record of the missing verdicts.
     closed_loop_abstained: Optional[list[str]] = None
+    # The baseline arm of the floor's own draw: the floor is judged against it,
+    # not against closed_loop_per_example, which is a separate draw.
+    floor_baseline_per_example: Optional[list[float]] = None
+    floor_baseline_abstained: Optional[list[str]] = None
 
 
 def _classify_band(
@@ -204,6 +208,8 @@ def saturation_preflight(
     floor_mean: Optional[float] = None
     floor_n: Optional[int] = None
     floor_per_example: Optional[list[float]] = None
+    floor_baseline_per_example: Optional[list[float]] = None
+    floor_baseline_abstained: Optional[list[str]] = None
     if floor_text and closed_loop_cache is not None:
         if baseline_artifact_text is None:
             raise ValueError(
@@ -212,9 +218,17 @@ def saturation_preflight(
         floor_report = closed_loop_cache.force_run(
             baseline_artifact_text + "\n\n" + floor_text
         )
+        if [t.task_id for t in floor_report.baseline.tasks] != [
+            t.task_id for t in floor_report.evolved.tasks
+        ]:
+            raise ValueError("floor report arms list different tasks")
         floor_per_example = [1.0 if t.passed else 0.0 for t in floor_report.evolved.tasks]
         floor_n = len(floor_per_example)
         floor_mean = sum(floor_per_example) / len(floor_per_example) if floor_per_example else 0.0
+        floor_baseline_per_example = [
+            1.0 if t.passed else 0.0 for t in floor_report.baseline.tasks
+        ]
+        floor_baseline_abstained = list(abstained_task_reps(floor_report.baseline.tasks))
 
     band, suggestions = _classify_band(
         holdout_score=holdout_mean,
@@ -246,6 +260,8 @@ def saturation_preflight(
         floor_per_example=floor_per_example,
         holdout_details=holdout_details,
         closed_loop_abstained=closed_loop_abstained,
+        floor_baseline_per_example=floor_baseline_per_example,
+        floor_baseline_abstained=floor_baseline_abstained,
     )
 
 

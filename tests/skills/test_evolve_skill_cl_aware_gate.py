@@ -94,29 +94,33 @@ def _fake_validation_report(
     baseline_pass: list[bool],
     evolved_pass: list[bool],
     evolved_abstain: Optional[list[bool]] = None,
+    baseline_abstain: Optional[list[bool]] = None,
 ) -> ValidationReport:
     """Build a ValidationReport with the given per-task verdicts.
 
-    Mirrors what ClosedLoopFeedbackCache.force_run returns; ``evolved``
-    is the only phase the deploy-gate branch actually reads (it pulls
-    baseline pass-counts from the cached preflight data). Skill-side
-    suites score via test_command rather than tool_calls_seq, so we
-    leave tool_calls_seq empty.
+    Mirrors what ClosedLoopFeedbackCache.force_run returns; the deploy
+    gate reads both phases (the verdict pairs the evolved arm with the
+    baseline arm of the same draw). Skill-side suites score via
+    test_command rather than tool_calls_seq, so we leave tool_calls_seq
+    empty.
     """
     n = len(baseline_pass)
     evolved_abstain = evolved_abstain or [False] * n
+    baseline_abstain = baseline_abstain or [False] * n
     assert len(evolved_pass) == n
     assert len(evolved_abstain) == n
+    assert len(baseline_abstain) == n
 
     baseline_tasks = [
         TaskResult(
             task_id=f"task_{i}",
             passed=p,
-            abstained=False,
+            abstained=a,
             tool_calls_seq=[],
             duration_seconds=0.1,
+            error="runner timeout" if a else None,
         )
-        for i, p in enumerate(baseline_pass)
+        for i, (p, a) in enumerate(zip(baseline_pass, baseline_abstain))
     ]
     evolved_tasks = [
         TaskResult(
@@ -1138,3 +1142,116 @@ def test_summary_panel_uses_synthetic_delta_when_not_cl_primary(
     )
     assert "CL gained" not in out
     assert "CL gain" not in out
+
+
+# ---------------------------------------------------------------------------
+# The verdict pairs the evolved arm with the baseline arm of its own draw
+# ---------------------------------------------------------------------------
+
+
+def test_verdict_uses_the_gate_reports_own_baseline(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """An unlucky pre-flight draw (0/7) must not make a null candidate look
+    like a +5 win when the gate draw's own baseline arm scored the same."""
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+    fake_cache.is_cached.return_value = True
+    fake_cache.force_run.return_value = _fake_validation_report(
+        baseline_pass=[True] * 5 + [False] * 2,
+        evolved_pass=[True] * 5 + [False] * 2,
+    )
+    sat_report = dataclasses.replace(
+        _weak_signal_report(), closed_loop_per_example=[0.0] * 7,
+    )
+
+    with _patch_stack(sat_report=sat_report, fake_cache=fake_cache):
+        _run_evolve(skill_dir=skill_dir)
+
+    payload = _latest_gate_decision(tmp_path)
+    assert payload["decision"] == "reject"
+    assert payload["cl_tasks_gained"] == 0
+    assert payload["baseline_cl_pairing"] == "gate_paired"
+    assert payload["preflight_baseline_closed_loop_per_example"] == [0.0] * 7
+    assert payload["baseline_closed_loop_per_example"] == [1.0] * 5 + [0.0] * 2
+    assert payload["evolved_cl_draw_provenance"] == "cache_hit_of_search_draw"
+
+
+def test_gate_draw_baseline_abstention_aborts_after_the_draw(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+    fake_cache.force_run.return_value = _fake_validation_report(
+        baseline_pass=[True] * 5 + [False] * 2,
+        evolved_pass=[True] * 7,
+        baseline_abstain=[False] * 5 + [True, False],
+    )
+
+    with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache):
+        _run_evolve(skill_dir=skill_dir)
+
+    payload = _latest_gate_decision(tmp_path)
+    assert (payload["decision"], payload["reason"]) == ("aborted", "cl_eval_incomplete")
+    assert payload["stage"] == "gate"
+    assert payload["baseline_closed_loop_errored_tasks"] == ["task_5"]
+    assert payload["baseline_errored_draw"] == "gate"
+    assert payload["evolved_closed_loop_errored_tasks"] == []
+    assert payload["baseline_closed_loop_per_example"] == [1.0] * 5 + [0.0] * 2
+    fake_cache.force_run.assert_called_once()
+
+
+def test_evolved_only_abstention_records_no_baseline_draw(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+    fake_cache.force_run.return_value = _fake_validation_report(
+        baseline_pass=[True] * 5 + [False] * 2,
+        evolved_pass=[True] * 7,
+        evolved_abstain=[False, True] + [False] * 5,
+    )
+
+    with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache):
+        _run_evolve(skill_dir=skill_dir)
+
+    payload = _latest_gate_decision(tmp_path)
+    assert payload["reason"] == "cl_eval_incomplete"
+    assert payload["baseline_closed_loop_errored_tasks"] == []
+    assert "baseline_errored_draw" not in payload
+
+
+def test_preflight_baseline_abstention_still_aborts_before_the_draw(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+
+    with _patch_stack(
+        sat_report=_abstaining_baseline_report(ids=("task_0",)), fake_cache=fake_cache,
+    ):
+        _run_evolve(skill_dir=skill_dir)
+
+    payload = _latest_gate_decision(tmp_path)
+    assert payload["reason"] == "cl_eval_incomplete"
+    assert payload["stage"] == "preflight"
+    assert payload["baseline_closed_loop_errored_tasks"] == ["task_0"]
+    assert payload["baseline_errored_draw"] == "preflight"
+    fake_cache.force_run.assert_not_called()
+
+
+def test_misaligned_arms_raise(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(tmp_path)
+    report = _fake_validation_report(
+        baseline_pass=[True] * 5 + [False] * 2,
+        evolved_pass=[True] * 7,
+    )
+    report.baseline.tasks.reverse()
+    fake_cache = MagicMock()
+    fake_cache.force_run.return_value = report
+
+    with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache):
+        with pytest.raises(ValueError, match="different tasks"):
+            _run_evolve(skill_dir=skill_dir)

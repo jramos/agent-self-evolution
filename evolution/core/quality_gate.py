@@ -202,10 +202,13 @@ def resolve_floor_fallback(
     return "reject"
 
 
+CL_BASELINE_PAIRINGS: tuple[str, ...] = ("gate_paired", "preflight_unpaired")
+
+
 def append_cl_decision_fields(
     decision_payload: dict,
     *,
-    cached_baseline_cl_per_example: list[float],
+    baseline_cl_per_example: list[float],
     evolved_cl_per_example: list[float],
     avg_baseline: float,
     avg_evolved: float,
@@ -217,6 +220,7 @@ def append_cl_decision_fields(
     noise_floor_passes: float = 0.0,
     evolved_cl_draw_provenance: str = "unknown",
     baseline_cl_pairing: str = "preflight_unpaired",
+    preflight_baseline_cl_per_example: Optional[list[float]] = None,
 ) -> None:
     """Append the closed-loop deploy-gate decision fields to ``decision_payload``.
 
@@ -226,17 +230,25 @@ def append_cl_decision_fields(
 
     ``evolved_cl_draw_provenance`` / ``baseline_cl_pairing`` record HOW the two
     arms of the verdict were drawn, so the archive is self-disclosing about a
-    known bias: today the evolved arm is ``cache_hit_of_search_draw`` (the draw
-    that *selected* the winner — winner's curse) and the baseline arm is
-    ``preflight_unpaired`` (a separate, stale draw, not paired with the evolved
-    one). Recording these is the prerequisite for ever calibrating whether a
-    fresh paired draw is worth its cost; it does not change any verdict.
+    known bias: an evolved arm that is ``cache_hit_of_search_draw`` is the draw
+    that *selected* the winner (winner's curse), and a baseline arm that is
+    ``preflight_unpaired`` is a separate draw, not paired with the evolved one.
+    A ``gate_paired`` baseline comes from the same validation report as the
+    evolved arm.
+
+    ``preflight_baseline_cl_per_example``, when given, records the pre-flight's
+    baseline vector beside a paired one, for contrast only.
     """
-    decision_payload["baseline_closed_loop_per_example"] = cached_baseline_cl_per_example
+    if baseline_cl_pairing not in CL_BASELINE_PAIRINGS:
+        raise ValueError(
+            f"baseline_cl_pairing must be one of {CL_BASELINE_PAIRINGS} "
+            f"(got {baseline_cl_pairing!r})"
+        )
+    decision_payload["baseline_closed_loop_per_example"] = baseline_cl_per_example
     decision_payload["evolved_closed_loop_per_example"] = evolved_cl_per_example
     decision_payload["evolved_closed_loop_errored_tasks"] = []
     decision_payload["cl_tasks_gained"] = (
-        int(sum(evolved_cl_per_example)) - int(sum(cached_baseline_cl_per_example))
+        int(sum(evolved_cl_per_example)) - int(sum(baseline_cl_per_example))
     )
     decision_payload["cl_required_gain"] = _cl_required_gain(
         growth_pct, noise_floor_passes=noise_floor_passes
@@ -257,6 +269,10 @@ def append_cl_decision_fields(
     decision_payload["validator_agent_model"] = closed_loop_agent_model
     decision_payload["evolved_cl_draw_provenance"] = evolved_cl_draw_provenance
     decision_payload["baseline_cl_pairing"] = baseline_cl_pairing
+    if preflight_baseline_cl_per_example is not None:
+        decision_payload["preflight_baseline_closed_loop_per_example"] = (
+            preflight_baseline_cl_per_example
+        )
 
 
 # `default` is calibrated against the obsidian deploy (+24.2% growth,

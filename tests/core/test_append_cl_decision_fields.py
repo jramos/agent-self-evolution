@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 from evolution.core.quality_gate import (
     CL_PRIMARY_GROWTH_FREE_THRESHOLD,
     CL_PRIMARY_GROWTH_SLOPE,
@@ -14,7 +16,7 @@ from evolution.core.quality_gate import (
 
 def _call(payload: dict, **overrides) -> None:
     kwargs = dict(
-        cached_baseline_cl_per_example=[1.0, 0.0, 1.0],
+        baseline_cl_per_example=[1.0, 0.0, 1.0],
         evolved_cl_per_example=[1.0, 1.0, 1.0],
         avg_baseline=0.60,
         avg_evolved=0.65,
@@ -74,6 +76,29 @@ class TestAppendClDecisionFields:
         fresh_payload: dict = {}
         _call(fresh_payload, evolved_cl_draw_provenance="fresh_gate_draw")
         assert fresh_payload["evolved_cl_draw_provenance"] == "fresh_gate_draw"
+
+    def test_preflight_baseline_recorded_for_contrast(self):
+        payload: dict = {}
+        _call(payload, preflight_baseline_cl_per_example=[0.0, 0.0, 0.0])
+        assert payload["preflight_baseline_closed_loop_per_example"] == [0.0, 0.0, 0.0]
+        assert payload["baseline_closed_loop_per_example"] == [1.0, 0.0, 1.0]
+        assert payload["cl_tasks_gained"] == 3 - 2
+
+        omitted: dict = {}
+        _call(omitted)
+        assert "preflight_baseline_closed_loop_per_example" not in omitted
+
+    @pytest.mark.parametrize("pairing", ["gate_paired", "preflight_unpaired"])
+    def test_known_baseline_pairings_accepted(self, pairing):
+        payload: dict = {}
+        _call(payload, baseline_cl_pairing=pairing)
+        assert payload["baseline_cl_pairing"] == pairing
+
+    def test_unknown_baseline_pairing_raises(self):
+        payload: dict = {}
+        with pytest.raises(ValueError, match="baseline_cl_pairing"):
+            _call(payload, baseline_cl_pairing="gate-paired")
+        assert payload == {}
 
     def test_errored_tasks_is_empty_list(self):
         payload: dict = {}

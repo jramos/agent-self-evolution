@@ -192,7 +192,7 @@ class TestNoiseAwareClPrimaryGate:
         payload: dict = {}
         append_cl_decision_fields(
             payload,
-            cached_baseline_cl_per_example=[1.0, 0.0, 0.0],
+            baseline_cl_per_example=[1.0, 0.0, 0.0],
             evolved_cl_per_example=[1.0, 1.0, 0.0],
             avg_baseline=0.97, avg_evolved=0.97, growth_pct=0.20,
             cl_eval_cost_usd=0.0, preflight_holdout_score=None,
@@ -205,7 +205,7 @@ class TestNoiseAwareClPrimaryGate:
         # Default (no noise) records the flag off.
         p2: dict = {}
         append_cl_decision_fields(
-            p2, cached_baseline_cl_per_example=[1.0], evolved_cl_per_example=[1.0],
+            p2, baseline_cl_per_example=[1.0], evolved_cl_per_example=[1.0],
             avg_baseline=0.97, avg_evolved=0.97, growth_pct=0.20,
             cl_eval_cost_usd=0.0, preflight_holdout_score=None,
             preflight_cl_score=None, closed_loop_agent_model="haiku",

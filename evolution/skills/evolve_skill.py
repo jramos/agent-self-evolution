@@ -614,6 +614,20 @@ def _should_use_cl_primary(
     )
 
 
+def _paired_cl_vectors(report: Any) -> tuple[list[float], list[float]]:
+    """(baseline, evolved) pass vectors from the two arms of one validation report.
+
+    Raises ``ValueError`` when the arms list different task ids, so a gain is
+    never computed over misaligned tasks.
+    """
+    if [t.task_id for t in report.baseline.tasks] != [t.task_id for t in report.evolved.tasks]:
+        raise ValueError("gate report arms list different tasks")
+    return (
+        [1.0 if t.passed else 0.0 for t in report.baseline.tasks],
+        [1.0 if t.passed else 0.0 for t in report.evolved.tasks],
+    )
+
+
 def _build_closed_loop_validator_skill(
     *,
     skill_name: str,
@@ -1300,7 +1314,10 @@ def evolve(
                 if sat_report.closed_loop_abstained:
                     write_cl_baseline_incomplete_abort(
                         sat_report, output_dir=output_dir, run_inputs=_build_run_inputs(),
-                        extra_fields={"dataset": _dataset_payload(dataset)},
+                        extra_fields={
+                            "dataset": _dataset_payload(dataset),
+                            "baseline_errored_draw": "preflight",
+                        },
                     )
                     record_saturation_telemetry(
                         output_dir, sat_report, artifact=skill_name,
@@ -1618,7 +1635,13 @@ def evolve(
 
             evolved_cl_report = None
             evolved_cl_per_example: Optional[list[float]] = None
+            # The baseline arm of the same report as the evolved arm; the
+            # pre-flight vector (cached_baseline_cl_per_example) is a separate
+            # draw and only routes the band.
+            gate_baseline_cl_per_example: Optional[list[float]] = None
             evolved_cl_errored_task_ids: list[str] = []
+            gate_baseline_errored: list[str] = []
+            floor_skipped_reason: Optional[str] = None
             evolved_cl_was_cached: bool = False
             cl_eval_cost_before: float = 0.0
             cl_eval_cost_usd: Optional[float] = None
@@ -1672,6 +1695,9 @@ def evolve(
                     return
                 cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
 
+                gate_baseline_cl_per_example, evolved_cl_per_example = _paired_cl_vectors(
+                    evolved_cl_report
+                )
                 # Any abstained rep leaves a task incomplete, even when its
                 # scored reps passed: a runner flake is not a quality verdict,
                 # and the missing rep could have gone either way. Hard-fail
@@ -1679,14 +1705,19 @@ def evolve(
                 evolved_cl_errored_task_ids = list(
                     abstained_task_reps(evolved_cl_report.evolved.tasks)
                 )
-                evolved_cl_per_example = [
-                    1.0 if t.passed else 0.0 for t in evolved_cl_report.evolved.tasks
-                ]
-                if evolved_cl_errored_task_ids:
-                    console.print(
-                        f"[red]✗ {len(evolved_cl_errored_task_ids)} evolved CL task(s) errored "
-                        f"({', '.join(evolved_cl_errored_task_ids)}) — writing aborted decision[/red]"
-                    )
+                gate_baseline_errored = list(
+                    abstained_task_reps(evolved_cl_report.baseline.tasks)
+                )
+                if evolved_cl_errored_task_ids or gate_baseline_errored:
+                    for _arm, _ids in (
+                        ("evolved", evolved_cl_errored_task_ids),
+                        ("baseline", gate_baseline_errored),
+                    ):
+                        if _ids:
+                            console.print(
+                                f"[red]✗ {len(_ids)} {_arm} CL task(s) errored "
+                                f"({', '.join(_ids)}) — writing aborted decision[/red]"
+                            )
                     failed_path = output_dir / "evolved_FAILED.md"
                     failed_path.write_text(evolved_full)
                     console.print(f"  Saved failed variant to {failed_path}")
@@ -1697,9 +1728,10 @@ def evolve(
                         "decision_signal": "closed_loop",
                         "stage": "gate",
                         "evolved_closed_loop_errored_tasks": evolved_cl_errored_task_ids,
-                        "baseline_closed_loop_errored_tasks": [],
+                        "baseline_closed_loop_errored_tasks": gate_baseline_errored,
+                        **({"baseline_errored_draw": "gate"} if gate_baseline_errored else {}),
                         "evolved_closed_loop_per_example": evolved_cl_per_example,
-                        "baseline_closed_loop_per_example": cached_baseline_cl_per_example,
+                        "baseline_closed_loop_per_example": gate_baseline_cl_per_example,
                         "evolved_cl_eval_cost_usd": cl_eval_cost_usd,
                         "band_trigger_score": {
                             "holdout": preflight_holdout_score,
@@ -1721,7 +1753,7 @@ def evolve(
                     )
                     return
 
-                baseline_cl_passes = int(sum(cached_baseline_cl_per_example))
+                baseline_cl_passes = int(sum(gate_baseline_cl_per_example))
                 evolved_cl_passes = int(sum(evolved_cl_per_example))
                 cl_constraint = _check_cl_primary_gate(
                     baseline_cl_passes=baseline_cl_passes,
@@ -1745,45 +1777,61 @@ def evolve(
                 )
 
                 # Compiled-floor verdict (same noise-aware rule as evolved,
-                # scored on the same holdout the cache used). The floor is
+                # scored on the same holdout the cache used), against the
+                # baseline arm of the floor's own draw. The floor is
                 # zero-LM, so its synthetic mean == baseline's (synth Δ = 0).
                 # A floor deploy must also clear the static + char-ceiling
                 # checks evolved gets, so an oversized/malformed floor can't ship.
                 if floor_text and sat_report is not None and sat_report.floor_per_example:
-                    floor_full = reassemble_skill(
-                        skill["frontmatter"], skill["body"] + "\n\n" + floor_text
-                    )
-                    floor_cl_passes = int(sum(sat_report.floor_per_example))
-                    floor_growth_pct = (len(floor_full) - baseline_chars) / max(1, baseline_chars)
-                    _floor_cl = _check_cl_primary_gate(
-                        baseline_cl_passes=baseline_cl_passes,
-                        evolved_cl_passes=floor_cl_passes,
-                        baseline_synth_mean=avg_baseline,
-                        evolved_synth_mean=avg_baseline,
-                        growth_pct=floor_growth_pct,
-                        noise_floor_passes=cl_noise_floor_passes,
-                    )
-                    _floor_static = validator.validate_candidate_static(floor_full, "skill", baseline=skill["raw"])
-                    _floor_ceiling = validator._check_absolute_chars(floor_full, baseline_chars)
-                    _floor_static_failures = [c for c in _floor_static if not c.passed]
-                    _floor_ok = (
-                        _floor_cl.passed
-                        and not _floor_static_failures
-                        and _floor_ceiling.passed
-                    )
-                    # Surface the specific failing check so a rejected floor is
-                    # debuggable, not a generic "static/ceiling" string.
-                    if _floor_ok:
-                        _floor_msg = "floor cleared CL + static + ceiling"
-                    elif not _floor_cl.passed:
-                        _floor_msg = _floor_cl.message
-                    elif _floor_static_failures:
-                        _floor_msg = "; ".join(c.message for c in _floor_static_failures)
+                    if sat_report.floor_baseline_per_example is None:
+                        floor_skipped_reason = "no_paired_baseline"
+                    elif sat_report.floor_baseline_abstained:
+                        floor_skipped_reason = "baseline_abstained"
                     else:
-                        _floor_msg = _floor_ceiling.message
-                    floor_gate = ConstraintResult(
-                        passed=_floor_ok, constraint_name="floor_gate", message=_floor_msg,
-                    )
+                        floor_full = reassemble_skill(
+                            skill["frontmatter"], skill["body"] + "\n\n" + floor_text
+                        )
+                        floor_cl_passes = int(sum(sat_report.floor_per_example))
+                        floor_growth_pct = (len(floor_full) - baseline_chars) / max(1, baseline_chars)
+                        _floor_cl = _check_cl_primary_gate(
+                            baseline_cl_passes=int(sum(sat_report.floor_baseline_per_example)),
+                            evolved_cl_passes=floor_cl_passes,
+                            baseline_synth_mean=avg_baseline,
+                            evolved_synth_mean=avg_baseline,
+                            growth_pct=floor_growth_pct,
+                            noise_floor_passes=cl_noise_floor_passes,
+                        )
+                        _floor_static = validator.validate_candidate_static(floor_full, "skill", baseline=skill["raw"])
+                        _floor_ceiling = validator._check_absolute_chars(floor_full, baseline_chars)
+                        _floor_static_failures = [c for c in _floor_static if not c.passed]
+                        _floor_ok = (
+                            _floor_cl.passed
+                            and not _floor_static_failures
+                            and _floor_ceiling.passed
+                        )
+                        # Surface the specific failing check so a rejected floor is
+                        # debuggable, not a generic "static/ceiling" string.
+                        if _floor_ok:
+                            _floor_msg = "floor cleared CL + static + ceiling"
+                        elif not _floor_cl.passed:
+                            _floor_msg = _floor_cl.message
+                        elif _floor_static_failures:
+                            _floor_msg = "; ".join(c.message for c in _floor_static_failures)
+                        else:
+                            _floor_msg = _floor_ceiling.message
+                        floor_gate = ConstraintResult(
+                            passed=_floor_ok, constraint_name="floor_gate", message=_floor_msg,
+                        )
+                    if floor_skipped_reason is not None:
+                        _abstained = (
+                            f" ({', '.join(sat_report.floor_baseline_abstained)})"
+                            if floor_skipped_reason == "baseline_abstained"
+                            else ""
+                        )
+                        console.print(
+                            f"  [yellow]floor fallback skipped: {floor_skipped_reason}"
+                            f"{_abstained}[/yellow]"
+                        )
 
             if evaluate_band_on_holdout and knee_pick is not None:
                 console.print(
@@ -2122,7 +2170,7 @@ def evolve(
                     "deployed_chars": len(deployed_full),
                     "floor_growth_pct": (len(deployed_full) - baseline_chars)
                     / max(1, baseline_chars),
-                    "baseline_cl_passes": int(sum(cached_baseline_cl_per_example)),
+                    "baseline_cl_passes": int(sum(sat_report.floor_baseline_per_example)),
                     "floor_cl_passes": int(sum(sat_report.floor_per_example)),
                     "evolved_cl_passes": (
                         int(sum(evolved_cl_per_example))
@@ -2131,9 +2179,17 @@ def evolve(
                 }
 
             if use_cl_primary:
+                if not evolved_cl_was_cached:
+                    evolved_cl_draw_provenance = "fresh_gate_draw"
+                elif cl_holdout_suite is not closed_loop_suite:
+                    # A split suite gives the gate its own cache, which the
+                    # search never filled, so a hit is a pre-flight draw.
+                    evolved_cl_draw_provenance = "cache_hit_of_preflight_draw"
+                else:
+                    evolved_cl_draw_provenance = "cache_hit_of_search_draw"
                 append_cl_decision_fields(
                     decision_payload,
-                    cached_baseline_cl_per_example=cached_baseline_cl_per_example,
+                    baseline_cl_per_example=gate_baseline_cl_per_example,
                     evolved_cl_per_example=evolved_cl_per_example,
                     avg_baseline=avg_baseline,
                     avg_evolved=avg_evolved,
@@ -2143,12 +2199,16 @@ def evolve(
                     preflight_cl_score=preflight_cl_score,
                     closed_loop_agent_model=closed_loop_agent_model,
                     noise_floor_passes=cl_noise_floor_passes,
-                    evolved_cl_draw_provenance=(
-                        "cache_hit_of_search_draw"
-                        if evolved_cl_was_cached
-                        else "fresh_gate_draw"
-                    ),
+                    evolved_cl_draw_provenance=evolved_cl_draw_provenance,
+                    baseline_cl_pairing="gate_paired",
+                    preflight_baseline_cl_per_example=cached_baseline_cl_per_example,
                 )
+                if floor_skipped_reason is not None:
+                    decision_payload["floor_skipped_reason"] = floor_skipped_reason
+                if floor_skipped_reason == "baseline_abstained":
+                    decision_payload["floor_baseline_abstained_tasks"] = list(
+                        sat_report.floor_baseline_abstained
+                    )
 
             if not use_cl_primary and preflight_band is None:
                 # User passed --no-saturation-check; record why CL-primary
@@ -2310,7 +2370,7 @@ def evolve(
                 f"[{row_color}]{improvement:+.3f}[/{row_color}]",
             )
             if use_cl_primary:
-                baseline_cl = int(sum(cached_baseline_cl_per_example))
+                baseline_cl = int(sum(gate_baseline_cl_per_example))
                 evolved_cl = int(sum(evolved_cl_per_example))
                 table.add_row(
                     "Closed-loop (behavioral)",
