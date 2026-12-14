@@ -84,6 +84,7 @@ from evolution.core.quality_gate import (
     text_unchanged,
     write_cost_ceiling_abort,
     write_gate_decision,
+    write_holdout_incomplete_abort,
 )
 from evolution.core.run_inputs import build_run_inputs
 from evolution.core.lineage import LINEAGE_NAME, build_lineage
@@ -100,7 +101,7 @@ from evolution.core.power_report import (
     format_power_line,
     write_power_diagnostics,
 )
-from evolution.core.holdout_eval import score_holdout
+from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete, score_holdout
 from evolution.core.stats import paired_bootstrap
 from evolution.tools.session_mining import (
     HermesToolImporter,
@@ -250,9 +251,11 @@ def _holdout_evaluate_with_metric(
     holdout_examples: list,
     metric,
     lm,
+    *,
+    label: Optional[str] = None,
 ) -> tuple[float, list[float]]:
     """Score `module` on the holdout; returns (mean, per_example) for the bootstrap."""
-    return score_holdout(module, holdout_examples, metric, lm, on_unscored="score_zero")
+    return score_holdout(module, holdout_examples, metric, lm, on_unscored="raise", label=label)
 
 
 def _emit_patch(baseline_text: str, evolved_text: str, path: Path) -> str:
@@ -756,6 +759,21 @@ def evolve(
                 if closed_loop_in_valset:
                     valset = valset + behavioral_examples
 
+            def _build_run_inputs() -> dict[str, Any]:
+                return build_run_inputs(
+                    config=config,
+                    iterations=iterations,
+                    optimizer_model=optimizer_model,
+                    quality_gate_preset=quality_gate,
+                    eval_source=eval_source,
+                    gepa_acceptance=config.gepa_acceptance,
+                    create_pr=create_pr_flag,
+                    fitness_profile=fitness_profile,
+                    enable_confusable_bucket=config.enable_confusable_bucket,
+                    regression_guard=regression_guard if closed_loop_suite_path is not None else None,
+                    regression_guard_reps=regression_guard_reps if regression_guard else None,
+                )
+
             cached_baseline_holdout_per_example: Optional[list[float]] = None
             preflight_band: Optional[str] = None
             cached_baseline_cl_per_example: Optional[list[float]] = None
@@ -768,16 +786,29 @@ def evolve(
                 holdout_examples_for_preflight = _build_examples(
                     dataset.holdout, for_module=True
                 )
-                sat_report = saturation_preflight(
-                    baseline_module=baseline_module,
-                    holdout_examples=holdout_examples_for_preflight,
-                    metric=metric,
-                    lm=lm,
-                    closed_loop_cache=closed_loop_cache,
-                    baseline_artifact_text=baseline_description,
-                    suite_path=closed_loop_suite_path,
-                    on_unscored="score_zero",
-                )
+                try:
+                    sat_report = saturation_preflight(
+                        baseline_module=baseline_module,
+                        holdout_examples=holdout_examples_for_preflight,
+                        metric=metric,
+                        lm=lm,
+                        closed_loop_cache=closed_loop_cache,
+                        baseline_artifact_text=baseline_description,
+                        suite_path=closed_loop_suite_path,
+                    )
+                except HoldoutIncomplete as exc:
+                    write_holdout_incomplete_abort(
+                        exc,
+                        arm="baseline",
+                        output_dir=output_dir,
+                        run_inputs=_build_run_inputs(),
+                        extra_fields={
+                            "dataset": _dataset_payload(dataset, dropped_tools=manifest.dropped_tools, sessiondb_drops=sessiondb_drops),
+                            "artifact_type": "tool_description",
+                            "target_tool": tool_name,
+                        },
+                    )
+                    return {"decision": "aborted", "reason": "holdout_incomplete"}
                 if sat_report.band != "healthy":
                     render_saturation_panel(sat_report, console=console)
                     if not force_saturation_check:
@@ -909,19 +940,7 @@ def evolve(
                 if not c.passed:
                     static_pass = False
 
-            run_inputs = build_run_inputs(
-                config=config,
-                iterations=iterations,
-                optimizer_model=optimizer_model,
-                quality_gate_preset=quality_gate,
-                eval_source=eval_source,
-                gepa_acceptance=config.gepa_acceptance,
-                create_pr=create_pr_flag,
-                fitness_profile=fitness_profile,
-                enable_confusable_bucket=config.enable_confusable_bucket,
-                regression_guard=regression_guard if closed_loop_suite_path is not None else None,
-                regression_guard_reps=regression_guard_reps if regression_guard else None,
-            )
+            run_inputs = _build_run_inputs()
             tool_payload_fields = {
                 "artifact_type": "tool_description",
                 "target_tool": tool_name,
@@ -987,27 +1006,54 @@ def evolve(
             console.print(
                 f"\n[bold]Evaluating on holdout set ({len(dataset.holdout)} examples)[/bold]"
             )
+            baseline_chars = len(baseline_description)
+            evolved_chars = len(evolved_description)
+            growth_pct = (evolved_chars - baseline_chars) / max(1, baseline_chars)
+
             holdout_examples = _build_examples(dataset.holdout, for_module=True)
-            if cached_baseline_holdout_per_example is not None:
-                baseline_per_example = cached_baseline_holdout_per_example
-                avg_baseline = sum(baseline_per_example) / len(baseline_per_example)
-            else:
-                avg_baseline, baseline_per_example = _holdout_evaluate_with_metric(
-                    baseline_module, holdout_examples, metric, lm,
+            try:
+                holdout_arm: HoldoutArm = "baseline"
+                if cached_baseline_holdout_per_example is not None:
+                    baseline_per_example = cached_baseline_holdout_per_example
+                    avg_baseline = sum(baseline_per_example) / len(baseline_per_example)
+                else:
+                    avg_baseline, baseline_per_example = _holdout_evaluate_with_metric(
+                        baseline_module, holdout_examples, metric, lm, label=holdout_arm,
+                    )
+                holdout_arm = "evolved"
+                avg_evolved, evolved_per_example = _holdout_evaluate_with_metric(
+                    optimized_module, holdout_examples, metric, lm, label=holdout_arm,
                 )
-            avg_evolved, evolved_per_example = _holdout_evaluate_with_metric(
-                optimized_module, holdout_examples, metric, lm,
-            )
+            except HoldoutIncomplete as exc:
+                write_holdout_incomplete_abort(
+                    exc,
+                    arm=holdout_arm,
+                    output_dir=output_dir,
+                    run_inputs=_build_run_inputs(),
+                    extra_fields={
+                        "baseline_chars": baseline_chars,
+                        "evolved_chars": evolved_chars,
+                        "growth_pct": growth_pct,
+                        "knee_point": knee_payload,
+                        "dataset": _dataset_payload(dataset, dropped_tools=manifest.dropped_tools, sessiondb_drops=sessiondb_drops),
+                        **tool_payload_fields,
+                    },
+                )
+                failed_path = output_dir / "evolved_FAILED.json"
+                evolved_manifest = manifest.replace_description(tool_name, evolved_description)
+                try:
+                    failed_path.write_text(json.dumps(_manifest_to_dict(evolved_manifest), indent=2) + "\n")
+                except OSError as write_err:
+                    logging.getLogger(__name__).warning("Could not save %s: %s", failed_path, write_err)
+                else:
+                    console.print(f"  Saved failed variant to {failed_path}")
+                return {"decision": "aborted", "reason": "holdout_incomplete"}
             improvement = avg_evolved - avg_baseline
 
             # Decide which deploy-gate path applies. CL-primary fires when
             # the preflight saw weak_signal AND CL data is present. All
             # other cases (no preflight, healthy/no_headroom/uniform_failure
             # bands, missing CL data) use the synthetic-only path.
-            baseline_chars = len(baseline_description)
-            evolved_chars = len(evolved_description)
-            growth_pct = (evolved_chars - baseline_chars) / max(1, baseline_chars)
-
             use_cl_primary = (
                 preflight_band == "weak_signal"
                 and cached_baseline_cl_per_example is not None

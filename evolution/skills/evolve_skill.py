@@ -90,7 +90,7 @@ from evolution.core.power_report import (
     format_power_line,
     write_power_diagnostics,
 )
-from evolution.core.holdout_eval import HoldoutIncomplete, score_holdout
+from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete, score_holdout
 from evolution.core.stats import paired_bootstrap
 from evolution.core.fitness import LLMJudge, make_skill_fitness_metric
 from evolution.core.credentials import redact_new_credentials
@@ -1505,7 +1505,7 @@ def evolve(
 
             holdout_examples = dataset.to_dspy_examples("holdout")
             try:
-                holdout_arm = "baseline"
+                holdout_arm: HoldoutArm = "baseline"
                 if cached_baseline_holdout_per_example is not None:
                     baseline_per_example = cached_baseline_holdout_per_example
                     avg_baseline = sum(baseline_per_example) / len(baseline_per_example)

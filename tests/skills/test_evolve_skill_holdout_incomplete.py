@@ -46,7 +46,7 @@ _SIDE_EFFECTS = (
     "arm_id, skip, fails, arm, saved, gepa_runs, kinds",
     [
         ("preflight", False, _BASELINE_BODY, "baseline", False, False, ["baseline"]),
-        # RF5: the evolved arm is never scored once the baseline arm failed.
+        # The evolved arm is never scored once the baseline arm failed.
         ("skipped_preflight", True, _BASELINE_BODY, "baseline", True, True, ["baseline"]),
         ("evolved", False, _EVOLVED_BODY, "evolved", True, True, ["baseline", "evolved"]),
     ],
