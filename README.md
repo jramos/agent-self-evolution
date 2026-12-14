@@ -169,4 +169,4 @@ See **[docs/operating_the_sentinel.md](docs/operating_the_sentinel.md)** for the
 
 ## License
 
-MIT — © 2026 [jramos](https://github.com/jramos) and [Nous Research](https://github.com/NousResearch)
+MIT — © 2026 [jramos](https://github.com/jramos) and [Nous Research](https://github.com/NousResearch). See [LICENSE](LICENSE); third-party material and its licenses are listed in [NOTICE](NOTICE).

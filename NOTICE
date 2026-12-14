@@ -1,0 +1,15 @@
+agent-self-evolution is licensed under the MIT License (see LICENSE), except
+for the third-party material listed below, which stays under its own license.
+
+Third-party material:
+
+- assets/dna.png — the DNA emoji (U+1F9EC) from Twemoji 14.0.
+  Copyright 2019 Twitter, Inc and other contributors.
+  Licensed under CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/
+
+- evolution/validation/suites/skill_routing_catalog/ — skills copied from the
+  superpowers and fullstack-dev-skills Claude Code plugins. These files are
+  not covered by this project's LICENSE; each source's MIT license is
+  reproduced in that directory as LICENSE-superpowers and
+  LICENSE-fullstack-dev-skills, and its manifest.json lists each source's
+  skills.
