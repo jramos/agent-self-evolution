@@ -61,6 +61,7 @@ from evolution.core.quality_gate import (
     resolve_floor_fallback,
     resolve_proposer_mode,
     run_benchmark_hook,
+    write_artifact,
     write_cost_ceiling_abort,
     write_gate_decision,
     write_holdout_incomplete_abort,
@@ -1939,8 +1940,8 @@ def evolve(
             if growth_pass and benchmark_cmd is not None:
                 evolved_path = output_dir / "evolved_skill.md"
                 baseline_path = output_dir / "baseline_skill.md"
-                evolved_path.write_text(deployed_full)  # the artifact being shipped
-                baseline_path.write_text(skill["raw"])
+                write_artifact(evolved_path, deployed_full)  # the artifact being shipped
+                write_artifact(baseline_path, skill["raw"])
                 benchmark_block = run_benchmark_hook(
                     benchmark_cmd,
                     timeout_seconds=benchmark_timeout_seconds,
@@ -2087,8 +2088,8 @@ def evolve(
             # reporting (needs them on disk for the user).
             if growth_pass:
                 evolved_skill_path = output_dir / "evolved_skill.md"
-                evolved_skill_path.write_text(deployed_full)
-                (output_dir / "baseline_skill.md").write_text(skill["raw"])
+                evolved_sha256 = write_artifact(evolved_skill_path, deployed_full)
+                baseline_sha256 = write_artifact(output_dir / "baseline_skill.md", skill["raw"])
 
             # Run PR automation BEFORE writing gate_decision.json so the PR
             # outcome lands in the same single-write block — calibration
@@ -2255,6 +2256,8 @@ def evolve(
                 "holdout_examples": len(dataset.holdout),
                 "elapsed_seconds": elapsed,
                 "constraints_passed": all_pass,
+                "baseline_sha256": baseline_sha256,
+                "evolved_sha256": evolved_sha256,
                 "cost": COST_LEDGER.summary(),
             }
             (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))

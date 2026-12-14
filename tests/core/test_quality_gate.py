@@ -5,6 +5,7 @@ because the helpers are now artifact-agnostic. Skill-pipeline behavior is
 still covered by tests/skills/test_evolve_skill_validation_flow.py.
 """
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -20,6 +21,7 @@ from evolution.core.quality_gate import (
     _check_cl_primary_gate,
     resolve_floor_fallback,
     resolve_proposer_mode,
+    write_artifact,
     write_gate_decision,
     write_holdout_incomplete_abort,
 )
@@ -288,3 +290,18 @@ class TestPrintSkippedOutputNotices:
         print_skipped_output_notices("x", apply_in_place=False)
         out = capsys.readouterr()
         assert out.out == "" and out.err == ""
+
+
+class TestWriteArtifact:
+    def test_write_artifact_writes_lf_bytes_and_the_hash_matches_the_file(self, tmp_path: Path):
+        p = tmp_path / "a.md"
+        digest = write_artifact(p, "a\nb\n")
+        assert p.read_bytes() == b"a\nb\n"
+        assert b"\r\n" not in p.read_bytes()
+        assert digest == hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def test_write_artifact_hashes_the_written_utf8_bytes(self, tmp_path: Path):
+        p = tmp_path / "a.md"
+        digest = write_artifact(p, "café — x")
+        assert p.read_bytes() == "café — x".encode("utf-8")
+        assert digest == hashlib.sha256(p.read_bytes()).hexdigest()
