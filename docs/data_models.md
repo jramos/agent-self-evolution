@@ -658,6 +658,73 @@ What the live baseline contains that the artifact this run wrote does not. On th
 - It is `null` if the report could not be built. That failure is logged and never affects the decision.
 - It's an additive key, so `schema_version` stays `"5"`.
 
+### `neighbor_routing` block (tool path)
+
+Which holdout rows the candidate took from, or recovered for, the other tools in the manifest. The tool gate pools every holdout row, so a candidate that pulls neighboring tools' rows onto the target can still deploy when it wins as many target rows. The block is a report: `"enforced": false`, it never vetoes, and `decision`, `reason`, `growth_pass` and `growth_constraints` are computed without it. It comes from the tool each arm chose on the holdout predictions the run already scored, so it costs no LM calls.
+
+```json
+"neighbor_routing": {
+  "available": true,
+  "enforced": false,
+  "target_tool": "search_files",
+  "label_source": "synthetic",
+  "n_rows": 15,
+  "n_neighbor_rows": 3,
+  "n_baseline_correct_neighbors": 3,
+  "n_neighbor_tools": 1,
+  "n_unmatched_gold": 0,
+  "min_support": 10,
+  "veto_eligible": false,
+  "neighbor_accuracy": {
+    "baseline": 1.0,
+    "evolved": 0.0
+  },
+  "target_accuracy": {
+    "baseline": 0.0,
+    "evolved": 1.0
+  },
+  "lost": 3,
+  "lost_to_target": 3,
+  "recovered": 0,
+  "captured": 3,
+  "target_gained": 12,
+  "target_lost": 0,
+  "mcnemar_p": 0.125,
+  "per_neighbor": {
+    "list_directory": {
+      "rows": 3,
+      "baseline_correct": 3,
+      "lost": 3,
+      "recovered": 0,
+      "captured": 3
+    }
+  },
+  "lost_rows": [
+    "d45e17307400986f",
+    "1d10ebf19000ecf2",
+    "cc0b022b8caa5536"
+  ],
+  "captured_rows": [
+    "d45e17307400986f",
+    "1d10ebf19000ecf2",
+    "cc0b022b8caa5536"
+  ]
+}
+```
+
+- A **neighbor row** is a holdout row whose gold tool is in the manifest and is not `target_tool`. A **target row** has `target_tool` as its gold. Gold outside the manifest is counted in `n_unmatched_gold` and `n_rows` only.
+- **Chosen tool** is parsed from the selector's `chosen_tool` output the same way the judge parses it. Blank or free-form output is the empty choice; a single token that names no manifest tool is kept as written. Either way the row counts as lost when the baseline was right.
+- `lost` counts baseline-correct neighbor rows the evolved arm gets wrong; `lost_to_target` is the subset it routed to `target_tool`. `recovered` counts neighbor rows the baseline got wrong and the evolved arm gets right. `captured` counts neighbor rows the baseline did not send to the target and the evolved arm does. Recovered rows are reported beside lost ones and never netted against them.
+- `neighbor_accuracy` and `target_accuracy` are per-arm accuracy on neighbor and target rows; each side is `round(x, 4)`, or `null` when there are no such rows. `target_gained` and `target_lost` are the target-row counterparts of `recovered` and `lost`.
+- `mcnemar_p` is the exact one-sided binomial probability that losses outnumber recoveries by chance, unrounded (`1.0` when there are no discordant rows).
+- `per_neighbor` breaks the counts down by gold neighbor tool, in name order. `lost_rows` and `captured_rows` list row ids: a hash of the task text, gold label and source, so the block carries no task text. Duplicate task text gives repeated ids.
+- `label_source` is the holdout rows' `source` values, comma-joined. On synthetic runs the gold labels are the generator LM's `correct_tool`, not human labels, so a neighbor row can carry a wrong gold.
+- `veto_eligible` is `n_baseline_correct_neighbors >= min_support`, with `min_support` 10. With less baseline-correct support than that, a loss count is too small to act on. No veto exists today; the field records whether one could have been considered.
+- When the block cannot be built it is `{"available": false, "enforced": false, "reason": ..., "target_tool": ...}`. `choices_unavailable`: the baseline or evolved arm has no recorded per-row tool choices (for example a scorer that returns scores only). `misaligned_rows`: lengths, ids, or a non-`RowChoice` entry don't line up, so pairing would be wrong (logged at ERROR). `report_error`: building the block raised (logged at ERROR with the traceback). `choices_unavailable` is logged at WARNING. A future veto must abort on `misaligned_rows` and `report_error` rather than treat them as "nothing lost".
+- The block is present on every growth-quality-gate outcome on the tool path, including closed-loop-primary decisions. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, and the aborts.
+- The console prints a one-line summary, and a deploy PR body gets a "Neighbor routing (report only)" section when the block is available and rows were lost or captured.
+- It's an additive key, so `schema_version` stays `"5"`.
+
 ### `run_inputs` block
 
 Records the inputs to the run so a third party with the artifact alone can reproduce the result: seed, iterations, model versions (optimizer/reflection/eval), dataset size + holdout ratio, the resolved `--quality-gate` preset name, and the eval source.
@@ -673,7 +740,7 @@ Records the inputs to the run so a third party with the artifact alone can repro
 
 ### Tool-path additions (`artifact_type == "tool_description"`)
 
-Runs of `evolution.tools.evolve_tool` write the same schema with four extra top-level fields:
+Runs of `evolution.tools.evolve_tool` write the same schema with four extra top-level fields, plus the `neighbor_routing` block described above:
 
 | Field | Type | Notes |
 |---|---|---|
