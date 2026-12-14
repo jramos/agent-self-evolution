@@ -29,6 +29,7 @@ from functools import lru_cache
 import random
 import sqlite3
 import stat
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -439,10 +440,11 @@ class HermesSessionImporter:
 
         Returns:
             List of dicts with keys: source, task_input, assistant_response,
-            session_id.
+            session_id, lineage_id (the session's conversation root; equal to
+            session_id when no lineage is known).
         """
         messages = []
-        for session_id, msg_list in iter_hermes_sessions():
+        for session_id, lineage_id, msg_list in iter_hermes_session_lineages():
             for i, msg in enumerate(msg_list):
                 if msg.get("role") != "user":
                     continue
@@ -470,6 +472,7 @@ class HermesSessionImporter:
                     "task_input": user_text,
                     "assistant_response": assistant_text,
                     "session_id": session_id,
+                    "lineage_id": lineage_id,
                 })
 
                 if limit and len(messages) >= limit:
@@ -497,8 +500,14 @@ _STATE_DB_BUSY_TIMEOUT_S = 5.0
 
 def _read_hermes_state_db(
     db_path: Path,
-) -> tuple[HermesDbStatus, list[tuple[str, list[dict]]], Optional[BaseException]]:
-    """Read ``(session_id, messages)`` for every session in a Hermes ``state.db``.
+) -> tuple[HermesDbStatus, list[tuple[str, str, list[dict]]], Optional[BaseException]]:
+    """Read ``(session_id, lineage_id, messages)`` for every session in a Hermes ``state.db``.
+
+    ``lineage_id`` is the session's topmost ancestor through ``parent_session_id``
+    (compression continuations, branches and delegate children), resolved over every
+    session row, so a session with no turns still links its neighbours. A db without
+    that column makes every session its own lineage, as does a pruned db whose links
+    are all NULL.
 
     ``state.db`` is the canonical store; older installs wrote ``sessions/*.json``. Mines
     ALL sessions: it never reads or filters ``sessions.source`` (that column records
@@ -543,12 +552,23 @@ def _read_hermes_state_db(
         )
     except sqlite3.Error as exc:
         return "unreadable", [], exc
-    out: list[tuple[str, list[dict]]] = []
+    out: list[tuple[str, str, list[dict]]] = []
     try:
         conn.row_factory = sqlite3.Row
+        # Hand-built or very old databases have no parent_session_id column.
+        cols = {r["name"].lower() for r in conn.execute("PRAGMA table_info(sessions)")}
+        # Links are matched as text: a hand-built db can store ids and parents as
+        # INTEGER or BLOB, which would otherwise never equal each other or crash the walk.
+        parent_text = (
+            "CAST(parent_session_id AS TEXT)" if "parent_session_id" in cols else "NULL"
+        )
         session_rows = conn.execute(
-            "SELECT id FROM sessions ORDER BY started_at DESC"
+            f"SELECT id, CAST(id AS TEXT) AS id_text, {parent_text} AS parent_text "
+            "FROM sessions ORDER BY started_at DESC"
         ).fetchall()
+        roots = resolve_lineage_roots(
+            {r["id_text"]: r["parent_text"] for r in session_rows if r["id_text"] is not None}
+        )
         for srow in session_rows:
             session_id = srow["id"]
             msg_rows = conn.execute(
@@ -577,12 +597,54 @@ def _read_hermes_state_db(
                     tool_calls = None
                 msgs.append({"role": role, "content": content, "tool_calls": tool_calls})
             if msgs:
-                out.append((session_id, msgs))
+                out.append((session_id, roots.get(srow["id_text"]), msgs))
     except sqlite3.Error as exc:
         return "unreadable", [], exc
     finally:
         conn.close()
     return ("ok" if out else "empty"), out, None
+
+
+def resolve_lineage_roots(parents: Mapping[str, Optional[str]]) -> dict[str, str]:
+    """Map every session id in ``parents`` to its topmost ancestor id.
+
+    ``parents`` maps a session id to its ``parent_session_id``. A parent that is
+    ``None``, empty or whitespace-only means "no parent", so the id is its own root. A
+    parent id that is not itself a key of ``parents`` (pruned or never recorded) is the
+    root. A cycle, including a session that is its own parent, maps every member and
+    every id leading into it to the lexicographically smallest cycle member, so the
+    result does not depend on iteration order.
+
+    The walk is iterative and memoised with no depth cap: a cap would cut a long
+    continuation chain in two and let one conversation straddle train and holdout.
+    """
+    roots: dict[str, str] = {}
+    for start in parents:
+        if start in roots:
+            continue
+        path: list[str] = []
+        seen: set[str] = set()
+        cur = start
+        while True:
+            if cur in roots:
+                root = roots[cur]
+                break
+            if cur in seen:
+                root = min(path[path.index(cur):])
+                break
+            seen.add(cur)
+            path.append(cur)
+            parent = parents[cur]
+            if parent is None or not parent.strip():
+                root = cur
+                break
+            if parent not in parents:
+                root = parent
+                break
+            cur = parent
+        for node in path:
+            roots[node] = root
+    return roots
 
 
 def _is_busy_error(exc: BaseException) -> bool:
@@ -605,8 +667,17 @@ def _unusable_db_suffix(status: HermesDbStatus, exc: Optional[BaseException]) ->
     return suffix
 
 
-def iter_hermes_sessions():
+def iter_hermes_sessions() -> Iterator[tuple[str, list[dict]]]:
     """Yield ``(session_id, messages)`` for each Hermes session.
+
+    The pair view of ``iter_hermes_session_lineages``; see it for the sources read.
+    """
+    for session_id, _, messages in iter_hermes_session_lineages():
+        yield session_id, messages
+
+
+def iter_hermes_session_lineages() -> Iterator[tuple[str, str, list[dict]]]:
+    """Yield ``(session_id, lineage_id, messages)`` for each Hermes session.
 
     Reads the canonical SQLite ``state.db``. The Hermes home's legacy ``sessions/*.json`` files
     (newest-first by mtime) are read only when ``state.db`` is absent. A present but
@@ -616,6 +687,12 @@ def iter_hermes_sessions():
     callers do their own pair / tool-call extraction. User turns have any leading Hermes
     model-switch note removed on both paths.
 
+    ``lineage_id`` is the session's conversation root from ``state.db`` (see
+    ``_read_hermes_state_db``); when it merges sessions, one INFO line per call reports
+    how many mined sessions became how many lineages. Legacy JSON files record no
+    lineage, so each session is its own (``lineage_id == session_id``) and one warning
+    per call, logged before the first legacy session is yielded, says so.
+
     Shared by ``HermesSessionImporter`` (skill-path) and
     ``evolution.tools.session_mining`` (tool-path).
     """
@@ -623,6 +700,13 @@ def iter_hermes_sessions():
     session_dir = HermesSessionImporter.session_dir()
     status, db_sessions, exc = _read_hermes_state_db(state_db)
     if status == "ok":
+        n_lineages = len({lineage_id for _, lineage_id, _ in db_sessions})
+        if n_lineages != len(db_sessions):
+            logger.info(
+                "Merged %d physical Hermes sessions into %d lineages",
+                len(db_sessions),
+                n_lineages,
+            )
         yield from db_sessions
         return
     if status != "absent":
@@ -645,6 +729,7 @@ def iter_hermes_sessions():
         reverse=True,  # newest first
     )
 
+    warned = False
     for session_file in session_files:
         try:
             data = json.loads(session_file.read_text())
@@ -658,7 +743,14 @@ def iter_hermes_sessions():
             continue
 
         session_id = data.get("session_id", session_file.stem)
-        yield session_id, [
+        if not warned:
+            logger.warning(
+                "Hermes legacy session files in %s carry no lineage; compressed or "
+                "branched conversations may straddle the train/holdout split",
+                session_dir,
+            )
+            warned = True
+        yield session_id, session_id, [
             {**m, "content": _strip_model_switch_note(m["content"])}
             if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
             else m
@@ -819,7 +911,7 @@ class RelevanceFilter:
                                 source=msg["source"],
                                 split_group=mined_split_group(
                                     msg["source"],
-                                    msg.get("session_id"),
+                                    msg.get("lineage_id") or msg.get("session_id"),
                                     validated["task_input"],
                                 ),
                                 **validated,

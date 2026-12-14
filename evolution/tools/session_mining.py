@@ -1,7 +1,7 @@
 """Mine Hermes session logs for tool-selection evaluation data.
 
 The tool-path analog of ``evolution.core.external_importers``.
-Walks Hermes sessions via the shared ``iter_hermes_sessions`` helper,
+Walks Hermes sessions via the shared ``iter_hermes_session_lineages`` helper,
 extracts ``(user_task, invoked_tool)`` tuples from
 ``role: user → role: assistant.tool_calls`` sequences, and re-judges each
 tuple against the *current* manifest with a confidence-banded LLM judge.
@@ -44,7 +44,7 @@ from evolution.core.dataset_builder import (
 from evolution.core.external_importers import (
     _relevance_flag,
     contains_secret,
-    iter_hermes_sessions,
+    iter_hermes_session_lineages,
     parse_scoring_json,
 )
 from evolution.core.hermes_provider import resolve_default_lm
@@ -101,7 +101,7 @@ class HermesToolImporter:
 
         Returns:
             ``(candidates, drops)`` where ``candidates`` is a list of
-            ``{source, task_input, invoked_tool, session_id}`` dicts and
+            ``{source, task_input, invoked_tool, session_id, lineage_id}`` dicts and
             ``drops`` is a per-reason counter. The orchestrator passes
             both into the next pipeline stage. A prompt (by
             ``prompt_dedup_key``) yields one candidate, the first in walk
@@ -121,7 +121,7 @@ class HermesToolImporter:
             "conflicting_tool": 0,
         }
 
-        for session_id, msg_list in iter_hermes_sessions():
+        for session_id, lineage_id, msg_list in iter_hermes_session_lineages():
             for i, msg in enumerate(msg_list):
                 if msg.get("role") != "user":
                     continue
@@ -150,6 +150,7 @@ class HermesToolImporter:
                     "task_input": user_text,
                     "invoked_tool": invoked,
                     "session_id": session_id,
+                    "lineage_id": lineage_id,
                 })
 
         by_prompt: dict[str, list[dict]] = {}
@@ -323,7 +324,7 @@ class ToolRelevanceFilter:
                 category=category,
                 source=cand["source"],
                 split_group=mined_split_group(
-                    cand["source"], cand.get("session_id"), task_input,
+                    cand["source"], cand.get("lineage_id") or cand.get("session_id"), task_input,
                 ),
             ))
 

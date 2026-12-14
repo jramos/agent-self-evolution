@@ -28,27 +28,42 @@ MINEABLE_TURNS: list[dict] = [
 
 
 def make_hermes_state_db(
-    path: Path, sessions: list[tuple[str, str, float, list[dict]]]
+    path: Path,
+    sessions: list[tuple[str, str, float, list[dict]]],
+    parents: dict[str, str] | None = None,
 ) -> None:
     """Write a minimal hermes-shaped ``state.db``.
 
     ``sessions``: list of ``(session_id, source, started_at, messages)``. Each message
     is ``{"role", "content"?, "tool_calls"?, "tool_calls_raw"?}`` — ``tool_calls`` is
     JSON-serialized; ``tool_calls_raw`` is inserted verbatim (to exercise malformed text).
+
+    ``parents``: ``None`` keeps the four-column ``sessions`` table with no
+    ``parent_session_id``. Otherwise that column is added and each session gets
+    ``parents.get(session_id)``, so ``{}`` models a pruned db (column present, all NULL).
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
+    parent_column = "" if parents is None else ", parent_session_id TEXT"
     conn.executescript(
-        "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, started_at REAL);"
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, "
+        f"started_at REAL{parent_column});"
         "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
         "role TEXT, content TEXT, tool_calls TEXT);"
     )
     for session_id, source, started_at, messages in sessions:
-        conn.execute(
-            "INSERT INTO sessions (id, source, model, started_at) VALUES (?, ?, ?, ?)",
-            (session_id, source, "m", started_at),
-        )
+        if parents is None:
+            conn.execute(
+                "INSERT INTO sessions (id, source, model, started_at) VALUES (?, ?, ?, ?)",
+                (session_id, source, "m", started_at),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO sessions (id, source, model, started_at, parent_session_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (session_id, source, "m", started_at, parents.get(session_id)),
+            )
         for m in messages:
             if "tool_calls_raw" in m:
                 tc = m["tool_calls_raw"]
@@ -300,7 +315,7 @@ def unusable_db_warning(
     cause: BaseException | None = None,
     hint: str | None = None,
 ) -> str:
-    """Mirror the production ``logger.warning`` in ``iter_hermes_sessions`` for an unusable db."""
+    """Mirror the production unusable-db ``logger.warning`` in ``iter_hermes_session_lineages``."""
     text = (
         f"Hermes state.db at {db} is {status}, so no Hermes sessions were mined; "
         f"legacy session files in {session_dir} were not read"
