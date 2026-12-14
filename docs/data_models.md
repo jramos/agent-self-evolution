@@ -430,7 +430,7 @@ When `passed=false`, the top-level `decision` is `"reject"` and `reason` is `"be
 
 ### Cost-ceiling-abort variant
 
-Written when `--max-total-cost-usd` is set and cumulative LM cost exceeds the ceiling. The next LM call after the ceiling trips raises `CostCeilingExceeded` from `LMTimingCallback.on_lm_start`, which the orchestrator catches at top level. Worst-case overshoot is one LM call past the ceiling — `cost_at_abort_usd` shows what was actually spent.
+Written when a cost ceiling is set and either cumulative cost exceeds it (`reason: "cost_ceiling_exceeded"`) or an armed ceiling meets a remote model litellm cannot price (`reason: "unpriced_model"`, with an extra `unpriced_model` field naming the model; `cost_at_abort_usd` is the spend so far). The LM cost guard raises `CostCeilingExceeded` at the start of the next call and each CLI catches it. The ceiling is best-effort: overshoot is at most one in-flight call per worker thread plus one agent run per runner, and `cost_at_abort_usd` shows what was actually spent. The `evolve_code` gate uses the same variant (`artifact_type: "code"`, schema version `"1"`), and every `evolve_code` gate decision, aborted or not, carries `cost_summary`.
 
 ```json
 {
@@ -440,7 +440,13 @@ Written when `--max-total-cost-usd` is set and cumulative LM cost exceeds the ce
   "cost_ceiling_usd": 0.50,
   "cost_at_abort_usd": 0.524,
   "cost_summary": {                              // mirrors metrics.json.cost
-    "total_usd": 0.524,
+    "total_usd": 0.524,                          // in-process LM cost only
+    "agent_cost_usd": 0.0,
+    "n_agent_runs": 0,
+    "n_cost_uncaptured": 0,                      // agent runs with no priceable cost
+    "n_lm_cost_uncaptured": 0,                   // in-process LM calls litellm could not price
+    "n_stale_records_dropped": 0,                // records from an overlapping earlier run, discarded
+    "total_cost_usd": 0.524,                     // total_usd + agent_cost_usd: what the ceiling meters
     "by_model": {
       "openai/gpt-4.1-mini": {
         "tokens_in_uncached": 12000,
@@ -449,6 +455,7 @@ Written when `--max-total-cost-usd` is set and cumulative LM cost exceeds the ce
         "reasoning_tokens": 0,
         "cost_usd": 0.524,
         "calls": 28,
+        "cost_uncaptured_calls": 0,
         "cache_hit_rate": 0.0
       }
     }
@@ -460,7 +467,9 @@ Written when `--max-total-cost-usd` is set and cumulative LM cost exceeds the ce
 }
 ```
 
-`decision="aborted"` is a third value alongside `"deploy"` and `"reject"` — calibration scripts that group by decision should add it to the dimension. The schema test (`TestGrowthGateDecisionSchema`) doesn't enforce this variant since it only fires on opt-in `--max-total-cost-usd` and an additive third decision value doesn't break the existing required-field set.
+A call to a model litellm cannot price counts as uncaptured, never as $0: it increments `n_lm_cost_uncaptured` and the model's `cost_uncaptured_calls`, a warning is logged once per model, and the CLIs print a note that the recorded total is a lower bound (`uncaptured_cost_note`). A Codex row's `by_model` key has no provider prefix (for example `gpt-5-codex`, not `openai/gpt-5-codex`). Records are tagged with the run generation they started in; overlapping runs in one process are unsupported, warned about on reset, and their late records are dropped and counted in `n_stale_records_dropped`.
+
+`decision="aborted"` is a third value alongside `"deploy"` and `"reject"` — calibration scripts that group by decision should add it to the dimension. The schema test (`TestGrowthGateDecisionSchema`) doesn't enforce this variant since it only fires on an opt-in cost ceiling and an additive third decision value doesn't break the existing required-field set.
 
 ### Holdout-incomplete-abort variant (skill and tool paths)
 
@@ -617,7 +626,7 @@ Present whenever the guard is on — by default on every skill or tool run with 
   "inconclusive": ["t3"],
   "per_task": {"t1": {"baseline": [3, 3], "candidate": [0, 3]}},
   "suite_sha256": "…",
-  "cost_usd": 1.74,
+  "cost_usd": 1.74,                              // in-process LM cost plus agent spend (total_cost_usd)
   "artifact": "evolved"
 }
 ```
@@ -811,7 +820,7 @@ Written by `evolution/core/quality_gate.py::append_cl_decision_fields` when the 
 | `cl_tasks_gained` | `int` | `int(sum(evolved)) - int(sum(baseline))` — the net delta of tasks passing closed-loop. The CL-primary gate requires this to meet `cl_required_gain`. |
 | `cl_required_gain` | `int` | The CL-primary threshold the run had to clear, computed from `growth_pct` via the CL-primary slope/free-threshold constants. At least `1` for any non-zero growth. |
 | `synthetic_sanity_check` | `dict` | The non-inferiority guard that runs alongside CL-primary. Keys: `tolerance` (float), `baseline_mean` (float), `evolved_mean` (float), `passed` (bool — `(evolved - baseline) >= -tolerance`). |
-| `evolved_cl_eval_cost_usd` | `float` | LM cost in USD attributable to the evolved closed-loop evaluation pass — surfaces the CL-primary path's incremental spend. |
+| `evolved_cl_eval_cost_usd` | `float` | Cost in USD attributable to the evolved closed-loop evaluation pass — surfaces the CL-primary path's incremental spend. In-process LM cost plus agent spend (`total_cost_usd`). |
 | `band_trigger_score` | `dict` | Pre-flight scores that decided whether CL-primary fired. Keys: `holdout` (`float \| None`), `closed_loop` (`float \| None`). |
 | `validator_agent_model` | `str` | The LiteLLM model id used for the closed-loop validator agent. Recorded so historical decisions stay analysable if the default changes. |
 
@@ -878,7 +887,7 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
   },
   "sentinel_failures": 1,                         // reflection-LM outputs the proposer rejected for breaking sentinel preservation
   "elapsed_seconds": 412.6,
-  "cost": { /* same shape as cost_summary: total_usd + by_model */ },
+  "cost": { /* same shape as cost_summary: total_usd + by_model + the uncaptured counters and total_cost_usd */ },
   "run_inputs": { /* seed, iterations, models + the prompt-section extras below */ },
   "saturation_preflight": { /* present whenever the pre-flight ran; see below */ },
   "routing": { /* present when the holdout has skill_select tasks; see below */ },
@@ -967,6 +976,21 @@ Written to `output/<skill>/<timestamp>/metrics.json` only on deploy. Top-level s
 `baseline_sha256` and `evolved_sha256` are the SHA-256 of the bytes of the sibling artifact files (`baseline_skill.md` / `evolved_skill.md` for a skill, `baseline_manifest.json` / `evolved_manifest.json` for a tool). The artifacts are written as utf-8 bytes with no newline translation on any platform (skill text is read with universal newlines, so it has LF line endings; the file need not end in a newline), so `sha256sum` of each file equals the recorded value; the hash covers the text actually shipped, which on a floor deploy is the floor text.
 
 Note: `gate_decision.json` is the source of truth for the deploy decision and contains far richer detail — `metrics.json` is a convenience summary for scanning runs.
+
+### `validation_aborted.json`
+
+Written by `python -m evolution.validation.closed_loop --max-cost-usd` instead of `validation_report.json` when the ceiling trips (exit 3):
+
+```json
+{
+  "reason": "cost_ceiling_exceeded",
+  "cost_ceiling_usd": 2.0,
+  "cost_at_abort_usd": 2.31,
+  "cost_summary": { /* CostLedger.summary(): total_usd, agent_cost_usd, n_cost_uncaptured, n_lm_cost_uncaptured, total_cost_usd, by_model */ },
+  "tool": "patch",
+  "tasks_sha256": "…"
+}
+```
 
 ## SKILL.md format
 

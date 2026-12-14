@@ -50,16 +50,17 @@ Dependabot's version updates never propose either bump. `.github/dependabot.yml`
 
 The rules exist because a dspy bump can pass the non-slow test suite while breaking paths the mocked tests don't exercise. Probing 3.4.1 and 3.5.0 found:
 
-- **3.4:** the default `engine="auto"` routes OpenAI, OpenRouter and Anthropic calls past litellm. At every `dspy.LM(...)` site that passes neither `request_timeout` nor `num_retries`, the litellm callbacks behind `CostLedger`, the `--max-cost-usd` kill switch and the auth abort stop firing. The suite stays green.
+- **3.4:** the default `engine="auto"` routes OpenAI, OpenRouter and Anthropic calls past litellm at every `dspy.LM(...)` site that passes neither `request_timeout` nor `num_retries`, and the litellm callbacks stop firing there. Those callbacks now carry only the mid-run auth abort (the failure callback) and the cost of direct litellm calls: `CostLedger` and the `--max-cost-usd` kill switch are fed by the `BaseLM._process_lm_response` guard. Whether 3.4's `engine="auto"` path still reaches `_process_lm_response` is unverified. The suite stays green.
 - **3.5:** seven tests fail. In addition, `LM.forward` and `aforward` are gone, so the Codex and Nous OAuth-refresh subclasses (`evolution/core/codex_lm.py`, `nous_lm.py`) become dead code while calls still succeed. The default adapter moves from `ChatAdapter` to `XMLAdapter`, so judge and proposer scores aren't comparable across the bump. And `openai/*` models with a custom `api_base` go to `/v1/responses`.
 
 gepa moves with dspy. dspy 3.3.1 through 3.4.1 pin `gepa[dspy]==0.1.4`, and 3.5.0 requires `gepa>=0.1.4,<0.2`. With the override still in place, `uv lock` resolves dspy 3.5 against the old gepa SHA despite dspy's `gepa>=0.1.4,<0.2` requirement. A migration should:
 
-1. Pass `engine="litellm"` in `instantiate_lm` (`evolution/core/hermes_provider.py`) and in the Codex and Nous `lm_factory` constructions, which return before its `dspy.LM(...)` call; route the direct `dspy.LM(` constructions through it, and add a test that the litellm callback fires.
+1. Pass `engine="litellm"` in `instantiate_lm` (`evolution/core/hermes_provider.py`) and in the Codex and Nous `lm_factory` constructions, which return before its `dspy.LM(...)` call; route the direct `dspy.LM(` constructions through it, and add tests that a guarded call records cost (as `tests/core/test_lm_cost_seam.py` does) and that the litellm failure callback fires.
 2. On 3.5, port or retire the OAuth-refresh subclasses, set `model_type="chat"` where a custom `api_base` is used, and decide the adapter, re-baselining judge and proposer scores if it changes.
 3. Replace the gepa git pin with the PyPI release dspy requires and delete the `[tool.uv]` override, in the same commit.
 4. Move the Dependabot `ignore` floor with the pin; `tests/test_repo_config.py` fails if they disagree.
 5. Run a live smoke with `--max-cost-usd` set and confirm the spend is metered.
+   Confirm `BaseLM._process_lm_response(self, response, prompt, messages, **kwargs)` still exists and still runs for both `__call__` and `acall`: the cost guard wraps it, and `tests/core/test_lm_cost_seam.py` pins it.
 6. Confirm `ParallelExecutor` still lives at `dspy.utils.parallelizer`, returns index-ordered results, keeps the first stored result on a straggler resubmission and propagates `thread_local_overrides`; `tests/core/test_holdout_eval.py` pins all four.
 
 ### `litellm>=1.82.0,<2.0`
@@ -67,6 +68,9 @@ gepa moves with dspy. dspy 3.3.1 through 3.4.1 pin `gepa[dspy]==0.1.4`, and 3.5.
 The provider-agnostic LLM client that DSPy wraps. Used directly only in `evolution/core/lm_timing_callback.py`:
 
 - `litellm.failure_callback` — module-level list mutation (not a documented public API). The framework registers `_log_litellm_failure` here so per-attempt retries are visible (DSPy's `BaseCallback.on_lm_end` only fires once per logical call).
+
+- `litellm.success_callback` — records cost for direct litellm calls. It relies on `contextvars.copy_context()` propagating the guard's marker into litellm's callback thread so that guarded calls are skipped; `test_guarded_call_is_recorded_once` is the double-count tripwire.
+- `litellm.get_llm_provider` — derives the ledger's `by_model` key for guarded calls, matching the callback's key.
 
 **Why pinned:** `failure_callback` is stable at 1.82 but not marked public. A future minor bump could move or change its protocol. The pin protects observability without rolling our own retry layer.
 

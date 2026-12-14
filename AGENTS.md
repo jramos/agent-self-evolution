@@ -224,6 +224,8 @@ uv run python -m evolution.prompts.evolve_prompt_section \
     --tasks evolution/validation/suites/claude_conventions.jsonl --agent-model sonnet --apply
 ```
 
+Prompt-section runs always carry the default $150 ceiling, so a remote unpriced provider (Nous Portal `Hermes-4-*`, a custom OpenAI-compatible gateway) needs `--allow-unpriced-models`.
+
 Cost rough cuts: light budget on a small skill = $0.50-2.00; heavy budget on a large skill = $5-15. Prompt-section runs spend on the agent subprocess per task × reps — meter with `--max-cost-usd`.
 
 ## Output artifacts on disk
@@ -256,6 +258,8 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 - **`claude -p` reports `$0` cost on subscription/OAuth auth** — the runner falls back to a litellm token-pricing estimate (`computed`) so spend still meters against `--max-cost-usd`; a true `$0`-with-no-tokens run is flagged `uncaptured`, not silently free.
 - **Prompt-section validation uses the installer's throwaway file, never the user's real artifact** — for Claude, candidates are injected via a workdir `--append-system-prompt-file`; only `--apply` writes the real `CLAUDE.md`. `install_candidate` (validation) and `deploy` (`--apply`) target different files and must not be merged.
 - **An abstained rep is not a tie.** `decide()` returns a verdict only when every outcome of the missing reps agrees; otherwise `incomplete`. An `incomplete` gate aborts a prompt-section run and the standalone closed-loop CLI exits 1, while GEPA feedback and the A/A noise probe carry on with it. The skill/tool pre-flight aborts on any abstained baseline rep before the band is used, and the skill/tool CL-primary gate on any abstained evolved rep. The skill gate also aborts on a baseline task that abstained in its own paired gate draw (`baseline_errored_draw: "gate"`).
+- **An unpriced remote model under a cost ceiling is refused, or aborts after its first call.** Local endpoints (loopback, private or link-local IPs, `localhost`) are exempt; `0.0.0.0`, `::` and private DNS names are not. `--allow-unpriced-models` opts out.
+- **LM cost is recorded by the `BaseLM` guard from the response, not by litellm's background callback,** which only covers direct litellm calls. Overlapping runs in one process are unsupported.
 - **`logging.basicConfig` at module import** — `evolve_skill.py:30-34` configures the root logger when imported. Side effect, intentional for the CLI; surprising if you `from evolution.skills.evolve_skill import evolve` in a notebook.
 - **`val_ratio + holdout_ratio + train_ratio = 1.40`** — looks like a bug; isn't. `split_examples()` normalizes the three ratios so they sum to 1; the synthetic, sessiondb, and golden paths all go through the same helper.
 - **`split_examples` assigns whole groups, not rows** — rows sharing an `EvalExample.split_group` (the session miners key it by conversation) always land in one split, so sessiondb sizes only approximate the ratios. Ungrouped rows are their own groups and split exactly as a plain row shuffle; an oracle test in `tests/core/test_dataset_builder.py` pins that equivalence, so don't "simplify" the group walk without it.
