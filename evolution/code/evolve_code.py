@@ -17,20 +17,33 @@ import logging
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from typing import NoReturn
 
 import click
 from rich.console import Console
 from rich.markup import escape
 
-from evolution.code.gate import DEFAULT_FLOOR_PATHS, run_code_gate
+from evolution.code.gate import DEFAULT_FLOOR_PATHS, GATE_SCHEMA_VERSION, run_code_gate
 from evolution.code.repair import RepairEngine, build_dspy_proposer
 from evolution.code.trace import build_repair_trace, containment_of, write_repair_trace
 from evolution.core.sandbox import require_sandbox_or_fail
 from evolution.code.worktree import WorktreeEnv, WorktreeError
 from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
+from evolution.core.lm_timing_callback import (
+    COST_LEDGER,
+    CostCeilingExceeded,
+    UnpricedModelRefused,
+    enforce_unpriced_model_policy,
+    register_litellm_cost_callback,
+    register_litellm_failure_callback,
+)
 from evolution.core.pr_automation import create_pr
-from evolution.core.quality_gate import run_benchmark_hook, write_gate_decision
+from evolution.core.quality_gate import (
+    run_benchmark_hook,
+    write_cost_ceiling_abort,
+    write_gate_decision,
+)
 
 console = Console()
 
@@ -94,10 +107,13 @@ def _format_pr_body(decision: dict, trace: dict) -> str:
     return "\n".join(lines)
 
 
-def _resolve_proposer(proposer_model: str | None):
+def _resolve_proposer(proposer_model: str | None, *, ceiling_usd: float | None,
+                      allow_unpriced: bool):
     import dspy
 
     rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
+    enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
+                                  ceiling_usd=ceiling_usd, allow_unpriced=allow_unpriced)
     # 32000 so a whole-file rewrite + reasoning doesn't truncate on larger tools
     # (an 8000 cap silently truncated → unparseable → false "couldn't repair").
     lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=32000)
@@ -125,6 +141,14 @@ def _resolve_proposer(proposer_model: str | None):
               help="Max propose→test→feedback rounds (default 5).")
 @click.option("--proposer-model", default=None,
               help="Override the proposer LM (else resolved from Hermes config).")
+@click.option("--max-cost-usd", "--max-total-cost-usd", "max_cost_usd", default=None,
+              type=click.FloatRange(min=0.0),
+              help="Best-effort cap on cumulative proposer LM cost; the run aborts cleanly "
+                   "(gate_decision.json decision \"aborted\", exit 1) when exceeded. "
+                   "Off by default.")
+@click.option("--allow-unpriced-models", is_flag=True, default=False,
+              help="Run models litellm cannot price even under a cost ceiling; their calls "
+                   "count as uncaptured and are not metered. Local endpoints never need this.")
 @click.option("--floor-path", "floor_paths", multiple=True,
               help=f"Regression-floor test path(s) run per accepted repair "
                    f"(default {list(DEFAULT_FLOOR_PATHS)}).")
@@ -159,6 +183,8 @@ def main(
     base_python: str | None,
     repair_rounds: int,
     proposer_model: str | None,
+    max_cost_usd: float | None,
+    allow_unpriced_models: bool,
     floor_paths: tuple[str, ...],
     min_retain_ratio: float,
     output_dir: Path | None,
@@ -202,7 +228,12 @@ def main(
         "base_ref": base_ref, "base_python": base_python, "repair_rounds": repair_rounds,
         "proposer_model": proposer_model, "floor_paths": list(floors),
         "min_retain_ratio": min_retain_ratio,
+        "max_cost_usd": max_cost_usd, "allow_unpriced_models": allow_unpriced_models,
     }
+    register_litellm_cost_callback()
+    register_litellm_failure_callback()
+    COST_LEDGER.reset()
+    COST_LEDGER.set_ceiling(max_cost_usd)
 
     console.print(f"[bold]evolve_code[/bold] — repairing [cyan]{tool_relpath}[/cyan] "
                   f"from [dim]{base_ref}[/dim]")
@@ -238,15 +269,38 @@ def main(
             raise SystemExit(2)
 
         try:
-            proposer = _resolve_proposer(proposer_model)
+            proposer = _resolve_proposer(proposer_model, ceiling_usd=max_cost_usd,
+                                         allow_unpriced=allow_unpriced_models)
         except HermesProviderError as exc:
             title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
             console.print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
             raise SystemExit(2)
+        except UnpricedModelRefused as exc:
+            console.print(f"[red]✗ Unpriced model:[/red] {escape(str(exc))}")
+            raise SystemExit(2)
         engine = RepairEngine(proposer, max_rounds=repair_rounds,
                               min_retain_ratio=min_retain_ratio)
         console.print(f"  repairing (up to {repair_rounds} rounds)…")
-        result = engine.repair(env, tool_relpath, visible_test)
+        def abort_on_cost(exc: CostCeilingExceeded) -> NoReturn:
+            write_cost_ceiling_abort(
+                exc, output_dir=output_dir, run_inputs=run_inputs,
+                extra_fields={"artifact_type": "code", "target_tool": tool_relpath},
+                schema_version=GATE_SCHEMA_VERSION,
+            )
+            raise SystemExit(1)
+
+        try:
+            result = engine.repair(env, tool_relpath, visible_test)
+        except CostCeilingExceeded as exc:
+            abort_on_cost(exc)
+        except HermesProviderError as exc:
+            console.print(f"[red]✗ Authentication:[/red] {escape(str(exc))}")
+            raise SystemExit(2)
+        # The guard only raises at the start of the next call, so a ceiling the
+        # last proposer call crossed would otherwise reach the gate and a PR.
+        pending = COST_LEDGER.abort_exception()
+        if pending is not None:
+            abort_on_cost(pending)
         console.print(f"  repair {'[green]fixed[/green]' if result.fixed else '[red]failed[/red]'}"
                       f" after {len(result.rounds)} round(s)"
                       + (f" (round {result.fixed_round})" if result.fixed else ""))
@@ -286,6 +340,7 @@ def main(
                 gate.decision["reason"] = "full-suite benchmark failed"
 
         final_diff = env.diff()
+        gate.decision["cost_summary"] = COST_LEDGER.summary()
         write_gate_decision(output_dir, gate.decision)
         write_repair_trace(output_dir, build_repair_trace(
             tool=tool_relpath, visible_test=visible_test, holdout_test=holdout_test,
