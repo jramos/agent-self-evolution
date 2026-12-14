@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from evolution.core.dataset_builder import EvalDataset, EvalExample
+from evolution.core import external_importers
 from evolution.core.external_importers import HermesSessionImporter
 from evolution.tools.session_mining import (
     CATEGORY_AGREED,
@@ -22,7 +24,18 @@ from evolution.tools.session_mining import (
     build_tool_dataset_from_sessions,
 )
 from evolution.tools.tool_source import ToolManifest
-from tests.hermes_state_db import MINEABLE_TURNS, make_hermes_state_db, populate_hermes_home
+from tests.hermes_state_db import (
+    EMPTY_KINDS,
+    MINEABLE_TURNS,
+    UNREADABLE_KINDS,
+    call_with_deadline,
+    expected_unusable_warning,
+    importer_warnings,
+    make_hermes_state_db,
+    populate_hermes_home,
+    state_db_of_kind,
+    write_legacy_session,
+)
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 
@@ -76,6 +89,70 @@ class TestToolMinerHomeIsolation:
         candidates, drops = HermesToolImporter.extract_candidates(manifest)
         assert candidates == []
         assert all(v == 0 for v in drops.values())
+
+
+class TestToolMinerStateDbBoundary:
+    @pytest.mark.parametrize("kind", UNREADABLE_KINDS + EMPTY_KINDS)
+    def test_unusable_db_mines_nothing_and_warns_once(
+        self, kind, manifest, tmp_path, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(external_importers, "_STATE_DB_BUSY_TIMEOUT_S", 0.05)
+        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        with state_db_of_kind(kind, tmp_path) as db, caplog.at_level(logging.WARNING):
+            monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+            candidates, drops = call_with_deadline(
+                5, lambda: HermesToolImporter.extract_candidates(manifest)
+            )
+            expected = expected_unusable_warning(kind, db, HermesSessionImporter.SESSION_DIR)
+        assert candidates == []
+        assert all(v == 0 for v in drops.values())
+        assert importer_warnings(caplog) == [expected]
+
+
+class TestToolMinerMalformedRows:
+    """A malformed row is skipped; the rest of the history is still mined."""
+
+    GOOD = ("good", "cli", 1.0, MINEABLE_TURNS)
+
+    @pytest.mark.parametrize("raw", ["{}", '"str"', "5", '[1, "x"]', '[{"name": {"a": 1}}]'])
+    def test_malformed_tool_calls_in_state_db(self, raw, manifest, tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [
+            ("bad", "cli", 2.0, [
+                {"role": "user", "content": "List the files in the build directory"},
+                {"role": "assistant", "content": "", "tool_calls_raw": raw},
+            ]),
+            self.GOOD,
+        ])
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        candidates, drops = HermesToolImporter.extract_candidates(manifest)
+        assert [c["session_id"] for c in candidates] == ["good"]
+        assert drops["no_tool_calls"] == 1
+
+    def test_blob_content_in_state_db(self, manifest, tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [
+            ("bad", "cli", 2.0, [
+                {"role": "user", "content": b"List the files in the build directory"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"function": {"name": "list_directory"}}]},
+            ]),
+            self.GOOD,
+        ])
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        candidates, _drops = HermesToolImporter.extract_candidates(manifest)
+        assert [c["session_id"] for c in candidates] == ["good"]
+
+    @pytest.mark.parametrize("tool_calls", [{"name": "search_files"}, 5, "search_files"])
+    def test_non_list_tool_calls_in_legacy_json(self, tool_calls, manifest, session_dir):
+        _write_session(session_dir, "bad", [
+            {"role": "user", "content": "List the files in the build directory"},
+            {"role": "assistant", "content": "", "tool_calls": tool_calls},
+        ], session_id="bad")
+        _write_session(session_dir, "good", MINEABLE_TURNS, session_id="good")
+        candidates, drops = HermesToolImporter.extract_candidates(manifest)
+        assert [c["session_id"] for c in candidates] == ["good"]
+        assert drops["no_tool_calls"] == 1
 
 
 class TestImporterDedup:

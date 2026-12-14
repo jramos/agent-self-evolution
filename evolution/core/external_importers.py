@@ -28,12 +28,14 @@ import re
 from functools import lru_cache
 import random
 import sqlite3
+import stat
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import click
 import dspy
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress
 
 from evolution.core.config import EvolutionConfig
@@ -467,24 +469,48 @@ def _strip_model_switch_note(content: str) -> str:
     return _MODEL_SWITCH_NOTE.sub("", content, count=1)
 
 
-def _iter_hermes_sessions_from_db(db_path: Path) -> list[tuple[str, list[dict]]]:
+HermesDbStatus = Literal["absent", "unreadable", "empty", "ok"]
+
+_STATE_DB_BUSY_TIMEOUT_S = 5.0
+
+
+def _read_hermes_state_db(
+    db_path: Path,
+) -> tuple[HermesDbStatus, list[tuple[str, list[dict]]], Optional[BaseException]]:
     """Read ``(session_id, messages)`` for every session in a Hermes ``state.db``.
 
     ``state.db`` is the canonical store — modern ``hermes`` persists sessions here,
     not to ``sessions/*.json``. Mines ALL sessions: it never reads or filters
     ``sessions.source`` (that column records launch origin, not relevance; filtering
     it would starve mining). Each message is ``{"role", "content", "tool_calls"}``
-    with ``tool_calls`` decoded to a list (``None`` if absent/malformed) — the same
+    with ``tool_calls`` decoded to a list (``None`` if absent, malformed or not a list) — the same
     shape the JSON path yields, so both the skill and tool consumers are unchanged.
-    Read-only; any SQLite error abstains (returns ``[]``) so a locked/corrupt db
-    falls back to the JSON path.
+    Read-only. The returned status is ``absent`` (no such path entry), ``unreadable``
+    (present but not a regular file, or any stat/open/SQLite error), ``empty`` (every
+    query succeeded but no session had a user/assistant turn) or ``ok``. The third
+    element is the error behind ``unreadable`` (``None`` otherwise); a path that exists
+    but is not a regular file reports ``OSError("not a regular file")``.
     """
-    if not db_path.exists():
-        return []
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return []
+        db_path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", [], None
+    except OSError as exc:
+        return "unreadable", [], exc
+    try:
+        st = db_path.stat()
+    except OSError as exc:
+        return "unreadable", [], exc
+    if not stat.S_ISREG(st.st_mode):
+        return "unreadable", [], OSError("not a regular file")
+    try:
+        conn = sqlite3.connect(
+            db_path.absolute().as_uri() + "?mode=ro",
+            uri=True,
+            timeout=_STATE_DB_BUSY_TIMEOUT_S,
+        )
+    except sqlite3.Error as exc:
+        return "unreadable", [], exc
     out: list[tuple[str, list[dict]]] = []
     try:
         conn.row_factory = sqlite3.Row
@@ -504,6 +530,8 @@ def _iter_hermes_sessions_from_db(db_path: Path) -> list[tuple[str, list[dict]]]
                 if role not in ("user", "assistant"):
                     continue
                 content = m["content"] or ""
+                if not isinstance(content, str):
+                    continue
                 if role == "user":
                     content = _strip_model_switch_note(content)
                 raw_tc = m["tool_calls"]
@@ -513,22 +541,46 @@ def _iter_hermes_sessions_from_db(db_path: Path) -> list[tuple[str, list[dict]]]
                         tool_calls = json.loads(raw_tc)
                     except (json.JSONDecodeError, ValueError, TypeError):
                         tool_calls = None
+                if not isinstance(tool_calls, list):
+                    tool_calls = None
                 msgs.append({"role": role, "content": content, "tool_calls": tool_calls})
             if msgs:
                 out.append((session_id, msgs))
-    except sqlite3.Error:
-        return []
+    except sqlite3.Error as exc:
+        return "unreadable", [], exc
     finally:
         conn.close()
-    return out
+    return ("ok" if out else "empty"), out, None
+
+
+def _is_busy_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _unusable_db_suffix(status: HermesDbStatus, exc: Optional[BaseException]) -> str:
+    """The cause and remedy appended to the unusable-``state.db`` warning."""
+    suffix = f": {type(exc).__name__}: {exc}" if exc is not None else ""
+    if status == "empty":
+        suffix += " (move state.db aside to mine legacy session files)"
+    elif exc is not None and _is_busy_error(exc):
+        suffix += " (the database is busy; retry when Hermes is idle)"
+    return suffix
 
 
 def iter_hermes_sessions():
     """Yield ``(session_id, messages)`` for each Hermes session.
 
-    Reads the canonical SQLite ``state.db`` first; if it yields no sessions
-    (absent, empty, or unreadable) falls back to the legacy
-    ``~/.hermes/sessions/*.json`` files (newest-first by mtime). The yielded
+    Reads the canonical SQLite ``state.db``. Legacy ``~/.hermes/sessions/*.json``
+    files (newest-first by mtime) are read only when ``state.db`` is absent; a
+    present but unreadable or empty ``state.db`` yields nothing and logs one
+    warning, since stale legacy files would silently stand in for the real
+    history. The yielded
     ``messages`` is a list of ``{"role", "content", "tool_calls"}`` dicts —
     callers do their own pair / tool-call extraction. User turns have any
     leading Hermes model-switch note removed on both paths.
@@ -536,9 +588,19 @@ def iter_hermes_sessions():
     Shared by ``HermesSessionImporter`` (skill-path) and
     ``evolution.tools.session_mining`` (tool-path).
     """
-    db_sessions = _iter_hermes_sessions_from_db(HermesSessionImporter.STATE_DB)
-    if db_sessions:
+    status, db_sessions, exc = _read_hermes_state_db(HermesSessionImporter.STATE_DB)
+    if status == "ok":
         yield from db_sessions
+        return
+    if status != "absent":
+        logger.warning(
+            "Hermes state.db at %s is %s, so no Hermes sessions were mined; "
+            "legacy session files in %s were not read%s",
+            HermesSessionImporter.STATE_DB,
+            status,
+            HermesSessionImporter.SESSION_DIR,
+            _unusable_db_suffix(status, exc),
+        )
         return
 
     if not HermesSessionImporter.SESSION_DIR.exists():
@@ -826,6 +888,12 @@ def build_dataset_from_external(
         console.print(f"\n[bold]Importing from {label}...[/bold]")
         msgs = importer_cls.extract_messages()
         console.print(f"  Found {len(msgs)} messages")
+        if source == "hermes" and not msgs:
+            console.print(
+                f"  [yellow]No Hermes messages were mined from "
+                f"{escape(str(HermesSessionImporter.STATE_DB))}; "
+                f"if it is unusable, the warning above names the cause.[/yellow]"
+            )
         all_messages.extend(msgs)
 
     if not all_messages:

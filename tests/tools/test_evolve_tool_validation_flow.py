@@ -745,6 +745,35 @@ class TestEvalSourceSessiondb:
                 )
         assert exc_info.value.code == 1
 
+    @pytest.mark.parametrize("drops, expected, unexpected", [
+        ({"short_task": 0, "no_tool_calls": 0}, "No Hermes sessions were mined from {db}.",
+         "Drop breakdown"),
+        ({"short_task": 2, "no_tool_calls": 0}, "Drop breakdown: short_task=2.",
+         "No Hermes sessions were mined"),
+    ])
+    def test_sessiondb_empty_result_names_the_cause(
+        self, drops, expected, unexpected, temp_manifest: Path, tmp_path: Path
+    ):
+        with (
+            patch(
+                "evolution.tools.evolve_tool.build_tool_dataset_from_sessions",
+                return_value=(EvalDataset(), drops),
+            ),
+            patch("evolution.tools.evolve_tool.console") as console,
+            pytest.raises(SystemExit),
+        ):
+            evolve(
+                tool_name="search_files",
+                manifest_path=temp_manifest,
+                iterations=1,
+                eval_source="sessiondb",
+                output_dir=tmp_path / "run",
+            )
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
+        assert "only Hermes session history (state.db) is mined" in printed
+        assert expected.format(db=HermesSessionImporter.STATE_DB) in printed
+        assert unexpected not in printed
+
     def test_sessiondb_dry_run_skips_judge_and_gepa(self, temp_manifest: Path, tmp_path: Path):
         """Dry-run on the sessiondb path runs only the (free) importer; the
         judge and GEPA must never be constructed. Tripwires both."""

@@ -69,9 +69,10 @@ def _extract_tool_name(tool_call: dict) -> Optional[str]:
     function = tool_call.get("function")
     if isinstance(function, dict):
         name = function.get("name")
-        if name:
+        if isinstance(name, str) and name:
             return name
-    return tool_call.get("name")
+    name = tool_call.get("name")
+    return name if isinstance(name, str) and name else None
 
 
 class HermesToolImporter:
@@ -181,8 +182,8 @@ def _find_invoked_tool(messages: list[dict], start: int) -> Optional[str]:
             return None
         if role != "assistant":
             continue
-        tool_calls = messages[j].get("tool_calls") or []
-        if not tool_calls:
+        tool_calls = messages[j].get("tool_calls")
+        if not isinstance(tool_calls, list) or not tool_calls:
             continue
         last = tool_calls[-1]
         if isinstance(last, dict):

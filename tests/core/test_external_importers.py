@@ -16,6 +16,8 @@ Tests cover:
 
 import hashlib
 import json
+import logging
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -42,8 +44,24 @@ from evolution.core.external_importers import (
     VALID_DIFFICULTIES,
     MIN_DATASET_SIZE,
 )
+from evolution.core import external_importers
 from evolution.core.dataset_builder import EvalExample
-from tests.hermes_state_db import make_hermes_state_db, populate_hermes_home, pin_hermes_home
+from tests.hermes_state_db import (
+    BUSY_HINT,
+    EMPTY_KINDS,
+    FIFO_KIND,
+    MINEABLE_TURNS,
+    UNREADABLE_KINDS,
+    WAL_ONLY_SESSION,
+    call_with_deadline,
+    expected_unusable_warning,
+    importer_warnings,
+    make_hermes_state_db,
+    pin_hermes_home,
+    populate_hermes_home,
+    state_db_of_kind,
+    write_legacy_session,
+)
 
 
 
@@ -745,22 +763,146 @@ class TestIterHermesSessionsFromDb:
         _, msg_list = list(iter_hermes_sessions())[0]
         assert [m["tool_calls"] for m in msg_list if m["role"] == "assistant"] == [None]
 
-    def test_falls_back_to_json_when_db_empty(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("raw", ["{}", '"str"', "5"])
+    def test_non_list_tool_calls_become_none(self, raw, tmp_path, monkeypatch):
         db = tmp_path / "state.db"
-        make_hermes_state_db(db, [])  # tables exist, no rows
+        make_hermes_state_db(db, [
+            ("s1", "cli", 1.0, [
+                {"role": "user", "content": "Do the thing with enough length"},
+                {"role": "assistant", "content": "x", "tool_calls_raw": raw},
+            ]),
+        ])
         monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
-        json_dir = tmp_path / "sessions"
-        json_dir.mkdir()
-        (json_dir / "s.json").write_text(json.dumps({
-            "session_id": "from-json",
-            "messages": [
-                {"role": "user", "content": "JSON fallback task with length"},
-                {"role": "assistant", "content": "from json"},
-            ],
-        }))
-        monkeypatch.setattr(HermesSessionImporter, "SESSION_DIR", json_dir)
-        msgs = HermesSessionImporter.extract_messages()
-        assert len(msgs) == 1 and msgs[0]["session_id"] == "from-json"
+        _, msg_list = list(iter_hermes_sessions())[0]
+        assert [m["tool_calls"] for m in msg_list if m["role"] == "assistant"] == [None]
+
+    def test_non_text_content_rows_are_skipped(self, tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [
+            ("blob", "cli", 2.0, [
+                {"role": "user", "content": b"\x00\xffbinary prompt"},
+                {"role": "user", "content": "Summarize the release notes please"},
+                {"role": "assistant", "content": None,
+                 "tool_calls": [{"function": {"name": "read_file"}}]},
+            ]),
+            ("good", "cli", 1.0, MINEABLE_TURNS),
+        ])
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        sessions = dict(iter_hermes_sessions())
+        assert sessions["blob"] == [
+            {"role": "user", "content": "Summarize the release notes please", "tool_calls": None},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"function": {"name": "read_file"}}]},
+        ]
+        assert [m["content"] for m in sessions["good"]] == [m["content"] for m in MINEABLE_TURNS]
+
+
+class TestStateDbBoundary:
+    @pytest.mark.parametrize("kind", UNREADABLE_KINDS)
+    def test_unreadable_db_mines_nothing_and_warns_once(self, kind, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(external_importers, "_STATE_DB_BUSY_TIMEOUT_S", 0.05)
+        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        with state_db_of_kind(kind, tmp_path) as db, caplog.at_level(logging.WARNING):
+            monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+            assert call_with_deadline(5, HermesSessionImporter.extract_messages) == []
+            expected = expected_unusable_warning(kind, db, HermesSessionImporter.SESSION_DIR)
+        assert importer_warnings(caplog) == [expected]
+
+    @pytest.mark.parametrize("exc, busy", [
+        (sqlite3.OperationalError("database is locked"), True),
+        (sqlite3.OperationalError("database table is locked"), True),
+        (sqlite3.OperationalError("the database is busy"), True),
+        (sqlite3.OperationalError("no such table: sessions"), False),
+        (sqlite3.DatabaseError("database is locked"), False),
+    ])
+    def test_busy_hint_falls_back_to_the_message(self, exc, busy):
+        """Hand-built errors carry no ``sqlite_errorcode``, as every error does on Python 3.10."""
+        suffix = external_importers._unusable_db_suffix("unreadable", exc)
+        assert suffix.endswith(BUSY_HINT) is busy
+
+    @pytest.mark.parametrize("kind", ["directory", FIFO_KIND])
+    def test_non_regular_file_is_never_opened_by_sqlite(
+        self, kind, tmp_path, monkeypatch, caplog
+    ):
+        def refuse(*args, **kwargs):
+            pytest.fail("sqlite3.connect was called on a non-regular file")
+
+        with state_db_of_kind(kind, tmp_path) as db, caplog.at_level(logging.WARNING):
+            monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+            monkeypatch.setattr(external_importers.sqlite3, "connect", refuse)
+            assert call_with_deadline(5, HermesSessionImporter.extract_messages) == []
+        assert importer_warnings(caplog) == [
+            f"Hermes state.db at {db} is unreadable, so no Hermes sessions were mined; "
+            f"legacy session files in {HermesSessionImporter.SESSION_DIR} were not read: "
+            "OSError: not a regular file"
+        ]
+
+    @pytest.mark.parametrize("kind", EMPTY_KINDS)
+    def test_empty_db_mines_nothing_and_warns_once(self, kind, tmp_path, monkeypatch, caplog):
+        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        with state_db_of_kind(kind, tmp_path) as db, caplog.at_level(logging.WARNING):
+            monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+            assert HermesSessionImporter.extract_messages() == []
+            expected = expected_unusable_warning(kind, db, HermesSessionImporter.SESSION_DIR)
+        assert expected.endswith("were not read (move state.db aside to mine legacy session files)")
+        assert importer_warnings(caplog) == [expected]
+
+    def test_sessions_without_messages_beside_a_valid_session(self, tmp_path, monkeypatch, caplog):
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [("bare", "cli", 2.0, []), ("s1", "cli", 1.0, MINEABLE_TURNS)])
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        status, sessions, cause = external_importers._read_hermes_state_db(db)
+        assert (status, [sid for sid, _ in sessions], cause) == ("ok", ["s1"], None)
+        with caplog.at_level(logging.WARNING):
+            assert [sid for sid, _ in iter_hermes_sessions()] == ["s1"]
+        assert importer_warnings(caplog) == []
+
+    def test_valid_symlink_is_read(self, tmp_path, monkeypatch, caplog):
+        with state_db_of_kind("valid_symlink", tmp_path) as db, caplog.at_level(logging.WARNING):
+            monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+            ids = [m["session_id"] for m in HermesSessionImporter.extract_messages()]
+        assert ids == ["s1"]
+        assert importer_warnings(caplog) == []
+
+    def test_wal_db_with_an_open_writer_is_read(self, tmp_path, monkeypatch, caplog):
+        with state_db_of_kind("wal_concurrent_writer", tmp_path) as db, \
+                caplog.at_level(logging.WARNING):
+            assert WAL_ONLY_SESSION.encode() not in db.read_bytes()
+            assert WAL_ONLY_SESSION.encode() in Path(f"{db}-wal").read_bytes()
+            status, sessions, cause = call_with_deadline(
+                5, lambda: external_importers._read_hermes_state_db(db)
+            )
+        assert (status, cause) == ("ok", None)
+        assert [sid for sid, _ in sessions] == [WAL_ONLY_SESSION, "s1"]
+        assert importer_warnings(caplog) == []
+
+    @pytest.mark.parametrize("kind", ["missing", "parent_is_file"])
+    def test_absent_db_reads_legacy_without_warning(self, kind, tmp_path, monkeypatch, caplog):
+        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        if kind == "missing":
+            db = tmp_path / "nowhere" / "state.db"
+        else:
+            (tmp_path / "afile").write_text("x")
+            db = tmp_path / "afile" / "state.db"
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        with caplog.at_level(logging.WARNING):
+            ids = [m["session_id"] for m in HermesSessionImporter.extract_messages()]
+        assert ids == ["legacy-should-not-be-read"]
+        assert importer_warnings(caplog) == []
+
+    @pytest.mark.parametrize("name", ["a b", "q?x", "h#x", "p%20x", "ünï"])
+    def test_special_character_paths_open_read_only(self, name, tmp_path, monkeypatch):
+        db = tmp_path / name / "state.db"
+        make_hermes_state_db(db, [("s1", "cli", 1.0, MINEABLE_TURNS)])
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        assert [m["session_id"] for m in HermesSessionImporter.extract_messages()] == ["s1"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted(["home", name])
+
+    def test_relative_state_db_path(self, tmp_path, monkeypatch):
+        make_hermes_state_db(tmp_path / "rel" / "state.db", [("s1", "cli", 1.0, MINEABLE_TURNS)])
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", Path("rel/state.db"))
+        assert [m["session_id"] for m in HermesSessionImporter.extract_messages()] == ["s1"]
 
 
 class TestSkillNameMatching:
@@ -930,6 +1072,45 @@ class TestBuildDataset:
         assert (output / "train.jsonl").exists()
         assert (output / "val.jsonl").exists()
         assert (output / "holdout.jsonl").exists()
+
+    @pytest.mark.parametrize("hermes_messages, expect_hint", [
+        ([], True),
+        ([{"task_input": "categorize batch 0 into topics", "source": "hermes"}], False),
+    ])
+    def test_points_at_state_db_when_hermes_yields_nothing(
+        self, hermes_messages, expect_hint, tmp_path, monkeypatch, capsys
+    ):
+        from rich.console import Console
+
+        monkeypatch.setattr(external_importers, "console", Console(width=1000))
+        with patch.object(HermesSessionImporter, "extract_messages", return_value=hermes_messages), \
+             patch.object(RelevanceFilter, "filter_and_score", return_value=[]):
+            build_dataset_from_external(
+                skill_name="categorize",
+                skill_text="Sort text into topics.",
+                sources=["hermes"],
+                output_path=tmp_path / "output",
+                model="test-model",
+            )
+        hint = (
+            f"No Hermes messages were mined from {HermesSessionImporter.STATE_DB}; "
+            "if it is unusable, the warning above names the cause."
+        )
+        assert (hint in capsys.readouterr().out) is expect_hint
+
+    def test_no_state_db_hint_when_hermes_is_not_requested(self, tmp_path, monkeypatch, capsys):
+        from rich.console import Console
+
+        monkeypatch.setattr(external_importers, "console", Console(width=1000))
+        with patch.object(ClaudeCodeImporter, "extract_messages", return_value=[]):
+            build_dataset_from_external(
+                skill_name="categorize",
+                skill_text="Sort text into topics.",
+                sources=["claude-code"],
+                output_path=tmp_path / "output",
+                model="test-model",
+            )
+        assert "state.db" not in capsys.readouterr().out
 
     def test_uses_configured_ratios_not_hardcoded_50_25(self, tmp_path):
         """Sessiondb path was hardcoded 50/25/25; must now match the synthetic
