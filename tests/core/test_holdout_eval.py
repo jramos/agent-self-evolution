@@ -93,6 +93,34 @@ def failing_scorer(
     return fake
 
 
+def failing_rows_scorer(
+    fails: Callable[[str], bool],
+    calls: list[str],
+    error: Callable[[], BaseException] = lambda: RuntimeError("judge outage"),
+):
+    """`failing_scorer` for callers of score_holdout_rows: row 0 raises `error()` for selected descriptions.
+
+    Runs the real score_holdout_rows, so the on_unscored contract and the
+    caller's `detail` are the production ones.
+    """
+
+    def fake(module, examples, metric, lm, *, on_unscored, detail=None, num_threads=4, label=None):
+        text = module.description_text
+        calls.append(text)
+
+        def scripted(example, prediction) -> float:
+            if example is examples[0] and fails(text):
+                raise error()
+            return 0.5
+
+        return score_holdout_rows(
+            lambda **_: dspy.Prediction(), examples, scripted, None,
+            on_unscored=on_unscored, detail=detail, num_threads=num_threads, label=label,
+        )
+
+    return fake
+
+
 class TestMatchesEvaluate:
     def test_same_mean_and_rows_as_dspy_evaluate(self):
         module = RaiseOnRow(3)

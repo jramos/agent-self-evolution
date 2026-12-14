@@ -17,7 +17,7 @@ from evolution.core.lm_timing_callback import CostCeilingExceeded
 from evolution.core.pr_automation import PRResult
 from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
 from evolution.tools import evolve_tool
-from tests.core.test_holdout_eval import failing_scorer
+from tests.core.test_holdout_eval import failing_rows_scorer
 from tests.tools.test_evolve_tool_cl_aware_gate import (
     _EVOLVED_DESCRIPTION,
     _healthy_report,
@@ -53,8 +53,8 @@ def _run(manifest_path: Path, run_dir: Path, *, skip: bool, scorer) -> tuple[obj
     with _patch_stack(sat_report=_healthy_report(), fake_cache=None), \
             patch.object(evolve_tool, "saturation_preflight", new=_real_preflight), \
             patch.object(evolve_tool, "_holdout_evaluate_with_metric", new=_real_delegate), \
-            patch.object(evolve_tool, "score_holdout", new=scorer), \
-            patch.object(saturation_check, "score_holdout", new=scorer), \
+            patch.object(evolve_tool, "score_holdout_rows", new=scorer), \
+            patch.object(saturation_check, "score_holdout_rows", new=scorer), \
             patch.object(evolve_tool.dspy, "GEPA", new=gepa), \
             patch.multiple(evolve_tool, **side_effects):
         result = _run_evolve(
@@ -99,7 +99,7 @@ def test_incomplete_arm_aborts_without_a_verdict(
     calls: list[str] = []
 
     result, gepa, side_effects = _run(
-        temp_manifest, run_dir, skip=skip, scorer=failing_scorer(fails, calls),
+        temp_manifest, run_dir, skip=skip, scorer=failing_rows_scorer(fails, calls),
     )
 
     assert result == {"decision": "aborted", "reason": "holdout_incomplete"}
@@ -119,6 +119,7 @@ def test_incomplete_arm_aborts_without_a_verdict(
     assert "total_usd" in payload["cost_summary"]
     assert payload["artifact_type"] == "tool_description"
     assert payload["target_tool"] == "search_files"
+    assert "neighbor_routing" not in payload
     assert (run_dir / "evolved_FAILED.json").exists() is saved
     if saved:
         assert _failed_description(run_dir) == _EVOLVED_DESCRIPTION
@@ -140,7 +141,7 @@ def test_abort_records_no_exception_message(
     temp_manifest: Path, tmp_path: Path, capsys,  # noqa: F811
 ):
     run_dir = tmp_path / "run"
-    scorer = failing_scorer(_is_evolved, [], error=lambda: RuntimeError("sk-SECRET-123"))
+    scorer = failing_rows_scorer(_is_evolved, [], error=lambda: RuntimeError("sk-SECRET-123"))
 
     _run(temp_manifest, run_dir, skip=False, scorer=scorer)
 
@@ -157,7 +158,7 @@ def test_cost_ceiling_inside_the_holdout_is_a_cost_abort(
     temp_manifest: Path, tmp_path: Path,  # noqa: F811
 ):
     run_dir = tmp_path / "run"
-    scorer = failing_scorer(_is_evolved, [], error=lambda: CostCeilingExceeded(10.0, 5.0))
+    scorer = failing_rows_scorer(_is_evolved, [], error=lambda: CostCeilingExceeded(10.0, 5.0))
 
     result, _, _ = _run(temp_manifest, run_dir, skip=False, scorer=scorer)
 
@@ -181,7 +182,7 @@ def test_failed_variant_write_error_keeps_the_abort(
 
     monkeypatch.setattr(Path, "write_text", write_text)
 
-    result, _, _ = _run(temp_manifest, run_dir, skip=False, scorer=failing_scorer(_is_evolved, []))
+    result, _, _ = _run(temp_manifest, run_dir, skip=False, scorer=failing_rows_scorer(_is_evolved, []))
 
     payload = json.loads((run_dir / "gate_decision.json").read_text())
     assert result == {"decision": "aborted", "reason": "holdout_incomplete"}

@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+from evolution.core.holdout_eval import HoldoutRows
 from evolution.tools.evolve_tool import main as evolve_tool_main
 
 
@@ -85,7 +86,7 @@ class TestSaturationPreflightCLI:
             "evolution.tools.evolve_tool._candidate_description", return_value="evolved desc"
         ), patch(
             "evolution.tools.evolve_tool._holdout_evaluate_with_metric",
-            return_value=(0.6, [0.6] * 10),
+            return_value=HoldoutRows(0.6, [0.6] * 10),
         ):
             runner = CliRunner()
             runner.invoke(
@@ -128,7 +129,7 @@ class TestSaturationPreflightCLI:
         ), patch(
             "evolution.tools.evolve_tool._holdout_evaluate_with_metric"
         ) as mock_holdout_eval:
-            mock_holdout_eval.return_value = (0.6, [0.6] * 10)
+            mock_holdout_eval.return_value = HoldoutRows(0.6, [0.6] * 10)
             runner = CliRunner()
             runner.invoke(
                 evolve_tool_main,
@@ -253,7 +254,7 @@ class TestSaturationPreflightCLI:
         ), patch(
             "evolution.tools.evolve_tool._holdout_evaluate_with_metric"
         ) as mock_holdout_eval:
-            mock_holdout_eval.return_value = (0.6, [0.6] * 10)
+            mock_holdout_eval.return_value = HoldoutRows(0.6, [0.6] * 10)
             runner = CliRunner()
             runner.invoke(
                 evolve_tool_main,
@@ -301,7 +302,7 @@ class TestSaturationPreflightCLI:
         ), patch(
             "evolution.tools.evolve_tool._holdout_evaluate_with_metric"
         ) as mock_holdout_eval:
-            mock_holdout_eval.return_value = (0.6, [0.6] * 10)
+            mock_holdout_eval.return_value = HoldoutRows(0.6, [0.6] * 10)
             runner = CliRunner()
             runner.invoke(
                 evolve_tool_main,
@@ -363,7 +364,7 @@ class TestGepaMinibatchSizeFlag:
             "evolution.tools.evolve_tool._candidate_description", return_value="evolved desc"
         ), patch(
             "evolution.tools.evolve_tool._holdout_evaluate_with_metric",
-            return_value=(0.6, [0.6] * 10),
+            return_value=HoldoutRows(0.6, [0.6] * 10),
         ):
             runner = CliRunner()
             result = runner.invoke(

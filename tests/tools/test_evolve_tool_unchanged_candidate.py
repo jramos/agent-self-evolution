@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from evolution.core.constraints import ConstraintResult
+from evolution.core.holdout_eval import HoldoutRows
 from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
 from evolution.tools.hermes_source import HermesToolSource
 from evolution.tools.tool_source import MCPManifestSource
@@ -40,7 +41,7 @@ def _run_healthy(manifest: Path, run_dir: Path, evolved: str, **extra) -> MagicM
         evolved_description=evolved, holdout_evolved_mean=0.5,
     ), patch(
         "evolution.tools.evolve_tool._holdout_evaluate_with_metric",
-        return_value=(0.5, [0.5] * 10),
+        return_value=HoldoutRows(0.5, [0.5] * 10),
     ) as holdout_eval:
         _run_evolve(manifest_path=manifest, output_dir=run_dir, extra_kwargs=extra or None)
     return holdout_eval

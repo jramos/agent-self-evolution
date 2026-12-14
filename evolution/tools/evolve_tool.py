@@ -104,8 +104,16 @@ from evolution.core.power_report import (
     format_power_line,
     write_power_diagnostics,
 )
-from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete, score_holdout
+from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete, HoldoutRows, score_holdout_rows
 from evolution.core.stats import paired_bootstrap
+from evolution.tools.neighbor_routing import (
+    NeighborRowsMisaligned,
+    chosen_tool_reader,
+    format_neighbor_line,
+    neighbor_routing_report,
+    row_hash,
+    unavailable_block,
+)
 from evolution.tools.session_mining import (
     HermesToolImporter,
     build_tool_dataset_from_sessions,
@@ -160,9 +168,10 @@ def _candidate_description(candidate: Any, target_tool_name: str) -> str:
 def _build_examples(eval_examples: list, *, for_module: bool) -> list[dspy.Example]:
     """Convert EvalExamples to dspy.Examples.
 
-    `task_input` and `expected_behavior` are always populated so the metric
-    can read them. `for_module=True` flips the input field to `task` so the
-    ToolModule.forward signature receives the right kwarg.
+    `task_input`, `expected_behavior` and `source` are always populated so the
+    metric and the neighbor-routing reader can read them. `for_module=True`
+    flips the input field to `task` so the ToolModule.forward signature
+    receives the right kwarg.
     """
     input_field = "task" if for_module else "task_input"
     out = []
@@ -172,6 +181,7 @@ def _build_examples(eval_examples: list, *, for_module: bool) -> list[dspy.Examp
                 task=ex.task_input,
                 task_input=ex.task_input,
                 expected_behavior=ex.expected_behavior,
+                source=ex.source,
             ).with_inputs(input_field)
         )
     return out
@@ -256,10 +266,45 @@ def _holdout_evaluate_with_metric(
     metric,
     lm,
     *,
+    manifest: ToolManifest,
     label: Optional[str] = None,
-) -> tuple[float, list[float]]:
-    """Score `module` on the holdout; returns (mean, per_example) for the bootstrap."""
-    return score_holdout(module, holdout_examples, metric, lm, on_unscored="raise", label=label)
+) -> HoldoutRows:
+    """Score `module` on the holdout, recording each row's chosen tool beside its score."""
+    return score_holdout_rows(
+        module, holdout_examples, metric, lm,
+        on_unscored="raise", detail=chosen_tool_reader(manifest), label=label,
+    )
+
+
+def _neighbor_routing_block(
+    dataset: EvalDataset,
+    baseline_choices: Optional[list[Any]],
+    evolved_choices: Optional[list[Any]],
+    *,
+    manifest: ToolManifest,
+    target: str,
+) -> dict[str, Any]:
+    """The report-only neighbor_routing block, or an unavailable block saying why there is none."""
+    if baseline_choices is None or evolved_choices is None:
+        logger.warning("Neighbor routing unavailable: no per-row tool choices recorded.")
+        return unavailable_block("choices_unavailable", target=target)
+    try:
+        holdout = dataset.holdout
+        return neighbor_routing_report(
+            [ex.expected_behavior for ex in holdout],
+            [row_hash(ex.task_input, ex.expected_behavior, ex.source) for ex in holdout],
+            baseline_choices,
+            evolved_choices,
+            manifest=manifest,
+            target=target,
+            label_source=",".join(sorted({ex.source for ex in holdout})),
+        )
+    except NeighborRowsMisaligned as exc:
+        logger.error("Neighbor routing rows misaligned: %s", exc)
+        return unavailable_block("misaligned_rows", target=target)
+    except Exception:
+        logger.exception("Neighbor routing report failed; recording it unavailable.")
+        return unavailable_block("report_error", target=target)
 
 
 def _emit_patch(baseline_text: str, evolved_text: str, path: Path) -> str:
@@ -786,6 +831,7 @@ def evolve(
                 )
 
             cached_baseline_holdout_per_example: Optional[list[float]] = None
+            cached_baseline_holdout_choices: Optional[list[Any]] = None
             preflight_band: Optional[str] = None
             cached_baseline_cl_per_example: Optional[list[float]] = None
             preflight_holdout_score: Optional[float] = None
@@ -806,6 +852,7 @@ def evolve(
                         closed_loop_cache=closed_loop_cache,
                         baseline_artifact_text=baseline_description,
                         suite_path=closed_loop_suite_path,
+                        holdout_detail=chosen_tool_reader(manifest),
                     )
                 except HoldoutIncomplete as exc:
                     write_holdout_incomplete_abort(
@@ -852,6 +899,7 @@ def evolve(
                 else:
                     render_saturation_panel(sat_report, console=console)
                 cached_baseline_holdout_per_example = sat_report.holdout_per_example
+                cached_baseline_holdout_choices = sat_report.holdout_details
                 # Preserve preflight outputs for the deploy gate's CL-primary
                 # path. None when --no-saturation-check was passed (sat_report
                 # itself doesn't exist in that case; handled by initialization
@@ -1027,14 +1075,21 @@ def evolve(
                 if cached_baseline_holdout_per_example is not None:
                     baseline_per_example = cached_baseline_holdout_per_example
                     avg_baseline = sum(baseline_per_example) / len(baseline_per_example)
+                    baseline_choices = cached_baseline_holdout_choices
                 else:
-                    avg_baseline, baseline_per_example = _holdout_evaluate_with_metric(
-                        baseline_module, holdout_examples, metric, lm, label=holdout_arm,
+                    baseline_rows = _holdout_evaluate_with_metric(
+                        baseline_module, holdout_examples, metric, lm,
+                        manifest=manifest, label=holdout_arm,
                     )
+                    avg_baseline, baseline_per_example = baseline_rows.mean, baseline_rows.per_example
+                    baseline_choices = baseline_rows.details
                 holdout_arm = "evolved"
-                avg_evolved, evolved_per_example = _holdout_evaluate_with_metric(
-                    optimized_module, holdout_examples, metric, lm, label=holdout_arm,
+                evolved_rows = _holdout_evaluate_with_metric(
+                    optimized_module, holdout_examples, metric, lm,
+                    manifest=manifest, label=holdout_arm,
                 )
+                avg_evolved, evolved_per_example = evolved_rows.mean, evolved_rows.per_example
+                evolved_choices = evolved_rows.details
             except HoldoutIncomplete as exc:
                 write_holdout_incomplete_abort(
                     exc,
@@ -1254,6 +1309,11 @@ def evolve(
                 console.print(f"  [{color}]{icon} {c.constraint_name}[/{color}]: {c.message}")
                 if not c.passed:
                     growth_pass = False
+            neighbor_block = _neighbor_routing_block(
+                dataset, baseline_choices, evolved_choices, manifest=manifest, target=tool_name,
+            )
+            neighbor_style = "yellow" if neighbor_block.get("lost") else "dim"
+            console.print(f"  [{neighbor_style}]{escape(format_neighbor_line(neighbor_block))}[/{neighbor_style}]")
 
             # Runs in every band, CL-primary included: that gate checks a net
             # pass-count gain, which can hide one lost task behind another win.
@@ -1421,6 +1481,7 @@ def evolve(
                 "avg_evolved": avg_evolved,
                 "bootstrap": bootstrap,
                 "win_loss": _compute_win_loss(baseline_per_example, evolved_per_example),
+                "neighbor_routing": neighbor_block,
                 "failed_constraints": [c.constraint_name for c in growth_constraints if not c.passed],
                 "messages": [c.message for c in growth_constraints if not c.passed],
                 "knee_point": knee_payload,
