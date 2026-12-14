@@ -1,7 +1,9 @@
 import functools
 import logging
 import math
+import random
 import threading
+import time
 from types import SimpleNamespace
 from typing import Callable
 
@@ -11,7 +13,7 @@ from dspy.utils.exceptions import AdapterParseError
 from dspy.utils.parallelizer import ParallelExecutor
 
 from evolution.core import holdout_eval
-from evolution.core.holdout_eval import HoldoutIncomplete, score_holdout
+from evolution.core.holdout_eval import HoldoutIncomplete, score_holdout, score_holdout_rows
 
 
 def examples(n: int) -> list:
@@ -445,4 +447,113 @@ class TestHoldoutIncompleteInvariants:
         with pytest.raises(ValueError):
             HoldoutIncomplete(
                 n_total=5, failed_indices=failed_indices, exception_types=exception_types,
+            )
+
+
+class TestRowDetails:
+    def test_details_index_aligned_threads4(self):
+        class Jitter(Echo):
+            def __call__(self, **kw):
+                time.sleep(random.Random(int(kw["q"])).uniform(0, 0.02))
+                return super().__call__(**kw)
+
+        rows = score_holdout_rows(
+            Jitter(), examples(20), lambda ex, p: int(ex.q) / 100, None,
+            num_threads=4, on_unscored="raise", detail=lambda ex, p: ex.q,
+        )
+
+        assert rows.details == [str(i) for i in range(20)]
+        assert rows.per_example == [i / 100 for i in range(20)]
+
+    def test_detail_sees_the_prediction(self):
+        rows = score_holdout_rows(
+            Echo(), examples(3), half, None, on_unscored="raise", detail=lambda ex, p: p.a,
+        )
+
+        assert rows.details == ["0", "1", "2"]
+
+    def test_no_detail_gives_none(self):
+        assert score_holdout_rows(
+            Echo(), examples(2), half, None, on_unscored="raise",
+        ).details is None
+
+    def test_detail_from_same_attempt_as_score_on_straggler(self, monkeypatch):
+        monkeypatch.setattr(
+            holdout_eval, "ParallelExecutor", functools.partial(ParallelExecutor, timeout=0.05),
+        )
+        lock = threading.Lock()
+        attempts: list[int] = []
+        release = threading.Event()
+        first_done = threading.Event()
+
+        class Straggler(Echo):
+            def __call__(self, **kw):
+                if kw["q"] != "0":
+                    return super().__call__(**kw)
+                with lock:
+                    attempts.append(1)
+                    first = len(attempts) == 1
+                if first:
+                    try:
+                        assert release.wait(30), "first attempt never released"
+                        return dspy.Prediction(a="first")
+                    finally:
+                        first_done.set()
+                return dspy.Prediction(a="second")
+
+        def metric(ex, p):
+            return 0.1 if p.a == "first" else 0.9
+
+        try:
+            rows = score_holdout_rows(
+                Straggler(), examples(2), metric, None,
+                on_unscored="raise", detail=lambda ex, p: p.a,
+            )
+            assert (rows.per_example[0], rows.details[0]) == (0.9, "second")
+        finally:
+            release.set()
+
+        assert len(attempts) == 2
+        assert first_done.wait(30)
+        assert (rows.per_example[0], rows.details[0]) == (0.9, "second")
+
+    def test_raising_detail_marks_row_unscored(self):
+        def detail(ex, p):
+            if ex.q == "1":
+                raise KeyError("x")
+            return ex.q
+
+        with pytest.raises(HoldoutIncomplete) as err:
+            score_holdout_rows(
+                Echo(), examples(3), half, None, on_unscored="raise", detail=detail,
+            )
+        assert err.value.failed_indices == (1,)
+        assert dict(err.value.exception_types) == {"KeyError": 1}
+
+        rows = score_holdout_rows(
+            Echo(), examples(3), half, None, on_unscored="score_zero", detail=detail,
+        )
+        assert rows.per_example == [0.5, 0.0, 0.5]
+        assert rows.details == ["0", None, "2"]
+
+    def test_score_holdout_is_rows_without_details(self):
+        got = score_holdout(RaiseOnRow(1), examples(3), half, None, on_unscored="score_zero")
+        rows = score_holdout_rows(
+            RaiseOnRow(1), examples(3), half, None, on_unscored="score_zero",
+        )
+
+        assert got == (0.3333, [0.5, 0.0, 0.5])
+        assert got == (rows.mean, rows.per_example)
+
+    @pytest.mark.parametrize("num_threads", [1, 4])
+    def test_base_exception_in_detail_propagates(self, num_threads):
+        def detail(ex, p):
+            if ex.q == "1":
+                raise _Kill()
+            return ex.q
+
+        with pytest.raises(_Kill):
+            score_holdout_rows(
+                Echo(), examples(3), half, None,
+                on_unscored="score_zero", num_threads=num_threads, detail=detail,
             )
