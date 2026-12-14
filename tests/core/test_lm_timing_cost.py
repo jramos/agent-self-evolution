@@ -17,13 +17,20 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import litellm
 import pytest
+from dspy.clients.base_lm import BaseLM
+from litellm import ModelResponse, Usage
 
+import evolution.core.lm_timing_callback as ltc
 from evolution.core.lm_timing_callback import (
+    _CALL_CONTEXT,
     COST_LEDGER,
     CostCeilingExceeded,
     CostLedger,
+    _CallContext,
     _log_litellm_cost,
+    _record_response,
     uncaptured_cost_note,
 )
 
@@ -367,23 +374,14 @@ class TestCostCeiling:
 
             def forward(self, *args, **kwargs):
                 called["forward"] = True
-                return SimpleNamespace(
-                    choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
-                    usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0),
+                return ModelResponse(
                     model="stub",
+                    choices=[{"message": {"role": "assistant", "content": "ok"}}],
+                    usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
                 )
 
-        stub = _StubLM(model="stub")
-        # Doesn't raise from the patch (forward may or may not succeed,
-        # but the patch itself should not interfere).
-        try:
-            stub(prompt="hello")
-        except CostCeilingExceeded:
-            pytest.fail("patched __call__ raised CostCeilingExceeded when no abort was pending")
-        except Exception:
-            # Other downstream errors are acceptable for this test — we
-            # only care that the cost-ceiling guard didn't fire.
-            pass
+        assert _StubLM(model="stub")(prompt="hello") == ["ok"]
+        assert called["forward"] is True
 
 
 class TestAgentCostCapture:
@@ -659,3 +657,154 @@ class TestUncapturedNote:
     )
     def test_note(self, summary, expected):
         assert uncaptured_cost_note(summary) == expected
+
+
+def _model_response() -> ModelResponse:
+    return ModelResponse(
+        model="gpt-4o-mini",
+        choices=[{"message": {"role": "assistant", "content": "hi"}}],
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+
+
+class _StubLM(BaseLM):
+    def __init__(self, response_factory=_model_response):
+        super().__init__(model="openai/gpt-4o-mini", cache=False)
+        self._response_factory = response_factory
+
+    def forward(self, prompt=None, messages=None, **kwargs):
+        return self._response_factory()
+
+
+@pytest.fixture
+def guarded_ledger(monkeypatch):
+    monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+    COST_LEDGER.reset()
+    with patch(
+        "evolution.core.lm_timing_callback.litellm.completion_cost",
+        return_value=0.25,
+    ):
+        yield COST_LEDGER
+    COST_LEDGER.reset()
+
+
+class TestGuardRecording:
+    """The BaseLM guard records each call's cost from the raw response, in
+    the calling thread, before the call returns."""
+
+    def test_cache_hit_records_nothing(self, guarded_ledger):
+        def cached():
+            response = _model_response()
+            response.cache_hit = True
+            return response
+
+        assert _StubLM(cached)("p") == ["hi"]
+        assert guarded_ledger.summary()["by_model"] == {}
+
+    def test_priced_cost_equals_completion_cost(self, guarded_ledger):
+        assert _StubLM()("p") == ["hi"]
+        s = guarded_ledger.summary()
+        assert s["total_usd"] == 0.25
+        assert s["by_model"]["gpt-4o-mini"]["calls"] == 1
+        assert s["by_model"]["gpt-4o-mini"]["tokens_out"] == 5
+
+    def test_cost_recorded_even_if_processing_raises(self, guarded_ledger):
+        class _UnparseableLM(_StubLM):
+            def _process_completion(self, response, merged_kwargs):
+                raise ValueError("unparseable output")
+
+        with pytest.raises(ValueError, match="unparseable output"):
+            _UnparseableLM()("p")
+        assert guarded_ledger.summary()["total_usd"] == 0.25
+
+    def test_recording_off_until_registered(self, guarded_ledger, monkeypatch):
+        monkeypatch.setattr(ltc, "_COST_RECORDING", False)
+        _StubLM()("p")
+        assert guarded_ledger.summary()["by_model"] == {}
+
+    def test_register_turns_recording_on(self, guarded_ledger, monkeypatch):
+        monkeypatch.setattr(ltc, "_COST_RECORDING", False)
+        monkeypatch.setattr(litellm, "success_callback", [])
+        ltc.register_litellm_cost_callback()
+        assert ltc._COST_RECORDING is True
+        assert _log_litellm_cost in litellm.success_callback
+        _StubLM()("p")
+        assert guarded_ledger.summary()["by_model"]["gpt-4o-mini"]["calls"] == 1
+
+    def test_guard_cleans_up_when_call_raises(self, guarded_ledger):
+        def boom():
+            raise RuntimeError("provider down")
+
+        with pytest.raises(RuntimeError, match="provider down"):
+            _StubLM(boom)("p")
+        assert _CALL_CONTEXT.get() is None
+        assert guarded_ledger._inflight == 0
+
+
+class TestRunGeneration:
+    """A cost record carries the run generation its call started in, so a
+    straggler cannot land in the next run's ledger."""
+
+    def test_late_record_from_previous_generation_is_dropped(self, guarded_ledger):
+        g = guarded_ledger.generation
+        guarded_ledger.reset()
+        guarded_ledger.set_ceiling(0.0)
+        token = _CALL_CONTEXT.set(_CallContext(generation=g))
+        try:
+            with patch(
+                "evolution.core.lm_timing_callback.litellm.completion_cost",
+                return_value=1.0,
+            ):
+                _record_response(
+                    guarded_ledger, model="gpt-4o-mini",
+                    response=_model_response(), generation=g,
+                )
+        finally:
+            _CALL_CONTEXT.reset(token)
+        s = guarded_ledger.summary()
+        assert s["by_model"] == {}
+        assert s["n_stale_records_dropped"] == 1
+        assert guarded_ledger.get_abort_state() is None
+
+    def test_overlapping_reset_warns_and_drops_in_flight_cost(
+        self, guarded_ledger, caplog,
+    ):
+        caplog.set_level(logging.WARNING, logger="evolution.core.lm_timing_callback")
+        release = threading.Event()
+
+        def blocked():
+            assert release.wait(timeout=5.0)
+            return _model_response()
+
+        worker = threading.Thread(target=_StubLM(blocked), args=("p",))
+        worker.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while guarded_ledger._inflight != 1:
+                assert time.monotonic() < deadline, "stub call never started"
+                time.sleep(0.005)
+            guarded_ledger.reset()
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            "1 LM call(s) in flight" in m
+            and "overlapping runs in one process are unsupported" in m
+            for m in warnings
+        )
+        s = guarded_ledger.summary()
+        assert s["by_model"] == {}
+        assert s["n_stale_records_dropped"] == 1
+        assert guarded_ledger._inflight == 0
+
+    def test_record_without_generation_counts_as_current(self):
+        ledger = CostLedger()
+        ledger.reset()
+        ledger.record(
+            model="m", prompt_tokens=1, cached_tokens=0,
+            completion_tokens=1, reasoning_tokens=0, cost_usd=0.5,
+        )
+        assert ledger.summary()["by_model"]["m"]["calls"] == 1
+        assert ledger.summary()["total_usd"] == 0.5

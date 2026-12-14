@@ -17,6 +17,7 @@ These autouse fixtures:
    dspy by design).
 3. Blocks live LM calls (see ``_block_live_lm_calls``).
 4. Isolates the Hermes home (see ``_isolate_hermes_env``).
+5. Isolates the process-wide cost ledger (see ``_isolate_cost_ledger``).
 
 Tests that explicitly need the no-credentials path or want to exercise
 preflight clear env vars / patch preflight in their own fixtures.
@@ -38,6 +39,7 @@ import litellm
 import pytest
 
 import evolution.core.hermes_home as _hermes_home_mod
+import evolution.core.lm_timing_callback as _ltc
 from evolution.core import auth_check
 
 _REAL_PREFLIGHT = auth_check.preflight
@@ -178,6 +180,21 @@ def _isolate_hermes_env(
     monkeypatch.setattr(_hermes_home_mod, "_blank_env_warned", False)
     monkeypatch.setattr(_hermes_home_mod, "_unreadable_warned", False)
     return decoy
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cost_ledger(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Start and end every test with a reset ``COST_LEDGER``, cost recording
+    off, and litellm's callback lists restored. A CLI test arms a ceiling, an
+    unpriced-model policy and the callbacks process-wide; left in place they
+    abort or skew an unrelated later test.
+    """
+    _ltc.COST_LEDGER.reset()
+    monkeypatch.setattr(_ltc, "_COST_RECORDING", False)
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback or []))
+    monkeypatch.setattr(litellm, "failure_callback", list(litellm.failure_callback or []))
+    yield
+    _ltc.COST_LEDGER.reset()
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -2758,12 +2758,14 @@ def evolve(
     "--max-total-cost-usd",
     default=None,
     type=click.FloatRange(min=0.0),
-    help="Safety net: abort the run cleanly when cumulative LM cost (across "
-         "dataset gen, GEPA, holdout eval, and any sessiondb judge calls) "
-         "exceeds this dollar amount. Worst-case overshoot is one LM call "
-         "past the ceiling — the cost callback fires AFTER each call returns, "
-         "and the next call aborts at start. 0 is accepted (aborts on first "
-         "call, useful for testing). Negative values rejected. Off by default.",
+    help="Safety net, best-effort: abort the run cleanly when cumulative LM "
+         "cost (dataset gen, GEPA, holdout eval, sessiondb judge calls, agent "
+         "runs) exceeds this dollar amount. Each call's cost is recorded "
+         "before it returns and the next call aborts at start, so overshoot "
+         "is at most one in-flight call per worker thread plus one agent run "
+         "per runner. 0 is accepted (aborts on the first call after any spend "
+         "is recorded; useful for testing). Negative values rejected. Off by "
+         "default.",
 )
 @click.option(
     "--benchmark-cmd",

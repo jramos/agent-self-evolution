@@ -18,18 +18,19 @@ Three surfaces:
    into `litellm.failure_callback` so each retry attempt is logged
    (BaseCallback only fires once per logical call, hiding retries).
    Idempotent + lock-guarded against TOCTOU on concurrent imports.
-3. `CostLedger` + `register_litellm_cost_callback()` — installs a
-   success-callback into `litellm.success_callback` that captures
-   `usage.prompt_tokens_details.cached_tokens` and aggregates per-model
-   token + cost totals. Cost dollars come from
+3. `CostLedger` + `register_litellm_cost_callback()` — aggregates per-model
+   token + cost totals, including
+   `usage.prompt_tokens_details.cached_tokens`. Cost dollars come from
    `litellm.completion_cost(completion_response=...)`, which honors
-   OpenAI's cache_read_input_token_cost. The DSPy `on_lm_end` callback
-   can NOT see the raw response (DSPy parses it to a list of strings
-   before the callback fires), so this hooks litellm directly instead.
+   OpenAI's cache_read_input_token_cost. A dspy LM call is recorded by the
+   `BaseLM` guard from the raw response, in the calling thread, before the
+   call returns (the DSPy `on_lm_end` callback only sees parsed text). The
+   litellm success callback covers direct litellm calls made outside dspy.
 """
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import logging
 import threading
@@ -230,7 +231,8 @@ class _ModelCostRow:
 
 
 class CostLedger:
-    """Per-model token + cost aggregator, fed by the litellm success callback.
+    """Per-model token + cost aggregator, fed by the ``BaseLM`` guard (dspy LM
+    calls) and the litellm success callback (direct litellm calls).
 
     Cost dollars come from `litellm.completion_cost(...)` — that helper
     honors `cache_read_input_token_cost` for OpenAI, so we don't maintain
@@ -256,11 +258,31 @@ class CostLedger:
         self._n_cost_uncaptured: int = 0
         self._n_lm_cost_uncaptured: int = 0
         self._warned_unpriced: set[str] = set()
+        self._generation: int = 0
+        self._inflight: int = 0
+        self._n_stale_records_dropped: int = 0
+
+    @property
+    def generation(self) -> int:
+        """The current run generation; ``reset()`` starts a new one."""
+        with self._lock:
+            return self._generation
+
+    def _call_started(self) -> int:
+        with self._lock:
+            self._inflight += 1
+            return self._generation
+
+    def _call_finished(self) -> None:
+        with self._lock:
+            self._inflight -= 1
 
     def reset(self) -> None:
         # Must also clear the abort flags — the cost + failure callbacks
         # are registered process-globally, so a stale flag from a prior
         # run would abort the next run's first LM call.
+        # _inflight is deliberately kept: calls still running belong to the
+        # previous generation and decrement it when they finish.
         with self._lock:
             self._by_model.clear()
             self._ceiling_usd = None
@@ -271,6 +293,15 @@ class CostLedger:
             self._n_cost_uncaptured = 0
             self._n_lm_cost_uncaptured = 0
             self._warned_unpriced.clear()
+            self._n_stale_records_dropped = 0
+            self._generation += 1
+            inflight = self._inflight
+        if inflight > 0:
+            logger.warning(
+                "cost ledger reset with %d LM call(s) in flight; their cost will "
+                "be dropped (overlapping runs in one process are unsupported)",
+                inflight,
+            )
 
     def _set_auth_abort(self, message: str) -> None:
         """Set the auth-abort sentinel. First message wins — the original
@@ -310,6 +341,7 @@ class CostLedger:
         completion_tokens: int,
         reasoning_tokens: int,
         cost_usd: float | None,
+        generation: int | None = None,
     ) -> None:
         """Record one in-process LM call.
 
@@ -317,29 +349,43 @@ class CostLedger:
         for the model: tokens and the call still count, nothing is added to
         the total, and the call is tallied as uncaptured (the recorded total
         becomes a lower bound). The first such call per model logs a warning.
+
+        ``generation`` is the run generation the call started in; a record
+        from an earlier generation is dropped and counted as stale. ``None``
+        records into the current generation.
         """
-        # Single critical section over the dict insert + the ceiling check
-        # so concurrent dspy.Evaluate threads can't observe a half-updated
-        # row or read a stale total when setting the abort flag.
+        # Single critical section over the generation check, the dict insert
+        # and the ceiling check, so a concurrent reset() can't land between
+        # them and concurrent dspy.Evaluate threads can't observe a
+        # half-updated row or read a stale total when setting the abort flag.
         with self._lock:
-            row = self._by_model.setdefault(model, _ModelCostRow())
-            row.tokens_in_uncached += max(0, prompt_tokens - cached_tokens)
-            row.tokens_in_cached += cached_tokens
-            row.tokens_out += completion_tokens
-            row.reasoning_tokens += reasoning_tokens
-            row.calls += 1
-            if cost_usd is None:
-                row.cost_uncaptured_calls += 1
-                self._n_lm_cost_uncaptured += 1
+            stale = generation is not None and generation != self._generation
+            if stale:
+                self._n_stale_records_dropped += 1
             else:
-                row.cost_usd += cost_usd
-            should_warn = cost_usd is None and model not in self._warned_unpriced
+                row = self._by_model.setdefault(model, _ModelCostRow())
+                row.tokens_in_uncached += max(0, prompt_tokens - cached_tokens)
+                row.tokens_in_cached += cached_tokens
+                row.tokens_out += completion_tokens
+                row.reasoning_tokens += reasoning_tokens
+                row.calls += 1
+                if cost_usd is None:
+                    row.cost_uncaptured_calls += 1
+                    self._n_lm_cost_uncaptured += 1
+                else:
+                    row.cost_usd += cost_usd
+                if self._ceiling_usd is not None and not self._abort_requested:
+                    if self._combined_total() > self._ceiling_usd:
+                        self._abort_requested = True
+            should_warn = (
+                not stale and cost_usd is None and model not in self._warned_unpriced
+            )
             if should_warn:
                 self._warned_unpriced.add(model)
             ceiling = self._ceiling_usd
-            if self._ceiling_usd is not None and not self._abort_requested:
-                if self._combined_total() > self._ceiling_usd:
-                    self._abort_requested = True
+        if stale:
+            logger.debug("dropped a cost record from an earlier run (model=%s)", model)
+            return
         if should_warn:
             if ceiling is None:
                 logger.warning(
@@ -398,6 +444,7 @@ class CostLedger:
             n_agent_runs = self._n_agent_runs
             n_cost_uncaptured = self._n_cost_uncaptured
             n_lm_cost_uncaptured = self._n_lm_cost_uncaptured
+            n_stale_records_dropped = self._n_stale_records_dropped
         inprocess_total = sum(row["cost_usd"] for row in by_model.values())
         total_usd = round(inprocess_total, 6)
         total_cost_usd = round(inprocess_total + agent_cost_usd, 6)
@@ -408,6 +455,7 @@ class CostLedger:
             "n_agent_runs": n_agent_runs,
             "n_cost_uncaptured": n_cost_uncaptured,
             "n_lm_cost_uncaptured": n_lm_cost_uncaptured,
+            "n_stale_records_dropped": n_stale_records_dropped,
             "total_cost_usd": total_cost_usd,
         }
 
@@ -435,8 +483,9 @@ def uncaptured_cost_note(summary: dict[str, Any]) -> str | None:
 
 
 # Module-level singleton so the litellm success callback (a free function,
-# not a method) can find the ledger. `evolve()` calls reset() at the start
-# of each run; tests can construct their own CostLedger and bypass this.
+# not a method) and the BaseLM guard record into one shared ledger. `evolve()`
+# calls reset() at the start of each run; tests can construct their own
+# CostLedger and bypass this.
 COST_LEDGER = CostLedger()
 
 
@@ -461,38 +510,60 @@ def _extract_usage_fields(
     return int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(reasoning_tokens)
 
 
-def _log_litellm_cost(
-    kwargs: dict[str, Any],
-    completion_response: Any,
-    start_time: Any,
-    end_time: Any,
-    ledger: Optional[CostLedger] = None,
-) -> None:
-    """litellm success_callback: capture per-call usage + cost into the
-    ledger. The DSPy `on_lm_end` hook can't reach this layer because DSPy
-    has already parsed `completion_response` to text by the time it fires.
+@dataclass(frozen=True)
+class _CallContext:
+    generation: int
+
+
+# Set for the duration of a guarded dspy LM call. litellm runs its success
+# callbacks under a copy of the calling context, so the callback can tell a
+# guarded call (already recorded) from a direct litellm call.
+_CALL_CONTEXT: contextvars.ContextVar[_CallContext | None] = contextvars.ContextVar(
+    "cost_ledger_call", default=None
+)
+
+_COST_RECORDING: bool = False
+
+
+def _ledger_key(lm: Any) -> str:
+    """The ledger row key for ``lm``: the provider-stripped model name, the
+    same name litellm hands its success callback as ``kwargs["model"]``.
     """
-    target_ledger = ledger if ledger is not None else COST_LEDGER
-    model = kwargs.get("model") or getattr(completion_response, "model", "<unknown>")
-    prompt_t, cached_t, completion_t, reasoning_t = _extract_usage_fields(
-        completion_response
-    )
+    try:
+        return litellm.get_llm_provider(
+            model=lm.model,
+            api_base=(getattr(lm, "kwargs", None) or {}).get("api_base"),
+        )[0]
+    except Exception:  # noqa: BLE001 — litellm raises a wide range
+        return str(lm.model)
+
+
+def _record_response(
+    ledger: CostLedger,
+    *,
+    model: str,
+    response: Any,
+    generation: int | None,
+) -> None:
+    """Record one LM response's usage + cost into ``ledger`` and log it."""
+    prompt_t, cached_t, completion_t, reasoning_t = _extract_usage_fields(response)
     cost: float | None
     try:
-        cost = float(litellm.completion_cost(completion_response=completion_response))
+        cost = float(litellm.completion_cost(completion_response=response))
     except Exception as exc:  # noqa: BLE001 — litellm raises a wide range
         logger.debug(
             "litellm.completion_cost failed for model=%s: %s — recording as uncaptured",
             model, exc,
         )
         cost = None
-    target_ledger.record(
+    ledger.record(
         model=model,
         prompt_tokens=prompt_t,
         cached_tokens=cached_t,
         completion_tokens=completion_t,
         reasoning_tokens=reasoning_t,
         cost_usd=cost,
+        generation=generation,
     )
     logger.info(
         "[LM cost] model=%s tokens=%d+%d(cached=%d)→%d cost=%s",
@@ -501,8 +572,32 @@ def _log_litellm_cost(
     )
 
 
+def _log_litellm_cost(
+    kwargs: dict[str, Any],
+    completion_response: Any,
+    start_time: Any,
+    end_time: Any,
+    ledger: Optional[CostLedger] = None,
+) -> None:
+    """litellm success_callback: record a direct litellm call's usage + cost.
+
+    Calls made through a dspy LM are recorded by the ``BaseLM`` guard and
+    skipped here.
+    """
+    if _CALL_CONTEXT.get() is not None:
+        return
+    target_ledger = ledger if ledger is not None else COST_LEDGER
+    _record_response(
+        target_ledger,
+        model=kwargs.get("model") or getattr(completion_response, "model", "<unknown>"),
+        response=completion_response,
+        generation=None,
+    )
+
+
 def register_litellm_cost_callback() -> None:
-    """Install `_log_litellm_cost` into `litellm.success_callback`,
+    """Turn on LM cost recording: install `_log_litellm_cost` into
+    `litellm.success_callback` and enable the ``BaseLM`` guard's recording,
     idempotently. Lock-guarded against TOCTOU on concurrent first-call.
 
     Call this once per `evolve()` invocation alongside
@@ -510,41 +605,69 @@ def register_litellm_cost_callback() -> None:
     module-level lock since they mutate sibling globals on the same
     library.
     """
+    global _COST_RECORDING
     with _register_lock:
+        _COST_RECORDING = True
         callbacks = litellm.success_callback or []
         if _log_litellm_cost not in callbacks:
             litellm.success_callback = callbacks + [_log_litellm_cost]
 
+
 def _install_cost_ceiling_lm_guard() -> None:
     """Patch ``BaseLM.__call__`` to raise ``CostCeilingExceeded`` when the
-    ledger has flagged an abort. Callbacks can't raise — DSPy and litellm
-    both swallow callback exceptions — so the check has to live in the
-    call path itself. Idempotent.
+    ledger has flagged an abort, and ``BaseLM._process_lm_response`` to
+    record each call's cost. Callbacks can't raise — DSPy and litellm both
+    swallow callback exceptions — so the check has to live in the call path
+    itself. Idempotent.
     """
     from dspy.clients.base_lm import BaseLM
 
-    if getattr(BaseLM.__call__, "_cost_ceiling_guarded", False):
-        return
+    if not getattr(BaseLM.__call__, "_cost_ceiling_guarded", False):
+        original_call = BaseLM.__call__
 
-    original_call = BaseLM.__call__
+        @functools.wraps(original_call)
+        def call_with_cost_ceiling_check(self, *args, **kwargs):
+            state = COST_LEDGER.get_abort_state()
+            if state is not None:
+                raise CostCeilingExceeded(*state)
+            # Mid-run auth-abort: HermesProviderError is BaseException-derived
+            # so dspy.Evaluate's `except Exception` cannot swallow it — the
+            # abort propagates out of the worker pool to the top-level CLI
+            # catch.
+            auth_msg = COST_LEDGER.get_auth_abort_message()
+            if auth_msg is not None:
+                from evolution.core.hermes_provider import HermesProviderError
+                raise HermesProviderError(auth_msg)
+            generation = COST_LEDGER._call_started()
+            token = _CALL_CONTEXT.set(_CallContext(generation))
+            try:
+                return original_call(self, *args, **kwargs)
+            finally:
+                _CALL_CONTEXT.reset(token)
+                COST_LEDGER._call_finished()
 
-    @functools.wraps(original_call)
-    def call_with_cost_ceiling_check(self, *args, **kwargs):
-        state = COST_LEDGER.get_abort_state()
-        if state is not None:
-            raise CostCeilingExceeded(*state)
-        # Mid-run auth-abort: HermesProviderError is BaseException-derived
-        # so dspy.Evaluate's `except Exception` cannot swallow it — the
-        # abort propagates out of the worker pool to the top-level CLI
-        # catch.
-        auth_msg = COST_LEDGER.get_auth_abort_message()
-        if auth_msg is not None:
-            from evolution.core.hermes_provider import HermesProviderError
-            raise HermesProviderError(auth_msg)
-        return original_call(self, *args, **kwargs)
+        call_with_cost_ceiling_check._cost_ceiling_guarded = True  # type: ignore[attr-defined]
+        BaseLM.__call__ = call_with_cost_ceiling_check
 
-    call_with_cost_ceiling_check._cost_ceiling_guarded = True  # type: ignore[attr-defined]
-    BaseLM.__call__ = call_with_cost_ceiling_check
+    if not getattr(BaseLM._process_lm_response, "_cost_ceiling_guarded", False):
+        original_process = BaseLM._process_lm_response
+
+        @functools.wraps(original_process)
+        def process_with_cost(self, response, prompt, messages, **kwargs):
+            # Recorded before processing: the provider has already billed the
+            # call even if parsing its output raises.
+            if _COST_RECORDING and not getattr(response, "cache_hit", False):
+                ctx = _CALL_CONTEXT.get()
+                _record_response(
+                    COST_LEDGER,
+                    model=_ledger_key(self),
+                    response=response,
+                    generation=ctx.generation if ctx else None,
+                )
+            return original_process(self, response, prompt, messages, **kwargs)
+
+        process_with_cost._cost_ceiling_guarded = True  # type: ignore[attr-defined]
+        BaseLM._process_lm_response = process_with_cost
 
 
 _install_cost_ceiling_lm_guard()
