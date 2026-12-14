@@ -322,6 +322,16 @@ def _evaluate_band_on_holdout(
     return path
 
 
+def _baseline_warning(constraints: list[ConstraintResult]) -> str:
+    text = "Baseline skill has constraint violations — proceeding anyway"
+    if any(c.constraint_name == "size_limit" and not c.passed for c in constraints):
+        text += (
+            " (baseline exceeds max_skill_size; a candidate may shrink it "
+            "but not grow past its current size)"
+        )
+    return text
+
+
 def _resolve_budget(iterations: int, budget: Optional[str]) -> str:
     """Pick the GEPA budget. Explicit `budget` always wins.
 
@@ -1075,7 +1085,7 @@ def evolve(
                     all_pass = False
 
             if not all_pass:
-                console.print("[yellow]⚠ Baseline skill has constraint violations — proceeding anyway[/yellow]")
+                console.print(f"[yellow]⚠ {_baseline_warning(baseline_constraints)}[/yellow]")
 
             gepa_budget = _resolve_budget(iterations, budget)
             # Resolve up-front so the banner reflects the model the run will

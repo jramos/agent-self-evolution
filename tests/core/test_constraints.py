@@ -78,6 +78,15 @@ def validator():
     return ConstraintValidator(config)
 
 
+def _skill(n: int) -> str:
+    head = "---\nname: x\ndescription: d\n---\n"
+    return head + "a" * (n - len(head))
+
+
+def _static(validator, candidate, baseline):
+    return {r.constraint_name: r for r in validator.validate_candidate_static(candidate, "skill", baseline)}
+
+
 class TestSizeConstraints:
     def test_skill_under_limit(self, validator):
         result = validator._check_size("x" * 1000, "skill")
@@ -95,6 +104,43 @@ class TestSizeConstraints:
     def test_tool_description_over_limit(self, validator):
         result = validator._check_size("x" * 600, "tool_description")
         assert not result.passed
+
+    def test_over_cap_baseline_accepts_a_candidate_between_cap_and_baseline(self, validator):
+        assert _static(validator, _skill(15_900), _skill(16_031))["size_limit"].passed
+
+    def test_over_cap_baseline_rejects_a_candidate_longer_than_the_baseline(self, validator):
+        r = _static(validator, _skill(16_100), _skill(16_031))["size_limit"]
+        assert not r.passed and "exceeded" in r.message
+
+    def test_candidate_equal_to_an_over_cap_baseline_passes_and_one_more_fails(self, validator):
+        assert _static(validator, _skill(16_031), _skill(16_031))["size_limit"].passed
+        assert not _static(validator, _skill(16_032), _skill(16_031))["size_limit"].passed
+
+    def test_under_cap_baseline_keeps_the_cap(self, validator):
+        assert _static(validator, _skill(15_000), _skill(5_000))["size_limit"].passed
+        assert not _static(validator, _skill(15_001), _skill(5_000))["size_limit"].passed
+
+    def test_validate_static_without_a_baseline_is_unchanged(self, validator):
+        r = validator.validate_static(_skill(16_031), "skill")[0]
+        assert not r.passed and r.message == "Size exceeded: 16031/15000 chars (1031 over)"
+
+    def test_raised_limit_is_noted_in_the_pass_and_fail_messages(self, validator):
+        note = "limit raised to the baseline's size"
+        assert note in _static(validator, _skill(15_900), _skill(16_031))["size_limit"].message
+        assert note in _static(validator, _skill(16_100), _skill(16_031))["size_limit"].message
+
+    def test_under_cap_baseline_messages_do_not_note_a_raised_limit(self, validator):
+        note = "limit raised to the baseline's size"
+        assert note not in _static(validator, _skill(15_000), _skill(5_000))["size_limit"].message
+        assert note not in _static(validator, _skill(15_001), _skill(5_000))["size_limit"].message
+
+    def test_baseline_does_not_raise_tool_or_param_limits(self, validator):
+        assert not validator._check_size("x" * 600, "tool_description", baseline="x" * 700).passed
+        assert not validator._check_size("x" * 300, "param_description", baseline="x" * 400).passed
+
+    def test_growth_and_absolute_ceiling_still_reject_growth_past_the_ceiling(self, validator):
+        r = validator._check_absolute_chars("a" * 24_001, 16_000)
+        assert not r.passed
 
 
 
