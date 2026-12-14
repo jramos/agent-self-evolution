@@ -79,6 +79,7 @@ from evolution.core.skill_sources import discover_skill_sources
 from evolution.core.dataset_builder import (
     GROUPED_HOLDOUT_HINT,
     EvalDataset,
+    GoldenCaseError,
     GoldenDatasetLoader,
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
@@ -994,7 +995,12 @@ def evolve(
             console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
 
             if eval_source == "golden" and dataset_path:
-                dataset = GoldenDatasetLoader.load(Path(dataset_path), seed=config.seed)
+                try:
+                    dataset = GoldenDatasetLoader.load(Path(dataset_path), seed=config.seed)
+                except GoldenCaseError as exc:
+                    logger.error("Golden dataset rejected: %s", exc)
+                    console.print(f"[red]✗ {escape(str(exc))}[/red]")
+                    sys.exit(1)
                 console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
             elif eval_source == "sessiondb":
                 save_path = Path(dataset_path) if dataset_path else Path("datasets") / "skills" / skill_name
