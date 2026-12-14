@@ -8,6 +8,7 @@ drives the real validator and Hermes installer against a temp repo.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -99,6 +100,16 @@ def _gate(run_dir: Path) -> dict:
     return json.loads((run_dir / "gate_decision.json").read_text())
 
 
+def _run_result(temp_manifest: Path, run_dir: Path, fake, *, sat_report=None, extra=None,
+                omit=(), **stack_kwargs):
+    builder = MagicMock(return_value=fake)
+    with _patch_stack(sat_report=sat_report or _healthy_report(), fake_cache=MagicMock(),
+                      **stack_kwargs), \
+            patch(_BUILDER, builder):
+        return _run_evolve(manifest_path=temp_manifest, output_dir=run_dir,
+                           extra_kwargs=extra, omit=omit)
+
+
 def _run(temp_manifest: Path, run_dir: Path, fake, *, sat_report=None, extra=None,
          omit=(), **stack_kwargs) -> MagicMock:
     builder = MagicMock(return_value=fake)
@@ -164,14 +175,65 @@ class TestHealthyBand:
         assert payload["decision"] == "deploy"
         assert payload["regression_guard"]["partial_drops"] == ["t1"]
 
-    def test_undecided_guard_is_recorded(self, temp_manifest, tmp_path, suite_file):
+    def test_undecided_guard_aborts(self, temp_manifest, tmp_path, suite_file):
         run_dir = tmp_path / "run"
-        _run(temp_manifest, run_dir, _FakeGuardValidator(_HELD, {"t1": (0, 2)}),
+        result = _run_result(temp_manifest, run_dir, _FakeGuardValidator(_HELD, {"t1": (0, 2)}),
+                             extra=_guarded(suite_file))
+        payload = _gate(run_dir)
+        assert result == {"decision": "aborted", "reason": "regression_guard_incomplete"}
+        assert (payload["decision"], payload["reason"], payload["decision_signal"]) == (
+            "aborted", "regression_guard_incomplete", "synthetic",
+        )
+        assert payload["regression_guard"]["undecided"] == ["t1"]
+        assert payload["regression_guard"]["artifact"] == "evolved"
+        assert "run_inputs" in payload
+        assert (run_dir / "evolved_FAILED.json").exists()
+        assert not (run_dir / "evolved_manifest.json").exists()
+        assert not (run_dir / "metrics.json").exists()
+
+    def test_fully_abstained_candidate_aborts(self, temp_manifest, tmp_path, suite_file):
+        run_dir = tmp_path / "run"
+        result = _run_result(temp_manifest, run_dir, _FakeGuardValidator(_HELD, {"t1": (0, 0)}),
+                             extra=_guarded(suite_file))
+        assert result == {"decision": "aborted", "reason": "regression_guard_incomplete"}
+        assert _gate(run_dir)["regression_guard"]["undecided"] == ["t1"]
+
+    def test_undecided_guard_does_not_apply(self, temp_manifest, tmp_path, suite_file,
+                                            capsys, caplog):
+        before = temp_manifest.read_bytes()
+        run_dir = tmp_path / "run"
+        with caplog.at_level(logging.ERROR, logger="evolution.tools.evolve_tool"):
+            _run(temp_manifest, run_dir, _FakeGuardValidator(_HELD, {"t1": (0, 2)}),
+                 extra=_guarded(suite_file, apply=True))
+        assert _gate(run_dir)["reason"] == "regression_guard_incomplete"
+        assert temp_manifest.read_bytes() == before
+        assert (
+            "--apply skipped: no gate verdict (decision: aborted, "
+            "reason: regression_guard_incomplete)"
+        ) in capsys.readouterr().err
+        assert (
+            "Run aborted: regression_guard_incomplete: abstained reps leave a veto open "
+            "on 1 task(s): t1"
+        ) in [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+
+    def test_veto_outranks_undecided(self, temp_manifest, tmp_path, suite_file):
+        run_dir = tmp_path / "run"
+        held = {"t1": (3, 3), "t2": (3, 3)}
+        _run(temp_manifest, run_dir, _FakeGuardValidator(held, {"t1": (0, 3), "t2": (0, 2)}),
+             extra=_guarded(suite_file))
+        payload = _gate(run_dir)
+        assert (payload["decision"], payload["reason"]) == ("reject", "regression_guard")
+        assert payload["regression_guard"]["vetoing"] == ["t1"]
+        assert payload["regression_guard"]["undecided"] == ["t2"]
+
+    def test_scored_pass_with_abstention_still_deploys(self, temp_manifest, tmp_path, suite_file):
+        run_dir = tmp_path / "run"
+        held = {"t1": (3, 3), "t2": (3, 3)}
+        _run(temp_manifest, run_dir, _FakeGuardValidator(held, {"t1": (2, 2), "t2": (3, 3)}),
              extra=_guarded(suite_file))
         payload = _gate(run_dir)
         assert payload["decision"] == "deploy"
-        assert payload["regression_guard"]["undecided"] == ["t1"]
-        assert payload["regression_guard"]["inconclusive"] == []
+        assert payload["regression_guard"]["inconclusive"] == ["t1"]
 
     def test_no_guards_warns_and_deploys(self, temp_manifest, tmp_path, suite_file, capsys):
         run_dir = tmp_path / "run"

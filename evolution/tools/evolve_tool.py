@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 from evolution.core.config import EvolutionConfig
 from evolution.core.auth_check import preflight as _preflight_lm_credentials
+from evolution.core.abstention import abstained_task_reps
 from evolution.core.saturation_check import (
     saturation_preflight,
     render_saturation_panel,
@@ -86,6 +87,7 @@ from evolution.core.quality_gate import (
     run_benchmark_hook,
     text_unchanged,
     write_artifact,
+    write_cl_baseline_incomplete_abort,
     write_cost_ceiling_abort,
     write_gate_decision,
     write_holdout_incomplete_abort,
@@ -872,6 +874,30 @@ def evolve(
                         },
                     )
                     return {"decision": "aborted", "reason": "holdout_incomplete"}
+                # The band was computed without the abstained reps' verdicts (a fully abstained
+                # task counts as a failure, a partly abstained one is scored on its remaining
+                # reps), so it may read too high or too low and is not acted on.
+                if sat_report.closed_loop_abstained:
+                    write_cl_baseline_incomplete_abort(
+                        sat_report,
+                        output_dir=output_dir,
+                        run_inputs=_build_run_inputs(),
+                        extra_fields={
+                            "dataset": _dataset_payload(dataset, dropped_tools=manifest.dropped_tools, sessiondb_drops=sessiondb_drops),
+                            "artifact_type": "tool_description",
+                            "target_tool": tool_name,
+                        },
+                    )
+                    record_saturation_telemetry(
+                        output_dir, sat_report, artifact=tool_name,
+                        artifact_type="tool", proceeded=False,
+                        abort_reason="cl_eval_incomplete",
+                    )
+                    print_skipped_output_notices(
+                        "cl_eval_incomplete", apply_in_place=apply, emit_patch=patch,
+                        decision="aborted",
+                    )
+                    return {"decision": "aborted", "reason": "cl_eval_incomplete"}
                 if sat_report.band != "healthy":
                     render_saturation_panel(sat_report, console=console)
                     if not force_saturation_check:
@@ -1196,14 +1222,13 @@ def evolve(
                     return {"decision": "aborted", "reason": "cl_eval_failed"}
                 cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
 
-                # Detect abstained tasks (TaskResult.abstained == True means
-                # the runner errored — see validation/report.py:score_task).
-                # An infrastructure flake on an evolved task is NOT a quality
-                # regression; conflating them would falsely reject good
-                # candidates. Hard-fail with a written diagnostic instead.
-                evolved_cl_errored_task_ids = [
-                    t.task_id for t in evolved_cl_report.evolved.tasks if t.abstained
-                ]
+                # Any abstained rep leaves a task incomplete, even when its
+                # scored reps passed: a runner flake is not a quality verdict,
+                # and the missing rep could have gone either way. Hard-fail
+                # with a written diagnostic instead of scoring it.
+                evolved_cl_errored_task_ids = list(
+                    abstained_task_reps(evolved_cl_report.evolved.tasks)
+                )
                 evolved_cl_per_example = [
                     1.0 if t.passed else 0.0 for t in evolved_cl_report.evolved.tasks
                 ]
@@ -1221,7 +1246,9 @@ def evolve(
                         "decision": "aborted",
                         "reason": "cl_eval_incomplete",
                         "decision_signal": "closed_loop",
+                        "stage": "gate",
                         "evolved_closed_loop_errored_tasks": evolved_cl_errored_task_ids,
+                        "baseline_closed_loop_errored_tasks": [],
                         "evolved_closed_loop_per_example": evolved_cl_per_example,
                         "baseline_closed_loop_per_example": cached_baseline_cl_per_example,
                         "evolved_cl_eval_cost_usd": cl_eval_cost_usd,
@@ -1238,6 +1265,10 @@ def evolve(
                         "run_inputs": run_inputs,
                         **tool_payload_fields,
                     })
+                    print_skipped_output_notices(
+                        "cl_eval_incomplete", apply_in_place=apply, emit_patch=patch,
+                        decision="aborted",
+                    )
                     return {"decision": "aborted", "reason": "cl_eval_incomplete"}
 
                 baseline_cl_passes = int(sum(cached_baseline_cl_per_example))
@@ -1383,6 +1414,7 @@ def evolve(
                     )
                     vetoing = regression_guard_block["vetoing"]
                     guards = regression_guard_block["guards"]
+                    undecided = regression_guard_block["undecided"]
                     inconclusive = regression_guard_block["inconclusive"]
                     if vetoing:
                         regression_guard_veto = True
@@ -1392,6 +1424,42 @@ def evolve(
                             f"rep of {len(vetoing)} task(s) the baseline passes every rep: "
                             f"{', '.join(vetoing)}"
                         )
+                    elif undecided:
+                        logger.error(
+                            "Run aborted: regression_guard_incomplete: abstained reps leave "
+                            "a veto open on %d task(s): %s",
+                            len(undecided), ", ".join(undecided),
+                        )
+                        console.print(
+                            f"[red]✗ regression_guard: abstained reps leave a veto open on "
+                            f"{len(undecided)} task(s): {', '.join(undecided)}[/red] — "
+                            f"writing aborted decision"
+                        )
+                        failed_path = output_dir / "evolved_FAILED.json"
+                        evolved_manifest = manifest.replace_description(
+                            tool_name, redact_new_credentials(evolved_description, baseline_description),
+                        )
+                        failed_path.write_text(json.dumps(_manifest_to_dict(evolved_manifest), indent=2) + "\n")
+                        console.print(f"  Saved failed variant to {failed_path}")
+                        write_gate_decision(output_dir, {
+                            "schema_version": "5",
+                            "decision": "aborted",
+                            "reason": "regression_guard_incomplete",
+                            "decision_signal": "closed_loop" if use_cl_primary else "synthetic",
+                            "regression_guard": regression_guard_block,
+                            "baseline_chars": baseline_chars,
+                            "evolved_chars": evolved_chars,
+                            "growth_pct": growth_pct,
+                            "knee_point": knee_payload,
+                            "dataset": _dataset_payload(dataset, dropped_tools=manifest.dropped_tools, sessiondb_drops=sessiondb_drops),
+                            "run_inputs": run_inputs,
+                            **tool_payload_fields,
+                        })
+                        print_skipped_output_notices(
+                            "regression_guard_incomplete", apply_in_place=apply, emit_patch=patch,
+                            decision="aborted",
+                        )
+                        return {"decision": "aborted", "reason": "regression_guard_incomplete"}
                     elif not guards:
                         console.print(
                             f"  [yellow]⚠ regression_guard: no task passed every baseline rep "
@@ -2080,7 +2148,9 @@ def evolve(
          "a slow reasoning model that doesn't finish within the default — most "
          "OpenAI reasoning models (o1-family, o3-family) take 60-180s per "
          "debugging task. Hitting the timeout abstains the task verdict rather "
-         "than failing it, so over-tight values silently produce no-signal runs.",
+         "than failing it, and an abstained rep in the pre-flight baseline or "
+         "at the closed-loop gate, or one that leaves a regression-guard veto "
+         "open, aborts the run, so over-tight values produce aborted runs.",
 )
 @click.option(
     "--closed-loop-regression-guard/--no-closed-loop-regression-guard",
@@ -2092,7 +2162,8 @@ def evolve(
          "task the baseline passes every rep. Applies in every saturation band, "
          "including when the closed-loop gate decides. Costs 2 x tasks x reps "
          "agent runs per deploy candidate (a rejected candidate costs nothing "
-         "extra). --no-closed-loop-regression-guard turns it off.",
+         "extra). --no-closed-loop-regression-guard turns it off. Aborts "
+         "without a verdict when abstained reps leave such a veto open.",
 )
 @click.option(
     "--regression-guard-reps",
