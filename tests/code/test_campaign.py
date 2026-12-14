@@ -95,6 +95,33 @@ class TestCampaignOrchestration:
         assert rep["n_organisms"] == 4  # stopped at the stage-4 futility boundary
         assert rep["verdict"] == "BELOW_KILL_LINE"
 
+    def test_cost_abort_reports_its_reason(self, tmp_path):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+
+        def overrun(c):
+            raise CostCeilingExceeded(6.0, 5.0)
+
+        rep = run_campaign(Path("/u"), output_dir=tmp_path / "a", max_organisms=10,
+                           stages=(), candidates=_cands(2), organism_runner=overrun)
+        assert rep["aborted_on_cost"] is True
+        assert rep["abort_reason"] == "cost_ceiling_exceeded"
+        assert "unpriced_model" not in rep
+
+    def test_unpriced_abort_names_the_model(self, tmp_path, capsys):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+
+        def unpriced(c):
+            raise CostCeilingExceeded(0.0, 5.0, reason="unpriced_model", model="qwen3-8b")
+
+        rep = run_campaign(Path("/u"), output_dir=tmp_path, max_organisms=10, stages=(),
+                           candidates=_cands(2), organism_runner=unpriced)
+        assert rep["aborted_on_cost"] is True
+        assert rep["abort_reason"] == "unpriced_model"
+        assert rep["unpriced_model"] == "qwen3-8b"
+        saved = json.loads((tmp_path / "campaign_report.json").read_text())
+        assert saved["abort_reason"] == "unpriced_model"
+        assert saved["unpriced_model"] == "qwen3-8b"
+
 
 class TestCampaignCli:
     def test_refused_hermes_profile_exits_two_before_harvest(self, tmp_path):
@@ -110,3 +137,46 @@ class TestCampaignCli:
         assert "hermes profile create ghost" in res.output
         assert "Hermes home" in res.output
         assert isinstance(res.exception, SystemExit)
+
+
+class TestUnpricedModelPolicy:
+    def _run(self, tmp_path, **kwargs):
+        from evolution.core.hermes_provider import ResolvedLM
+
+        unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
+        with patch("evolution.code.campaign.resolve_default_lm", return_value=unpriced), \
+             patch("evolution.code.campaign.prune_orphan_worktrees", return_value=0), \
+             patch("evolution.code.campaign.harvest_candidates", return_value=[]):
+            return run_campaign(tmp_path, output_dir=tmp_path / "out", max_cost_usd=5.0,
+                                **kwargs)
+
+    def test_refused_under_ceiling(self, tmp_path):
+        import pytest
+
+        from evolution.core.lm_timing_callback import UnpricedModelRefused
+
+        with pytest.raises(UnpricedModelRefused):
+            self._run(tmp_path)
+        assert not (tmp_path / "out" / "campaign_report.json").exists()
+
+    def test_opt_out_runs(self, tmp_path):
+        report = self._run(tmp_path, allow_unpriced_models=True)
+        assert report["n_organisms"] == 0
+
+    def test_cli_refusal_exits_two(self, tmp_path):
+        from evolution.core.hermes_provider import ResolvedLM
+
+        unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
+        with patch("evolution.code.campaign.resolve_default_lm", return_value=unpriced), \
+             patch("evolution.code.campaign.prune_orphan_worktrees", return_value=0), \
+             patch("evolution.code.campaign.harvest_candidates") as harvest:
+            res = CliRunner().invoke(main, [
+                "--repo", str(tmp_path), "--output-dir", str(tmp_path / "out"),
+                "--max-cost-usd", "5",
+            ], env={"COLUMNS": "200"})
+        harvest.assert_not_called()
+        assert res.exit_code == 2, res.output
+        assert "Unpriced model" in res.output
+        assert "--allow-unpriced-models" in res.output
+        assert isinstance(res.exception, SystemExit)
+        assert not (tmp_path / "out" / "campaign_report.json").exists()

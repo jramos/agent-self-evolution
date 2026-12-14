@@ -26,3 +26,52 @@ def test_arm_cost_ledger_sets_ceiling(monkeypatch):
     monkeypatch.setattr(lt.COST_LEDGER, "set_ceiling", lambda x: seen.setdefault("ceiling", x))
     _arm_cost_ledger(5.0)
     assert seen["ceiling"] == 5.0
+
+
+def _build_unpriced(**kwargs):
+    from unittest.mock import patch
+
+    from evolution.code.swebench.campaign import build_swebench_runner
+    from evolution.core.hermes_provider import ResolvedLM
+
+    unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
+    with patch("evolution.code.swebench.campaign.resolve_default_lm", return_value=unpriced):
+        return build_swebench_runner(seeds=1, max_rounds=1, proposer_model=None,
+                                     characterization=[], max_cost_usd=5.0, **kwargs)
+
+
+def test_build_runner_refuses_unpriced_model_under_ceiling():
+    import pytest
+
+    from evolution.core.lm_timing_callback import UnpricedModelRefused
+
+    with pytest.raises(UnpricedModelRefused):
+        _build_unpriced()
+
+
+def test_build_runner_opt_out_returns_runner():
+    assert callable(_build_unpriced(allow_unpriced_models=True))
+
+
+def test_cli_refusal_exits_two(tmp_path):
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from evolution.code.swebench.campaign import main
+    from evolution.core.hermes_provider import ResolvedLM
+
+    unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
+    with patch("evolution.code.swebench.campaign.load_single_file_lite",
+               return_value=[_inst(0)]), \
+         patch("evolution.code.swebench.campaign.resolve_default_lm", return_value=unpriced), \
+         patch("evolution.code.swebench.campaign.run_campaign") as campaign:
+        res = CliRunner().invoke(main, [
+            "--max-cost-usd", "5", "--output-dir", str(tmp_path / "out"),
+        ], env={"COLUMNS": "200"})
+    campaign.assert_not_called()
+    assert res.exit_code == 2, res.output
+    assert "Unpriced model" in res.output
+    assert "--allow-unpriced-models" in res.output
+    assert isinstance(res.exception, SystemExit)
+    assert list((tmp_path / "out").iterdir()) == []

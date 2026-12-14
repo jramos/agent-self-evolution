@@ -16,6 +16,7 @@ All tests are mock-only — no network — for CI parity.
 
 from __future__ import annotations
 
+import time
 from unittest.mock import MagicMock, patch
 
 import litellm
@@ -408,3 +409,65 @@ class TestPreflightUsesLMFactoryWhenSet:
             # the LM); the constructed instance was invoked with a probe.
             mock_inst.assert_called_once()
             instance_call.assert_called_once()
+
+
+class TestPreflightUnderArmedCeiling:
+    """The probe is a direct litellm call made after the CLI armed its
+    ceiling and unpriced-model policy, so the cost callback must see the
+    probe's endpoint: a local server never trips the policy."""
+
+    @staticmethod
+    def _probe(api_base: str):
+        from evolution.core.lm_timing_callback import (
+            COST_LEDGER,
+            register_litellm_cost_callback,
+        )
+        from tests.conftest import _ORIGINAL_LM_APIS
+
+        def mock_only(**kw):
+            assert "mock_response" not in kw
+            return _ORIGINAL_LM_APIS["completion"](mock_response="ok", **kw)
+
+        register_litellm_cost_callback()
+        COST_LEDGER.set_ceiling(5.0)
+        COST_LEDGER.set_allow_unpriced(False)
+        lm = ResolvedLM(
+            model="openai/qwen3-8b",
+            lm_kwargs={"api_base": api_base, "api_key": "sk-fake"},
+            source="test",
+        )
+        preflight([lm], completion_fn=mock_only)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            calls = COST_LEDGER.summary()["by_model"].get("qwen3-8b", {}).get("calls", 0)
+            if calls:
+                break
+            time.sleep(0.02)
+        assert calls == 1, "the probe's cost was never recorded"
+        return COST_LEDGER.abort_exception()
+
+    def test_local_unpriced_endpoint_does_not_trip(self):
+        assert self._probe("http://127.0.0.1:11434/v1") is None
+
+    def test_remote_unpriced_endpoint_trips(self):
+        exc = self._probe("https://api.together.xyz/v1")
+        assert exc is not None
+        assert exc.reason == "unpriced_model"
+        assert exc.model == "qwen3-8b"
+
+    def test_responses_probe_carries_its_endpoint(self):
+        from evolution.core import lm_timing_callback as ltc
+
+        seen: list[bool] = []
+        lms = [ResolvedLM(
+            model="openai/gpt-5-codex",
+            lm_kwargs={"model_type": "responses", "api_base": "http://localhost:8000/v1"},
+            source="test",
+        )]
+        preflight(
+            lms,
+            completion_fn=MagicMock(),
+            responses_fn=lambda **kw: seen.append(ltc._DIRECT_CALL_LOCAL.get()),
+        )
+        assert seen == [True]
+        assert ltc._DIRECT_CALL_LOCAL.get() is False

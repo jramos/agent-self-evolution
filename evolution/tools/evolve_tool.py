@@ -69,6 +69,8 @@ from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
     LMTimingCallback,
+    UnpricedModelRefused,
+    enforce_unpriced_model_policy,
     register_litellm_cost_callback,
     register_litellm_failure_callback,
 )
@@ -482,6 +484,7 @@ def evolve(
     reflection_model: Optional[str] = None,
     eval_model: Optional[str] = None,
     max_total_cost_usd: Optional[float] = None,
+    allow_unpriced_models: bool = False,
     benchmark_cmd: Optional[str] = None,
     benchmark_timeout_seconds: int = 600,
     closed_loop_suite_path: Optional[Path] = None,
@@ -604,6 +607,15 @@ def evolve(
             if not dry_run:
                 _preflight_optimizer = resolve_default_lm(role="optimizer", explicit_model=optimizer_model)
                 _preflight_eval = resolve_default_lm(role="eval", explicit_model=eval_model)
+                _preflight_reflection = resolve_default_lm(
+                    role="reflection", explicit_model=reflection_model or optimizer_model
+                )
+                enforce_unpriced_model_policy(
+                    [(r.model, r.effective_api_base)
+                     for r in (_preflight_optimizer, _preflight_eval, _preflight_reflection)],
+                    ceiling_usd=max_total_cost_usd,
+                    allow_unpriced=allow_unpriced_models,
+                )
                 if not skip_preflight:
                     _preflight_lm_credentials([_preflight_optimizer, _preflight_eval])
                 # Cost advisor: only fire when the user inherited the eval
@@ -1191,14 +1203,14 @@ def evolve(
                     "\n[bold]Evaluating evolved description on closed-loop suite[/bold] "
                     "(weak_signal band → CL-primary gate)"
                 )
-                cl_eval_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                cl_eval_cost_before = COST_LEDGER.summary()["total_cost_usd"]
                 # Probe BEFORE force_run: a cache hit means the verdict reuses
                 # the search-phase draw that selected this winner (winner's curse).
                 evolved_cl_was_cached = closed_loop_cache.is_cached(evolved_description)
                 try:
                     evolved_cl_report = closed_loop_cache.force_run(evolved_description)
                 except Exception as exc:  # ValidatorError or downstream
-                    cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
+                    cl_eval_cost_usd = COST_LEDGER.summary()["total_cost_usd"] - cl_eval_cost_before
                     console.print(
                         f"[red]✗ Evolved closed-loop eval failed: {exc}[/red] — writing aborted decision"
                     )
@@ -1227,7 +1239,7 @@ def evolve(
                         **tool_payload_fields,
                     })
                     return {"decision": "aborted", "reason": "cl_eval_failed"}
-                cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
+                cl_eval_cost_usd = COST_LEDGER.summary()["total_cost_usd"] - cl_eval_cost_before
 
                 # Any abstained rep leaves a task incomplete, even when its
                 # scored reps passed: a runner flake is not a quality verdict,
@@ -1365,7 +1377,7 @@ def evolve(
             if regression_guard:
                 regression_guard_block = {"ran": False, "reps": regression_guard_reps}
                 if growth_pass:
-                    guard_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                    guard_cost_before = COST_LEDGER.summary()["total_cost_usd"]
                     try:
                         guard_validator = _build_closed_loop_validator_tool(
                             tool_name=tool_name,
@@ -1403,7 +1415,7 @@ def evolve(
                                 "ran": False,
                                 "reps": regression_guard_reps,
                                 "artifact": "evolved",
-                                "cost_usd": COST_LEDGER.summary().get("total_usd", 0.0)
+                                "cost_usd": COST_LEDGER.summary()["total_cost_usd"]
                                 - guard_cost_before,
                             },
                             "baseline_chars": baseline_chars,
@@ -1417,7 +1429,7 @@ def evolve(
                         return {"decision": "aborted", "reason": "regression_guard_failed"}
                     regression_guard_block["artifact"] = "evolved"
                     regression_guard_block["cost_usd"] = (
-                        COST_LEDGER.summary().get("total_usd", 0.0) - guard_cost_before
+                        COST_LEDGER.summary()["total_cost_usd"] - guard_cost_before
                     )
                     vetoing = regression_guard_block["vetoing"]
                     guards = regression_guard_block["guards"]
@@ -1824,7 +1836,7 @@ def evolve(
                 )
 
             return metrics
-        except (HermesHomeError, HermesProviderError) as exc:
+        except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
             logger.error("Run stopped: %s", exc)
             raise
         except CostCeilingExceeded as exc:
@@ -1853,7 +1865,7 @@ def evolve(
                 },
                 schema_version="5",
             )
-            return {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+            return {"decision": "aborted", "reason": exc.reason}
     finally:
         root_logger.removeHandler(file_handler)
         file_handler.close()
@@ -1947,13 +1959,25 @@ def evolve(
                    "for deterministic run-dir capture.")
 @click.option(
     "--max-total-cost-usd",
+    "--max-cost-usd",
+    "max_total_cost_usd",
     default=None,
     type=click.FloatRange(min=0.0),
-    help="Safety net: abort the run cleanly when cumulative LM cost (across "
-         "dataset gen, GEPA, holdout eval, and any sessiondb judge calls) "
-         "exceeds this dollar amount. Worst-case overshoot is one LM call "
-         "past the ceiling. 0 is accepted (aborts on first call, useful for "
-         "testing). Negative values rejected. Off by default.",
+    help="Safety net, best-effort: abort the run cleanly when cumulative LM "
+         "cost (dataset gen, GEPA, holdout eval, sessiondb judge calls, agent "
+         "runs) exceeds this dollar amount. Each call's cost is recorded "
+         "before it returns and the next call aborts at start, so overshoot "
+         "is at most one in-flight call per worker thread plus one agent run "
+         "per runner. 0 is accepted (aborts on the first call after any spend "
+         "is recorded; useful for testing). Negative values rejected. Off by "
+         "default.",
+)
+@click.option(
+    "--allow-unpriced-models",
+    is_flag=True,
+    default=False,
+    help="Run models litellm cannot price even under a cost ceiling; their calls "
+         "count as uncaptured and are not metered. Local endpoints never need this.",
 )
 @click.option(
     "--benchmark-cmd",
@@ -2217,6 +2241,7 @@ def main(
     dry_run: bool,
     output_dir: Optional[Path],
     max_total_cost_usd: Optional[float],
+    allow_unpriced_models: bool,
     benchmark_cmd: Optional[str],
     benchmark_timeout_seconds: int,
     skip_preflight: bool,
@@ -2276,6 +2301,7 @@ def main(
             dry_run=dry_run,
             output_dir=output_dir,
             max_total_cost_usd=max_total_cost_usd,
+            allow_unpriced_models=allow_unpriced_models,
             benchmark_cmd=benchmark_cmd,
             benchmark_timeout_seconds=benchmark_timeout_seconds,
             closed_loop_suite_path=closed_loop_suite_path,
@@ -2310,6 +2336,9 @@ def main(
         sys.exit(2)
     except HermesHomeError as exc:
         console.print(Panel(escape(str(exc)), title="[bold]Hermes home[/bold]", border_style="red"))
+        sys.exit(2)
+    except UnpricedModelRefused as exc:
+        console.print(Panel(escape(str(exc)), title="[bold]Unpriced model[/bold]", border_style="red"))
         sys.exit(2)
 
 

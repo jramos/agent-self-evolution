@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
-from evolution.core.lm_timing_callback import CostCeilingExceeded
+from evolution.core.lm_timing_callback import COST_LEDGER, CostCeilingExceeded
 from evolution.skills.evolve_skill import evolve, main
 from evolution.validation.report import PhaseResult, TaskResult, ValidationReport, WinLoss
 from tests.skills.test_evolve_skill_cl_aware_gate import (
@@ -53,8 +53,10 @@ def _phase(counts: dict[str, tuple[int, int]]) -> PhaseResult:
 
 
 class _FakeGuardValidator:
-    def __init__(self, baseline: dict, candidate: dict, error: Optional[BaseException] = None):
+    def __init__(self, baseline: dict, candidate: dict, error: Optional[BaseException] = None,
+                 agent_cost: float = 0.0):
         self.baseline, self.candidate, self.error = baseline, candidate, error
+        self.agent_cost = agent_cost
         self.calls: list[dict] = []
 
     def validate(self, inputs):
@@ -63,6 +65,8 @@ class _FakeGuardValidator:
             "candidate": inputs.evolved_artifact.read_text(),
             "n_tasks": len(inputs.suite.tasks),
         })
+        if self.agent_cost:
+            COST_LEDGER.record_agent_cost(self.agent_cost)
         if self.error is not None:
             raise self.error
         return ValidationReport(
@@ -277,6 +281,23 @@ class TestHealthyBand:
         assert payload["run_inputs"]["regression_guard"] is False
         assert "regression_guard_reps" not in payload["run_inputs"]
         assert fake.calls == []
+
+    def test_guard_cost_includes_agent_spend(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        fake = _FakeGuardValidator(_HELD, _HELD, agent_cost=0.40)
+        _run_healthy(skill_dir, suite_file, fake)
+
+        block = _latest_gate_decision(tmp_path)["regression_guard"]
+        assert block["cost_usd"] == pytest.approx(0.40)
+
+    def test_failed_guard_cost_includes_agent_spend(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        fake = _FakeGuardValidator(_HELD, _HELD, error=RuntimeError("sandbox unavailable"), agent_cost=0.40)
+        _run_healthy(skill_dir, suite_file, fake)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision"] == "aborted"
+        assert payload["regression_guard"]["cost_usd"] == pytest.approx(0.40)
 
     def test_cost_ceiling_during_the_guard_aborts_the_run(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
         monkeypatch.chdir(tmp_path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
 
@@ -129,3 +130,12 @@ class TestPromptsAdapter:
         argv = adapter.build_argv(ps, Path("/run"))
         assert "--create-pr" not in argv and "--no-create-pr" not in argv
         assert adapter.supports_create_pr is False
+
+
+def test_every_cost_flag_is_a_real_cli_option():
+    for adapter in PHASE_ADAPTERS.values():
+        assert adapter.cost_flags, adapter.phase
+        options = {opt for param in importlib.import_module(adapter.module).main.params
+                   for opt in param.opts}
+        for key in adapter.cost_flags:
+            assert "--" + key.replace("_", "-") in options, (adapter.phase, key)

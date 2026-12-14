@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from datetime import datetime
@@ -12,6 +13,11 @@ from rich.console import Console
 from rich.markup import escape
 
 from evolution.core.hermes_home import HermesHomeError
+from evolution.core.lm_timing_callback import (
+    COST_LEDGER,
+    CostCeilingExceeded,
+    uncaptured_cost_note,
+)
 from evolution.validation.artifact_installer import HermesToolDescriptionInstaller
 from evolution.validation.hermes_runner import (
     DEFAULT_TASK_TIMEOUT_SECONDS,
@@ -88,6 +94,14 @@ console = Console()
     help="Apply A/A noise tolerances from <suite>.noise.json: per-task movements "
     "smaller than the measured flip are scored as ties, not wins/losses.",
 )
+@click.option(
+    "--max-cost-usd",
+    "max_cost_usd",
+    default=None,
+    type=click.FloatRange(min=0.0),
+    help="Best-effort cap on cumulative agent cost; on overrun the run stops, "
+    "writes validation_aborted.json and exits 3. Off by default.",
+)
 def main(
     tool_name: str,
     hermes_repo: Path,
@@ -97,10 +111,12 @@ def main(
     output_dir: Path | None,
     task_timeout_seconds: int,
     noise_aware_gate: bool,
+    max_cost_usd: float | None,
 ) -> None:
     """Closed-loop validation: run baseline + evolved through real hermes
     sessions on a task suite, report whether evolved measurably shifted
-    behavior. Exit 0 on pass, 1 on regression, 2 if the Hermes home is refused.
+    behavior. Exit 0 on pass, 1 on regression, 2 if the Hermes home is refused,
+    3 if --max-cost-usd was exceeded.
     """
     if output_dir is None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -132,17 +148,44 @@ def main(
         "  [dim]Each task is one hermes -z invocation; expect ~$0.05-0.50 per task.[/dim]"
     )
 
-    report = validator.validate(ValidationInputs(
-        tool_name=tool_name,
-        suite=suite,
-        baseline_artifact=baseline_artifact,
-        evolved_artifact=evolved_artifact,
-    ))
+    COST_LEDGER.reset()
+    if max_cost_usd is not None:
+        COST_LEDGER.set_ceiling(max_cost_usd)
+
+    try:
+        report = validator.validate(ValidationInputs(
+            tool_name=tool_name,
+            suite=suite,
+            baseline_artifact=baseline_artifact,
+            evolved_artifact=evolved_artifact,
+        ))
+    except CostCeilingExceeded as exc:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        summary = COST_LEDGER.summary()
+        (output_dir / "validation_aborted.json").write_text(json.dumps({
+            "reason": exc.reason,
+            "cost_ceiling_usd": exc.ceiling_usd,
+            "cost_at_abort_usd": exc.total_usd,
+            "cost_summary": summary,
+            "tool": tool_name,
+            "tasks_sha256": suite.sha256,
+        }, indent=2))
+        console.print(
+            f"[bold red]✗ Aborting: cost ${exc.total_usd:.4f} exceeded "
+            f"ceiling ${exc.ceiling_usd:.4f}[/bold red]"
+        )
+        note = uncaptured_cost_note(summary)
+        if note:
+            console.print(f"  [dim]{escape(note)}[/dim]")
+        sys.exit(3)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     report.write_json(output_dir / "validation_report.json")
     console.print()
     report.render_console(console)
+    note = uncaptured_cost_note(COST_LEDGER.summary())
+    if note:
+        console.print(f"  [dim]{escape(note)}[/dim]")
     console.print(f"\n  Output saved to {output_dir}/")
 
     sys.exit(0 if report.decision == "pass" else 1)

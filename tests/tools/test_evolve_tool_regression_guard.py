@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
-from evolution.core.lm_timing_callback import CostCeilingExceeded
+from evolution.core.lm_timing_callback import COST_LEDGER, CostCeilingExceeded
 from evolution.core.closed_loop_feedback import make_tool_manifest_writer
 from evolution.core.regression_guard import run_regression_guard
 from evolution.tools.evolve_tool import (
@@ -56,8 +56,10 @@ def _phase(counts: dict[str, tuple[int, int]]) -> PhaseResult:
 
 
 class _FakeGuardValidator:
-    def __init__(self, baseline: dict, candidate: dict, error: Optional[BaseException] = None):
+    def __init__(self, baseline: dict, candidate: dict, error: Optional[BaseException] = None,
+                 agent_cost: float = 0.0):
         self.baseline, self.candidate, self.error = baseline, candidate, error
+        self.agent_cost = agent_cost
         self.calls: list[dict] = []
 
     def validate(self, inputs):
@@ -67,6 +69,8 @@ class _FakeGuardValidator:
             "suffix": inputs.evolved_artifact.suffix,
             "n_tasks": len(inputs.suite.tasks),
         })
+        if self.agent_cost:
+            COST_LEDGER.record_agent_cost(self.agent_cost)
         if self.error is not None:
             raise self.error
         return ValidationReport(
@@ -257,6 +261,21 @@ class TestHealthyBand:
         assert payload["run_inputs"]["regression_guard"] is True
         assert (run_dir / "evolved_FAILED.json").exists()
         assert not (run_dir / "evolved_manifest.json").exists()
+
+    def test_guard_cost_includes_agent_spend(self, temp_manifest, tmp_path, suite_file):
+        run_dir = tmp_path / "run"
+        _run(temp_manifest, run_dir, _FakeGuardValidator(_HELD, _HELD, agent_cost=0.40),
+             extra=_guarded(suite_file))
+        assert _gate(run_dir)["regression_guard"]["cost_usd"] == pytest.approx(0.40)
+
+    def test_failed_guard_cost_includes_agent_spend(self, temp_manifest, tmp_path, suite_file):
+        run_dir = tmp_path / "run"
+        _run(temp_manifest, run_dir,
+             _FakeGuardValidator(_HELD, _HELD, error=RuntimeError("boom"), agent_cost=0.40),
+             extra=_guarded(suite_file))
+        payload = _gate(run_dir)
+        assert payload["decision"] == "aborted"
+        assert payload["regression_guard"]["cost_usd"] == pytest.approx(0.40)
 
     def test_cost_ceiling_during_guard_aborts(self, temp_manifest, tmp_path, suite_file):
         run_dir = tmp_path / "run"

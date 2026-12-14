@@ -29,7 +29,7 @@ def test_attempt_with_refused_hermes_profile_exits_two(tmp_path: Path):
     )
     with patch("evolution.monitor.__main__.scan", return_value=[candidate]), \
          patch("evolution.code.worktree.prune_orphan_worktrees", return_value=0), \
-         patch("evolution.code.campaign.run_organism") as organism:
+         patch("evolution.monitor.attempt.run_organism") as organism:
         res = CliRunner().invoke(main, [
             "--repo", str(tmp_path), "--attempt-top", "1", "--max-cost-usd", "1",
             "--output-dir", str(tmp_path / "out"),

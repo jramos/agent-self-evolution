@@ -195,3 +195,79 @@ def test_closed_loop_cli_refused_profile_exits_two(cli_fixtures, tmp_path):
     assert result.exit_code == 2, result.output
     assert "[a-z0-9][a-z0-9_-]{0,63}" in result.output
     assert isinstance(result.exception, SystemExit)
+
+
+class TestCostCeiling:
+    def _args(self, f, out, *extra):
+        return [
+            "--tool", "patch",
+            "--hermes-repo", str(f["hermes_repo"]),
+            "--tasks", str(f["tasks_path"]),
+            "--baseline", str(f["baseline"]),
+            "--evolved", str(f["evolved"]),
+            "--output-dir", str(out),
+            *extra,
+        ]
+
+    def _spending_validator(self, mock_validator_cls, costs=(0.30, 0.30)):
+        from evolution.core.lm_timing_callback import COST_LEDGER
+
+        def validate(_inputs):
+            for usd in costs:
+                COST_LEDGER.record_agent_cost(usd)
+            exc = COST_LEDGER.abort_exception()
+            if exc is not None:
+                raise exc
+            return _stub_report("patch", "pass")
+
+        mock_validator_cls.return_value.validate.side_effect = validate
+
+    def _invoke(self, f, out, *extra, costs=(0.30, 0.30)):
+        with patch(
+            "evolution.validation.closed_loop.ClosedLoopValidator"
+        ) as cls, patch(
+            "evolution.validation.closed_loop.HermesToolDescriptionInstaller"
+        ), patch("evolution.validation.closed_loop.HermesAgentRunner"):
+            self._spending_validator(cls, costs)
+            return CliRunner().invoke(main, self._args(f, out, *extra))
+
+    def test_cost_ceiling_aborts_with_exit_three(self, cli_fixtures, tmp_path):
+        out = tmp_path / "out"
+        result = self._invoke(cli_fixtures, out, "--max-cost-usd", "0.5")
+        assert result.exit_code == 3, result.output
+        sidecar = json.loads((out / "validation_aborted.json").read_text())
+        assert set(sidecar) == {
+            "reason", "cost_ceiling_usd", "cost_at_abort_usd",
+            "cost_summary", "tool", "tasks_sha256",
+        }
+        assert sidecar["cost_at_abort_usd"] == pytest.approx(0.60)
+        assert sidecar["cost_ceiling_usd"] == 0.5
+        assert sidecar["tool"] == "patch"
+        assert len(sidecar["tasks_sha256"]) == 64
+        assert not (out / "validation_report.json").exists()
+
+    def test_no_flag_runs_unbounded(self, cli_fixtures, tmp_path):
+        result = self._invoke(cli_fixtures, tmp_path / "out")
+        assert result.exit_code == 0, result.output
+
+    def test_completed_run_notes_uncaptured_agent_cost(self, cli_fixtures, tmp_path):
+        result = self._invoke(cli_fixtures, tmp_path / "out", "--max-cost-usd", "5",
+                              costs=(0.30, None))
+        assert result.exit_code == 0, result.output
+        assert (
+            "1 of 2 agent runs had uncaptured cost; the recorded total is a lower bound."
+            in " ".join(result.output.split())
+        )
+
+    def test_completed_priced_run_prints_no_note(self, cli_fixtures, tmp_path):
+        result = self._invoke(cli_fixtures, tmp_path / "out", "--max-cost-usd", "5")
+        assert result.exit_code == 0, result.output
+        assert "lower bound" not in result.output
+
+    def test_ledger_reset_between_invocations(self, cli_fixtures, tmp_path):
+        for name in ("first", "second"):
+            out = tmp_path / name
+            result = self._invoke(cli_fixtures, out, "--max-cost-usd", "0.5")
+            assert result.exit_code == 3, result.output
+            sidecar = json.loads((out / "validation_aborted.json").read_text())
+            assert sidecar["cost_at_abort_usd"] == pytest.approx(0.60)

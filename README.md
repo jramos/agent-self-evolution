@@ -55,6 +55,8 @@ uv run python -m evolution.prompts.evolve_prompt_section \
     --tasks evolution/validation/suites/claude_conventions.jsonl --agent-model sonnet --apply
 ```
 
+Prompt-section runs always carry a cost ceiling (default `--max-cost-usd 150`). Against a remote provider litellm cannot price (Nous Portal `Hermes-4-*`, a custom OpenAI-compatible gateway) add `--allow-unpriced-models`, or the run is refused before it spends. Local endpoints (loopback, private or link-local IPs, `localhost`) are exempt.
+
 Skill-routing suites (`skill_select` tasks: did the agent invoke the right skill first, or none on an unrelated request) take a run-wide skill catalog: add `--skills-src <dir-of-skills>` (the `Skill` tool is enabled whenever a catalog is staged; `--agent-tools Skill` also removes every other built-in tool). A row's own `skills_src` overrides the run-wide catalog. The committed routing suite:
 
 ```bash
@@ -66,6 +68,22 @@ uv run python -m evolution.prompts.evolve_prompt_section \
     --agent-model sonnet --fitness-reps 3 --gate-reps 5 --max-growth 2.0 \
     --saturation-ceiling 0.85 --max-cost-usd 200
 ```
+
+**Cap spend on code repair and closed-loop validation.** Both accept a best-effort ceiling: `evolve_code`, like the other LM-driven commands, overshoots by at most one in-flight call per worker thread, and `closed_loop` by at most one agent run:
+
+```bash
+python -m evolution.code.evolve_code --repo ~/src/target --tool tools/foo.py \
+    --visible-test tests/tools/test_foo_visible.py --holdout-test tests/tools/test_foo_holdout.py \
+    --max-cost-usd 5.0
+python -m evolution.validation.closed_loop --tool patch --hermes-repo ~/.hermes/hermes-agent \
+    --tasks suite.jsonl --baseline baseline.py --evolved my_change.py --max-cost-usd 10.0
+```
+
+Under a ceiling, `evolve_code` and the other LM-driven commands refuse a remote model litellm cannot price (or abort after its first call) unless you pass `--allow-unpriced-models`; its calls then count as uncaptured and the reported total is a lower bound. `closed_loop` meters agent runs only: an agent run nobody can price counts $0 toward the ceiling and is reported as uncaptured, with a lower-bound note.
+
+**Migration notes.**
+- An orchestrator spec that sets `create_pr` with `--allow-pr` on a code phase now needs `max_cost_usd` or `max_total_cost_usd` (in the phase's args or the spec defaults); the run-spec check names the missing key.
+- Prompt-section runs, which always carry the default $150 ceiling, now need `--allow-unpriced-models` against a remote unpriced provider: Nous Portal (`Hermes-4-*`) and any custom OpenAI-compatible gateway.
 
 Full usage guide for every target (tools, prompts, session-history evals, tuning, shipping) → **[docs/usage.md](docs/usage.md)** · all CLI flags → **[docs/interfaces.md](docs/interfaces.md)** · or run `--help` on any command.
 

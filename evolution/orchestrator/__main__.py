@@ -31,13 +31,15 @@ def _enforce_propose_only(spec: RunSpec, *, allow_pr: bool) -> RunSpec:
     for p in spec.phases:
         if not p.create_pr:
             continue
-        cost_flag = PHASE_ADAPTERS[p.phase].cost_flag
+        adapter = PHASE_ADAPTERS[p.phase]
         eff = {**spec.defaults, **p.args}
         # `0` is a valid (abort-on-first-call) ceiling; only absent/null is rejected.
-        if cost_flag is not None and eff.get(cost_flag) is None:
+        if adapter.cost_flags and all(eff.get(k) is None for k in adapter.cost_flags):
+            keys = " or ".join(repr(k) for k in adapter.cost_flags)
+            note = f" {adapter.cost_flag_note}" if adapter.cost_flag_note else ""
             raise click.UsageError(
                 f"phase '{p.phase}' (name {p.name!r}) sets create_pr with --allow-pr "
-                f"but no spend ceiling; set '{cost_flag}' in its args."
+                f"but no spend ceiling; set {keys} in its args or in spec defaults." + note
             )
     return spec
 

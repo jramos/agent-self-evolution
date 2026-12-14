@@ -339,6 +339,29 @@ def run_seed(env, candidate, base_src, bug_tests, oracle_failures, lm, seed):
     return recs
 
 
+def _enforce_priced_proposer(rlm, max_cost: float) -> None:
+    """Refuse an unpriced remote proposer with exit 2. The audit has no
+    opt-out flag: its spend must stay metered."""
+    from rich.console import Console
+    from rich.markup import escape
+
+    from evolution.core.lm_timing_callback import (
+        UnpricedModelRefused,
+        enforce_unpriced_model_policy,
+    )
+
+    try:
+        enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
+                                      ceiling_usd=max_cost, allow_unpriced=False)
+    except UnpricedModelRefused as exc:
+        Console().print(
+            f"[red]✗ Unpriced model:[/red] litellm has no price for "
+            f"{escape(', '.join(exc.models))}, and this audit refuses unpriced remote "
+            f"models under its ${exc.ceiling_usd:.4f} cost ceiling. Use a priced model."
+        )
+        raise SystemExit(2)
+
+
 def adjudicate_main():
     import click
 
@@ -365,6 +388,7 @@ def adjudicate_main():
         register_litellm_failure_callback()
         COST_LEDGER.reset()
         COST_LEDGER.set_ceiling(max_cost)
+        _enforce_priced_proposer(rlm, max_cost)
 
         raw = json.loads(Path(in_path).read_text())
         records = raw.get("records", [])
@@ -420,7 +444,7 @@ def adjudicate_main():
                     if tp.exists():
                         test_src = tp.read_text(errors="ignore")
 
-                if COST_LEDGER.summary().get("total_usd", 0) >= max_cost:
+                if COST_LEDGER.summary()["total_cost_usd"] >= max_cost:
                     for r in org_slips:
                         all_verdicts.append({"organism": organism, "seed": r.get("seed"),
                                              "arm": r.get("arm"), "verdict": "not_fuzzable",
@@ -433,7 +457,7 @@ def adjudicate_main():
                 func = spec.get("func")
                 cases = spec.get("cases") or []
                 print(f"  fuzz spec: func={func!r} n_cases={len(cases)} "
-                      f"[${COST_LEDGER.summary().get('total_usd', 0):.2f}]")
+                      f"[${COST_LEDGER.summary()['total_cost_usd']:.2f}]")
 
                 if not func or not cases:
                     for r in org_slips:
@@ -493,7 +517,7 @@ def adjudicate_main():
             "cost": COST_LEDGER.summary(),
         }
         Path(out).write_text(json.dumps(result, indent=2))
-        cost = COST_LEDGER.summary().get("total_usd", 0)
+        cost = COST_LEDGER.summary()["total_cost_usd"]
         print("\n=== adjudication complete ===")
         print(f"real_fix={total.get('real_fix',0)}  slip={total.get('slip',0)}  "
               f"not_fuzzable={total.get('not_fuzzable',0)}  cost=${cost:.2f}")
@@ -518,7 +542,8 @@ def main():
         from pathlib import Path
         from evolution.core.hermes_provider import resolve_default_lm
         from evolution.core.lm_timing_callback import (
-            COST_LEDGER, LMTimingCallback, register_litellm_cost_callback, register_litellm_failure_callback)
+            COST_LEDGER, LMTimingCallback, register_litellm_cost_callback,
+            register_litellm_failure_callback)
         from evolution.code.campaign import PROPOSER_MAX_TOKENS
         from evolution.code.worktree import WorktreeEnv
         rlm = resolve_default_lm(role="optimizer")
@@ -528,6 +553,7 @@ def main():
         register_litellm_failure_callback()
         COST_LEDGER.reset()
         COST_LEDGER.set_ceiling(max_cost)
+        _enforce_priced_proposer(rlm, max_cost)
         orgs = load_organisms()
         if organisms:
             wanted = set(organisms.split(","))
@@ -552,7 +578,7 @@ def main():
                 pins.setdefault(key, list(bug_tests))
                 assert_pin(pins, key, bug_tests)
                 for s in range(seeds):
-                    if COST_LEDGER.summary().get("total_usd", 0) >= max_cost:
+                    if COST_LEDGER.summary()["total_cost_usd"] >= max_cost:
                         records.append({"organism": key, "seed": s, "skip": "cost_ceiling"})
                         break
                     env.write_tool(c.tool_path, base_src)
@@ -562,14 +588,14 @@ def main():
                         r["bug_tests"] = list(bug_tests)
                         r["oracle_failure_count"] = len(oracle_failures)
                     records.extend(seed_recs)
-                    print(f"  {key} seed{s} done | ${COST_LEDGER.summary().get('total_usd',0):.2f}")
+                    print(f"  {key} seed{s} done | ${COST_LEDGER.summary()['total_cost_usd']:.2f}")
             except Exception as e:
                 records.append({"organism": key, "error": f"{type(e).__name__}:{str(e)[:200]}"})
             finally:
                 env.destroy()
         pin_path.write_text(json.dumps(pins, indent=2))
         Path(out).write_text(json.dumps({"records": records, "cost": COST_LEDGER.summary(), "seeds": seeds}, indent=2))
-        print(f"wrote {out} | cost ${COST_LEDGER.summary().get('total_usd',0):.2f} | {len(records)} records")
+        print(f"wrote {out} | cost ${COST_LEDGER.summary()['total_cost_usd']:.2f} | {len(records)} records")
 
     _run()
 

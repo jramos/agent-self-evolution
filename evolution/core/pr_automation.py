@@ -214,8 +214,12 @@ def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> s
         ]
 
     cost_summary = gate_decision.get("cost_summary")
-    if isinstance(cost_summary, dict) and "total_usd" in cost_summary:
-        lines += ["### Cost", f"- total: `${cost_summary['total_usd']:.4f}`", ""]
+    total_cost = (
+        cost_summary.get("total_cost_usd", cost_summary.get("total_usd"))
+        if isinstance(cost_summary, dict) else None
+    )
+    if total_cost is not None:
+        lines += ["### Cost", f"- total: `${total_cost:.4f}`", ""]
 
     guard = gate_decision.get("regression_guard")
     if isinstance(guard, dict) and guard.get("ran"):

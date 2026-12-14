@@ -21,7 +21,11 @@ from rich.console import Console
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete
-from evolution.core.lm_timing_callback import COST_LEDGER, CostCeilingExceeded
+from evolution.core.lm_timing_callback import (
+    COST_LEDGER,
+    CostCeilingExceeded,
+    uncaptured_cost_note,
+)
 from evolution.skills.budget_aware_proposer import ProposerMode
 
 logger = logging.getLogger(__name__)
@@ -402,19 +406,31 @@ def write_cost_ceiling_abort(
     with the rest of the gate_decision write sites in that ``output_dir``.
     """
     cost_summary = COST_LEDGER.summary()
-    _console.print(
-        f"\n[bold red]✗ Aborting: cost ${exc.total_usd:.4f} exceeded "
-        f"ceiling ${exc.ceiling_usd:.4f}[/bold red]"
-    )
+    unpriced = exc.reason == "unpriced_model"
+    if unpriced:
+        _console.print(
+            f"\n[bold red]✗ Aborting: model '{exc.model}' has no litellm price and "
+            f"the ${exc.ceiling_usd:.4f} cost ceiling cannot meter it[/bold red]"
+        )
+    else:
+        _console.print(
+            f"\n[bold red]✗ Aborting: cost ${exc.total_usd:.4f} exceeded "
+            f"ceiling ${exc.ceiling_usd:.4f}[/bold red]"
+        )
+    note = uncaptured_cost_note(cost_summary)
+    if note is not None:
+        _console.print(f"[yellow]{note}[/yellow]")
     payload: dict[str, Any] = {
         "schema_version": schema_version,
         "decision": "aborted",
-        "reason": "cost_ceiling_exceeded",
+        "reason": exc.reason,
         "cost_ceiling_usd": exc.ceiling_usd,
         "cost_at_abort_usd": exc.total_usd,
-        "cost_summary": cost_summary,
-        "run_inputs": run_inputs,
     }
+    if unpriced:
+        payload["unpriced_model"] = exc.model
+    payload["cost_summary"] = cost_summary
+    payload["run_inputs"] = run_inputs
     if extra_fields:
         payload.update(extra_fields)
     return write_gate_decision(output_dir, payload)

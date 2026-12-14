@@ -87,6 +87,11 @@ class TestResolvedLM:
         with pytest.raises((AttributeError, TypeError)):
             lm.model = "y"  # type: ignore[misc]
 
+    def test_effective_api_base_falls_back_to_lm_kwargs(self):
+        lm = ResolvedLM(model="m", lm_kwargs={"api_base": "http://10.0.0.5/v1"}, source="t")
+        assert lm.effective_api_base == "http://10.0.0.5/v1"
+        assert ResolvedLM(model="m", lm_kwargs={}, source="t").effective_api_base is None
+
 
 class TestRedaction:
     def test_strips_api_key(self):

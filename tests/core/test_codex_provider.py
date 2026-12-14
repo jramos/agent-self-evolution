@@ -23,6 +23,7 @@ from evolution.core.hermes_provider import (
     instantiate_lm,
     resolve_default_lm,
 )
+from evolution.core.lm_timing_callback import is_local_endpoint
 
 
 @pytest.fixture(autouse=True)
@@ -166,6 +167,40 @@ class TestCodexResolution:
         resolved = resolve_default_lm(role="optimizer", hermes_home=hermes_home)
         codex_lm = resolved.lm_factory()
         assert "chatgpt.com/backend-api/codex" in codex_lm.kwargs["api_base"]
+
+
+class TestEffectiveEndpoint:
+    """The resolved LM names the endpoint its factory will call, so a
+    preflight can tell a local Codex proxy from the hosted backend."""
+
+    @pytest.mark.parametrize(
+        ("base_url", "expected", "local"),
+        [
+            ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1", True),
+            ("https://custom-codex.example.com/v1", "https://custom-codex.example.com/v1", False),
+            (None, "https://chatgpt.com/backend-api/codex", False),
+        ],
+        ids=["local", "custom-remote", "default"],
+    )
+    def test_effective_api_base(self, hermes_home, base_url, expected, local):
+        _write_config(
+            hermes_home,
+            """
+            model:
+              default: gpt-5-codex
+              provider: openai-codex
+            """,
+        )
+        _write_codex_pool(
+            hermes_home,
+            access_token="tok",
+            refresh_token="rt",
+            expires_at=time.time() + 3600,
+            base_url=base_url,
+        )
+        resolved = resolve_default_lm(role="optimizer", hermes_home=hermes_home)
+        assert resolved.effective_api_base == expected
+        assert is_local_endpoint(resolved.effective_api_base) is local
 
 
 # ---------------------------------------------------------------------------

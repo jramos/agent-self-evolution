@@ -273,6 +273,8 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
 - `LMTimingCallback(timer_factory=threading.Timer)` — DSPy `BaseCallback` subclass. Register globally via `dspy.configure(callbacks=[LMTimingCallback()])`.
 - `register_litellm_failure_callback()` — installs `_log_litellm_failure` into `litellm.failure_callback`. Idempotent + lock-guarded against TOCTOU on concurrent first-import.
 
+**Cost accounting:** `CostLedger` / `COST_LEDGER` aggregate per-model cost. `_install_cost_ceiling_lm_guard()` wraps `BaseLM.__call__`, `acall` and `_process_lm_response` so each call's cost is recorded from its response before it returns and the ceiling raises `CostCeilingExceeded` (`reason` `cost_ceiling_exceeded` or `unpriced_model`) at call start; litellm's success callback covers only direct litellm calls. Unpriced calls count in `n_lm_cost_uncaptured`. `is_local_endpoint`, `unpriced_remote_models` and `enforce_unpriced_model_policy` implement the unpriced-model policy (raising `UnpricedModelRefused` at preflight); `uncaptured_cost_note` renders the lower-bound note. `ResolvedLM.effective_api_base` (in `evolution/core/hermes_provider.py`) gives the endpoint a preflight classifies, including for factory-built Codex and Nous LMs. The orchestrator's phase adapters carry `cost_flags` / `cost_flag_note` (`evolution/orchestrator/adapters.py`): a phase with `create_pr` under `--allow-pr` must set `max_cost_usd` or `max_total_cost_usd`, and the run-spec check names the key.
+
 **Heartbeat tiers** (`_HEARTBEAT_TIERS`):
 - 60s → DEBUG (cold-cache calls cross this legitimately; WARNING here would train the user to ignore heartbeats)
 - 180s → WARNING

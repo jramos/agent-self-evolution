@@ -17,6 +17,7 @@ import pytest
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutIncomplete
+from evolution.core.lm_timing_callback import CostCeilingExceeded
 from evolution.core.quality_gate import (
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
@@ -24,6 +25,7 @@ from evolution.core.quality_gate import (
     resolve_floor_fallback,
     resolve_proposer_mode,
     write_artifact,
+    write_cost_ceiling_abort,
     write_gate_decision,
     write_cl_baseline_incomplete_abort,
     write_holdout_incomplete_abort,
@@ -156,6 +158,50 @@ class TestWriteGateDecision:
         loaded = json.loads((tmp_path / "gate_decision.json").read_text())
         for key, value in payload.items():
             assert loaded[key] == value
+
+
+class TestWriteCostCeilingAbort:
+    @staticmethod
+    def _write(tmp_path: Path, exc: CostCeilingExceeded) -> dict:
+        ledger = MagicMock()
+        ledger.summary.return_value = {
+            "total_usd": 0.25, "by_model": {}, "n_cost_uncaptured": 0,
+            "n_agent_runs": 0, "n_lm_cost_uncaptured": 0,
+        }
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            path = write_cost_ceiling_abort(
+                exc, output_dir=tmp_path, run_inputs={"seed": 42}, schema_version="5",
+            )
+        return json.loads(path.read_text())
+
+    def test_ceiling_payload_unchanged(self, tmp_path: Path, capsys):
+        loaded = self._write(tmp_path, CostCeilingExceeded(5.5, 5.0))
+        assert list(loaded) == [
+            "schema_version", "decision", "reason", "cost_ceiling_usd",
+            "cost_at_abort_usd", "cost_summary", "run_inputs",
+        ]
+        assert loaded["reason"] == "cost_ceiling_exceeded"
+        assert loaded["cost_ceiling_usd"] == 5.0
+        assert loaded["cost_at_abort_usd"] == 5.5
+        out = " ".join(capsys.readouterr().out.split())
+        assert "Aborting: cost $5.5000 exceeded ceiling $5.0000" in out
+
+    def test_unpriced_payload(self, tmp_path: Path, capsys):
+        exc = CostCeilingExceeded(0.0, 5.0, reason="unpriced_model", model="qwen3-8b")
+        loaded = self._write(tmp_path, exc)
+        assert list(loaded) == [
+            "schema_version", "decision", "reason", "cost_ceiling_usd",
+            "cost_at_abort_usd", "unpriced_model", "cost_summary", "run_inputs",
+        ]
+        assert loaded["decision"] == "aborted"
+        assert loaded["reason"] == "unpriced_model"
+        assert loaded["unpriced_model"] == "qwen3-8b"
+        out = " ".join(capsys.readouterr().out.split())
+        assert (
+            "Aborting: model 'qwen3-8b' has no litellm price and the $5.0000 cost "
+            "ceiling cannot meter it"
+        ) in out
+        assert "exceeded ceiling" not in out
 
 
 class TestWriteHoldoutIncompleteAbort:

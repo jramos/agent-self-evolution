@@ -856,7 +856,10 @@ The scan is free and schedulable; the attempt is the only step that spends and *
 | Judge LM stall | `TimeoutError` after `60s × 5` retries → propagates up to GEPA → fallback | `run.log` |
 | Dataset gen JSON truncation | already fixed (`max_tokens=16000`); legacy: `JSONDecodeError` | `run.log` |
 | MIPROv2 missing optuna | `ImportError` re-raised with GEPA failure as `__cause__` | console |
-| `--max-total-cost-usd` ceiling crossed | `decision="aborted"` `gate_decision.json` written; next LM call raises `CostCeilingExceeded` from `LMTimingCallback.on_lm_start`; orchestrator catches at top level | `gate_decision.json` (`cost_at_abort_usd`, `cost_ceiling_usd`, `cost_summary`) |
+| `--max-total-cost-usd` (alias `--max-cost-usd`) ceiling crossed | `decision="aborted"` `gate_decision.json` written; the next LM call raises `CostCeilingExceeded` from the `BaseLM` cost guard at call start and the CLI catches it. Best-effort: overshoot is at most one in-flight call per worker plus one agent run per runner. Cost is recorded by the guard from each response (cache hits free); overlapping runs in one process are unsupported | `gate_decision.json` (`cost_at_abort_usd`, `cost_ceiling_usd`, `cost_summary`) |
+| Cost ceiling armed, remote model litellm cannot price | refused at preflight (exit 2, no gate), or aborts after its first call with `reason="unpriced_model"`; `--allow-unpriced-models` opts out. Local endpoints are exempt; `0.0.0.0`, `::` and private DNS names count as remote | console / `gate_decision.json` (`unpriced_model`) |
+| `evolve_code` ceiling crossed | aborted gate (`reason="cost_ceiling_exceeded"`), exit 1 | `gate_decision.json` |
+| `closed_loop --max-cost-usd` crossed | run stops, exit 3 | `validation_aborted.json` |
 | `--benchmark-cmd` exits nonzero | deploy gate flipped to reject with `reason="benchmark_failed"`; benchmark block in gate_decision | `gate_decision.json` (`benchmark` block) |
 | Closed-loop validator stale `.cl_backup` | `StaleBackupError` on startup, refuses to run; clear message names the file for manual `mv` | console only |
 | Closed-loop validator concurrent run | `ConcurrentRunError` (`fcntl.flock` non-blocking acquire fails) | console only |

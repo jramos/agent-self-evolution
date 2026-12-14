@@ -44,5 +44,63 @@ class TestAttempt:
         attempt_candidates(Path("/r"), [_C1, _C2], payload,
                            organism_runner=runner, cost_summary=lambda: {})
         rows = {r["fix_sha"]: r for r in payload["candidates"]}
-        assert rows["sha1"]["attempt"] == {"status": "cost_ceiling"}
+        assert rows["sha1"]["attempt"] == {
+            "status": "cost_ceiling", "abort_reason": "cost_ceiling_exceeded"}
         assert "attempt" not in rows["sha2"]  # broke before reaching the second
+
+    def test_unpriced_abort_marks_reason_and_model(self):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+        payload = _payload()
+
+        def runner(repo, c):
+            raise CostCeilingExceeded(0.0, 1.0, reason="unpriced_model", model="qwen3-8b")
+
+        attempt_candidates(Path("/r"), [_C1, _C2], payload,
+                           organism_runner=runner, cost_summary=lambda: {})
+        rows = {r["fix_sha"]: r for r in payload["candidates"]}
+        assert rows["sha1"]["attempt"] == {
+            "status": "cost_ceiling", "abort_reason": "unpriced_model",
+            "unpriced_model": "qwen3-8b"}
+
+
+def _unpriced():
+    from evolution.core.hermes_provider import ResolvedLM
+
+    return ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
+
+
+class TestUnpricedModelPolicy:
+    def test_build_runner_refuses_unpriced_model_under_ceiling(self):
+        from unittest.mock import patch
+
+        import pytest
+
+        from evolution.core.lm_timing_callback import UnpricedModelRefused
+        from evolution.monitor.attempt import _build_runner
+
+        with patch("evolution.core.hermes_provider.resolve_default_lm", return_value=_unpriced()), \
+             pytest.raises(UnpricedModelRefused):
+            _build_runner(proposer_model=None, base_python=None, seeds=1, max_rounds=1,
+                          max_cost_usd=1.0)
+
+    def test_attempt_unpriced_model_exits_two(self, tmp_path):
+        from unittest.mock import patch
+
+        from click.testing import CliRunner
+
+        from evolution.monitor.__main__ import main
+
+        with patch("evolution.monitor.__main__.scan", return_value=[_C1]), \
+             patch("evolution.code.worktree.prune_orphan_worktrees", return_value=0), \
+             patch("evolution.core.hermes_provider.resolve_default_lm", return_value=_unpriced()), \
+             patch("evolution.monitor.attempt.run_organism") as organism:
+            res = CliRunner().invoke(main, [
+                "--repo", str(tmp_path), "--attempt-top", "1", "--max-cost-usd", "1",
+                "--output-dir", str(tmp_path / "out"),
+            ], env={"COLUMNS": "200"})
+        organism.assert_not_called()
+        assert res.exit_code == 2, res.output
+        assert "Unpriced model" in res.output
+        assert not (tmp_path / "out" / "triage_queue.json").exists()
+        assert "openai/qwen3-8b" in res.output
+        assert isinstance(res.exception, SystemExit)

@@ -289,3 +289,59 @@ class TestRunnerArgvAndBreaker:
         runner = self._runner(monkeypatch, [stub, stub, ok, stub, stub])
         for _ in range(5):
             runner.run(self._ctx(tmp_path))
+
+
+class TestEagerCostCeiling:
+    """Convention scoring makes no in-process LM call, so the runner itself
+    raises once a recorded agent cost trips the ceiling."""
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch, ceiling):
+        import evolution.validation.claude_runner as cr
+        from evolution.core.lm_timing_callback import CostLedger
+        from evolution.validation.agent_runner import TaskRunContext
+
+        monkeypatch.setattr(cr.subprocess, "run",
+                            lambda argv, **kw: _FakeProc(TestLimitStub._stream("ok")))
+        ledger = CostLedger()
+        ledger.set_ceiling(ceiling)
+        runner = ClaudeCodeAgentRunner(require_sandbox=False, cost_ledger=ledger)
+        return ledger, lambda: runner.run(
+            TaskRunContext(user_message="spend", fixture_dir=tmp_path),
+        )
+
+    def test_agent_cost_over_ceiling_raises_after_recording(self, tmp_path, monkeypatch):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+
+        ledger, run = self._run(tmp_path, monkeypatch, 0.0005)
+        with pytest.raises(CostCeilingExceeded) as exc_info:
+            run()
+        assert ledger.summary()["agent_cost_usd"] == pytest.approx(0.001)
+        assert exc_info.value.ceiling_usd == pytest.approx(0.0005)
+        assert exc_info.value.reason == "cost_ceiling_exceeded"
+
+    def test_agent_cost_under_ceiling_does_not_raise(self, tmp_path, monkeypatch):
+        ledger, run = self._run(tmp_path, monkeypatch, 0.05)
+        assert run().error is None
+        assert ledger.get_abort_state() is None
+
+    def test_pending_abort_raises_before_spawning(self, tmp_path, monkeypatch):
+        import evolution.validation.claude_runner as cr
+        from evolution.core.lm_timing_callback import CostCeilingExceeded, CostLedger
+        from evolution.validation.agent_runner import TaskRunContext
+
+        ledger = CostLedger()
+        ledger.set_ceiling(0.0005)
+        ledger.record_agent_cost(0.001)
+        spawned: list[list[str]] = []
+        monkeypatch.setattr(cr.subprocess, "run", lambda argv, **kw: spawned.append(argv))
+
+        def no_home(**kw):
+            raise AssertionError("agent HOME created after the ceiling tripped")
+
+        monkeypatch.setattr(cr.tempfile, "mkdtemp", no_home)
+        runner = ClaudeCodeAgentRunner(require_sandbox=False, cost_ledger=ledger)
+        with pytest.raises(CostCeilingExceeded):
+            runner.run(TaskRunContext(user_message="spend", fixture_dir=tmp_path))
+        assert spawned == []
+        assert ledger.summary()["n_agent_runs"] == 1
