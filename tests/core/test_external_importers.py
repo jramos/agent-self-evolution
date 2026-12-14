@@ -17,6 +17,7 @@ Tests cover:
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -48,7 +49,15 @@ from evolution.core.external_importers import (
     MIN_DATASET_SIZE,
 )
 from evolution.core import external_importers
-from evolution.core.dataset_builder import EvalExample
+from evolution.core.config import EvolutionConfig
+from evolution.core.constraints import ConstraintValidator
+from evolution.core.dataset_builder import (
+    EvalExample,
+    mined_split_group,
+    split_examples,
+    split_group_counts,
+)
+from evolution.core.stats import paired_bootstrap
 from tests.hermes_state_db import (
     BUSY_HINT,
     EMPTY_KINDS,
@@ -681,7 +690,6 @@ class TestIterHermesSessions:
             assert list(iter_hermes_sessions()) == []
 
     def test_orders_newest_first_by_mtime(self, tmp_path):
-        import os
         older = tmp_path / "old.json"
         newer = tmp_path / "new.json"
         older.write_text(json.dumps({
@@ -700,6 +708,13 @@ class TestIterHermesSessions:
             results = list(iter_hermes_sessions())
 
         assert [sid for sid, _ in results] == ["new", "old"]
+
+
+def legacy_warning() -> str:
+    return (
+        f"Hermes legacy session files in {HermesSessionImporter.session_dir()} carry no "
+        "lineage; compressed or branched conversations may straddle the train/holdout split"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -907,7 +922,7 @@ class TestStateDbBoundary:
         make_hermes_state_db(db, [("bare", "cli", 2.0, []), ("s1", "cli", 1.0, MINEABLE_TURNS)])
         monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
         status, sessions, cause = external_importers._read_hermes_state_db(db)
-        assert (status, [sid for sid, _ in sessions], cause) == ("ok", ["s1"], None)
+        assert (status, [sid for sid, _, _ in sessions], cause) == ("ok", ["s1"], None)
         with caplog.at_level(logging.WARNING):
             assert [sid for sid, _ in iter_hermes_sessions()] == ["s1"]
         assert importer_warnings(caplog) == []
@@ -928,11 +943,13 @@ class TestStateDbBoundary:
                 5, lambda: external_importers._read_hermes_state_db(db)
             )
         assert (status, cause) == ("ok", None)
-        assert [sid for sid, _ in sessions] == [WAL_ONLY_SESSION, "s1"]
+        assert [sid for sid, _, _ in sessions] == [WAL_ONLY_SESSION, "s1"]
         assert importer_warnings(caplog) == []
 
     @pytest.mark.parametrize("kind", ["missing", "parent_is_file"])
-    def test_absent_db_reads_legacy_without_warning(self, kind, tmp_path, monkeypatch, caplog):
+    def test_absent_db_reads_legacy_with_only_the_lineage_warning(
+        self, kind, tmp_path, monkeypatch, caplog
+    ):
         write_legacy_session(HermesSessionImporter.session_dir(), "legacy-should-not-be-read")
         if kind == "missing":
             db = tmp_path / "nowhere" / "state.db"
@@ -943,7 +960,7 @@ class TestStateDbBoundary:
         with caplog.at_level(logging.WARNING):
             ids = [m["session_id"] for m in HermesSessionImporter.extract_messages()]
         assert ids == ["legacy-should-not-be-read"]
-        assert importer_warnings(caplog) == []
+        assert importer_warnings(caplog) == [legacy_warning()]
 
     @pytest.mark.parametrize("name", ["a b", "q?x", "h#x", "p%20x", "ünï"])
     def test_special_character_paths_open_read_only(self, name, tmp_path, monkeypatch):
@@ -2416,3 +2433,389 @@ class TestResolveLineageRoots:
     def test_deep_chain_walked_from_the_tip_is_iterative(self):
         parents = {f"n{i}": (f"n{i - 1}" if i else None) for i in reversed(range(50_000))}
         assert set(resolve_lineage_roots(parents).values()) == {"n0"}
+
+
+def _turns(text: str) -> list[dict]:
+    return [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
+
+
+def _mine(tmp_path, monkeypatch, sessions, parents) -> list[dict]:
+    db = tmp_path / "state.db"
+    make_hermes_state_db(db, sessions, parents=parents)
+    monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+    return HermesSessionImporter.extract_messages()
+
+
+_CHAIN = [
+    ("a", "cli", 1.0, _turns("first long prompt here")),
+    ("b", "cli", 2.0, _turns("second long prompt here")),
+    ("c", "cli", 3.0, _turns("third long prompt here")),
+]
+
+
+class TestHermesLineageMining:
+    """Sessions Hermes links by ``parent_session_id`` are one conversation."""
+
+    def test_compression_chain_shares_a_lineage(self, tmp_path, monkeypatch):
+        msgs = _mine(tmp_path, monkeypatch, _CHAIN, {"b": "a", "c": "b"})
+        assert {m["lineage_id"] for m in msgs} == {"a"}
+        assert {m["session_id"] for m in msgs} == {"a", "b", "c"}
+
+    def test_fork_and_delegate_child_join_the_parent(self, tmp_path, monkeypatch):
+        sessions = [
+            ("a", "cli", 1.0, _turns("parent long prompt here")),
+            ("f", "cli", 2.0, _turns("forked long prompt here")),
+            ("d", "cli", 3.0, _turns("delegate long prompt here")),
+        ]
+        msgs = _mine(tmp_path, monkeypatch, sessions, {"f": "a", "d": "a"})
+        assert {m["session_id"]: m["lineage_id"] for m in msgs} == {"a": "a", "f": "a", "d": "a"}
+
+    def test_empty_middle_session_still_links_neighbours(self, tmp_path, monkeypatch):
+        sessions = [
+            ("a", "cli", 1.0, _turns("first long prompt here")),
+            ("b", "cli", 2.0, []),
+            ("c", "cli", 3.0, _turns("third long prompt here")),
+        ]
+        msgs = _mine(tmp_path, monkeypatch, sessions, {"b": "a", "c": "b"})
+        assert {m["session_id"]: m["lineage_id"] for m in msgs} == {"a": "a", "c": "a"}
+
+    def test_cycle_in_state_db_is_one_lineage_and_terminates(self, tmp_path, monkeypatch):
+        sessions = [
+            ("x", "cli", 1.0, _turns("cycle member x prompt")),
+            ("y", "cli", 2.0, _turns("cycle member y prompt")),
+        ]
+        msgs = call_with_deadline(
+            5, lambda: _mine(tmp_path, monkeypatch, sessions, {"x": "y", "y": "x"})
+        )
+        assert {m["session_id"] for m in msgs} == {"x", "y"}
+        assert {m["lineage_id"] for m in msgs} == {"x"}
+
+    def test_dangling_parent_keys_on_the_missing_id(self, tmp_path, monkeypatch):
+        sessions = [
+            ("b", "cli", 1.0, _turns("orphan b long prompt")),
+            ("c", "cli", 2.0, _turns("orphan c long prompt")),
+        ]
+        msgs = _mine(tmp_path, monkeypatch, sessions, {"b": "gone", "c": "gone"})
+        assert {m["lineage_id"] for m in msgs} == {"gone"}
+        assert {m["session_id"] for m in msgs} == {"b", "c"}
+
+    def test_pruned_db_keeps_orphans_separate(self, tmp_path, monkeypatch):
+        msgs = _mine(tmp_path, monkeypatch, _CHAIN, {})
+        assert len(msgs) == 3
+        assert all(m["lineage_id"] == m["session_id"] for m in msgs)
+
+    def test_iter_hermes_sessions_keeps_the_pair_shape(self, tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, _CHAIN, parents={"b": "a", "c": "b"})
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        pairs = list(iter_hermes_sessions())
+        assert all(isinstance(p, tuple) and len(p) == 2 for p in pairs)
+        assert set(dict(pairs)) == {"a", "b", "c"}
+
+    def test_lineage_key_is_scoped_by_source(self):
+        assert mined_split_group("hermes", "a", "x") != mined_split_group("claude-code", "a", "x")
+
+    def test_no_parent_column_schema_reads_sessions_newest_first_without_warnings(self, tmp_path, monkeypatch, caplog):
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, _CHAIN)
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        status, _, cause = external_importers._read_hermes_state_db(db)
+        assert (status, cause) == ("ok", None)
+        with caplog.at_level(logging.WARNING):
+            assert [sid for sid, _ in iter_hermes_sessions()] == ["c", "b", "a"]
+        assert importer_warnings(caplog) == []
+
+    def test_no_parent_column_schema_keys_on_session_id(self, tmp_path, monkeypatch):
+        msgs = _mine(tmp_path, monkeypatch, _CHAIN, None)
+        assert {m["session_id"] for m in msgs} == {"a", "b", "c"}
+        assert all(m["lineage_id"] == m["session_id"] for m in msgs)
+
+    def test_integer_ids_and_parents_resolve_to_a_text_lineage(self, tmp_path, monkeypatch):
+        sessions = [
+            (1, None, 1.0, _turns("integer root long prompt")),
+            (2, 1, 2.0, _turns("integer child long prompt")),
+            (3, 2, 3.0, _turns("integer grandchild prompt")),
+        ]
+        msgs = _mine_drifted(
+            tmp_path, monkeypatch,
+            "id INTEGER PRIMARY KEY, started_at REAL, parent_session_id INTEGER", sessions,
+        )
+        assert {m["session_id"] for m in msgs} == {1, 2, 3}
+        assert {m["lineage_id"] for m in msgs} == {"1"}
+        assert {
+            mined_split_group("hermes", m["lineage_id"], m["task_input"]) for m in msgs
+        } == {"hermes:session:1"}
+
+    def test_blob_parent_links_to_its_text_id(self, tmp_path, monkeypatch):
+        sessions = [
+            ("a", None, 1.0, _turns("text root long prompt")),
+            ("b", b"a", 2.0, _turns("blob-linked child prompt")),
+        ]
+        msgs = _mine_drifted(
+            tmp_path, monkeypatch, "id TEXT PRIMARY KEY, started_at REAL, parent_session_id",
+            sessions,
+        )
+        assert {m["session_id"]: m["lineage_id"] for m in msgs} == {"a": "a", "b": "a"}
+
+    def test_blank_parents_in_state_db_are_roots(self, tmp_path, monkeypatch):
+        msgs = _mine(tmp_path, monkeypatch, _CHAIN, {"b": "", "c": "  "})
+        assert {m["session_id"]: m["lineage_id"] for m in msgs} == {"a": "a", "b": "b", "c": "c"}
+
+    def test_parent_column_name_is_case_insensitive(self, tmp_path, monkeypatch):
+        sessions = [
+            ("a", None, 1.0, _turns("first long prompt here")),
+            ("b", "a", 2.0, _turns("second long prompt here")),
+        ]
+        msgs = _mine_drifted(
+            tmp_path, monkeypatch, "id TEXT PRIMARY KEY, started_at REAL, Parent_Session_Id TEXT",
+            sessions,
+        )
+        assert {m["session_id"]: m["lineage_id"] for m in msgs} == {"a": "a", "b": "a"}
+
+    def test_unmined_root_still_names_the_lineage(self, tmp_path, monkeypatch):
+        sessions = [
+            ("a", "cli", 1.0, []),
+            ("b", "cli", 2.0, _turns("second long prompt here")),
+            ("c", "cli", 3.0, _turns("third long prompt here")),
+        ]
+        msgs = _mine(tmp_path, monkeypatch, sessions, {"b": "a", "c": "b"})
+        assert {m["session_id"]: m["lineage_id"] for m in msgs} == {"b": "a", "c": "a"}
+
+
+def _mine_drifted(tmp_path, monkeypatch, sessions_columns: str, sessions: list) -> list[dict]:
+    """Mine a ``state.db`` whose ``sessions`` table is declared as ``sessions_columns``.
+
+    ``sessions`` is a list of ``(id, parent, started_at, turns)``; values are stored as
+    given, so ids and parents can be INTEGER or BLOB, as in a hand-built db.
+    """
+    db = tmp_path / "state.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        f"CREATE TABLE sessions ({sessions_columns});"
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id, "
+        "role TEXT, content TEXT, tool_calls TEXT);"
+    )
+    for sid, parent, started_at, turns in sessions:
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, parent_session_id) VALUES (?, ?, ?)",
+            (sid, started_at, parent),
+        )
+        for m in turns:
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)",
+                (sid, m["role"], m["content"]),
+            )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+    return call_with_deadline(5, HermesSessionImporter.extract_messages)
+
+
+class TestLineageSplitGroup:
+    """Hermes examples are grouped by conversation lineage, not physical session."""
+
+    @pytest.fixture
+    def mock_dspy(self):
+        with patch("evolution.core.external_importers.dspy") as mock:
+            mock.context.return_value.__enter__ = MagicMock(return_value=None)
+            mock.context.return_value.__exit__ = MagicMock(return_value=False)
+            yield mock
+
+    def test_examples_key_on_lineage_id(self, mock_dspy):
+        messages = [
+            {"task_input": "categorize message one", "source": "hermes",
+             "session_id": "s1", "lineage_id": "root"},
+            {"task_input": "categorize message two", "source": "hermes",
+             "session_id": "s2", "lineage_id": "root"},
+        ]
+        examples = TestRelevanceFilterSplitGroup._filter().filter_and_score(
+            messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+        )
+        assert len(examples) == 2
+        assert {e.split_group for e in examples} == {"hermes:session:root"}
+
+    def test_non_hermes_messages_keep_session_keys(self, mock_dspy):
+        messages = [
+            {"task_input": "categorize message one", "source": "claude-code", "session_id": "s1"},
+            {"task_input": "categorize message two", "source": "claude-code", "session_id": "s2"},
+        ]
+        examples = TestRelevanceFilterSplitGroup._filter().filter_and_score(
+            messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+        )
+        assert {e.task_input: e.split_group for e in examples} == {
+            "categorize message one": "claude-code:session:s1",
+            "categorize message two": "claude-code:session:s2",
+        }
+
+
+def _chains(n_chains: int, length: int) -> tuple[list, dict[str, str]]:
+    sessions = []
+    parents: dict[str, str] = {}
+    for k in range(n_chains):
+        for i in range(length):
+            sid = f"c{k}s{i}"
+            prompt = _turns(f"chain {k} turn {i} prompt")
+            sessions.append((sid, "cli", float(k * length + i), prompt))
+            if i:
+                parents[sid] = f"c{k}s{i - 1}"
+    return sessions, parents
+
+
+def _mined_dataset(msgs: list[dict], key: str):
+    examples = [
+        EvalExample(
+            task_input=m["task_input"],
+            expected_behavior="answers the prompt",
+            source="hermes",
+            split_group=mined_split_group("hermes", m[key], m["task_input"]),
+        )
+        for m in msgs
+    ]
+    return split_examples(examples, seed=42, train_ratio=0.5, val_ratio=0.25, holdout_ratio=0.25)
+
+
+class TestLineageEndToEnd:
+    @pytest.fixture(autouse=True)
+    def _skill_source_env(self, tmp_path, monkeypatch):
+        fake_repo = tmp_path / "fake_skill_repo"
+        (fake_repo / "skills").mkdir(parents=True)
+        monkeypatch.setenv("SKILL_SOURCES_HERMES_REPO", str(fake_repo))
+
+    def test_chain_lands_in_one_split(self, tmp_path, monkeypatch):
+        sessions, parents = _chains(30, 4)
+        msgs = _mine(tmp_path, monkeypatch, sessions, parents)
+        assert len(msgs) == 120
+        dataset = _mined_dataset(msgs, "lineage_id")
+        chain_of = {m["task_input"]: m["session_id"].split("s")[0] for m in msgs}
+        splits: dict[str, set[str]] = {}
+        for name in ("train", "val", "holdout"):
+            for ex in getattr(dataset, name):
+                splits.setdefault(chain_of[ex.task_input], set()).add(name)
+        assert len(splits) == 30
+        assert all(len(s) == 1 for s in splits.values()), splits
+
+    def test_lineage_merging_can_leave_the_holdout_without_an_interval(
+        self, tmp_path, monkeypatch
+    ):
+        sessions, parents = _chains(40, 3)
+        msgs = _mine(tmp_path, monkeypatch, sessions, parents)
+        ds_session = _mined_dataset(msgs, "session_id")
+        ds_lineage = _mined_dataset(msgs, "lineage_id")
+        per = split_group_counts(ds_session)["holdout"]
+        root = split_group_counts(ds_lineage)["holdout"]
+        assert root < 15 <= per
+
+        n = len(ds_lineage.holdout)
+        b = paired_bootstrap(
+            [0.5] * n, [0.6] * n,
+            groups=[e.split_group for e in ds_lineage.holdout], min_groups=15,
+        )
+        assert b["resampled_by"] == "group"
+        assert b["n_groups"] == root
+        assert b["interval_available"] is False
+        assert b["lower_bound"] is None
+
+        ni = ConstraintValidator(
+            EvolutionConfig(gate_mode="non_inferiority", inferiority_tolerance=0.05)
+        )._check_growth_with_quality_gate("x" * 900, "x" * 1000, b)
+        assert not ni.passed
+        assert f"no interval: only {root} independent sessions (at least 15 needed)" in ni.message
+        nr = ConstraintValidator(EvolutionConfig())._check_growth_with_quality_gate(
+            "x" * 900, "x" * 1000, b
+        )
+        assert nr.passed
+
+        m = len(ds_session.holdout)
+        per_session = paired_bootstrap(
+            [0.5] * m, [0.6] * m,
+            groups=[e.split_group for e in ds_session.holdout], min_groups=15,
+        )
+        assert "resampled_by" not in per_session
+
+
+def _merge_records(caplog) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.name == "evolution.core.external_importers" and r.getMessage().startswith("Merged")
+    ]
+
+
+class TestLineageLogging:
+    def test_merge_line_reports_counts(self, tmp_path, monkeypatch, caplog):
+        sessions = _CHAIN + [("z", "cli", 4.0, _turns("loner long prompt here"))]
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            _mine(tmp_path, monkeypatch, sessions, {"b": "a", "c": "b"})
+        records = _merge_records(caplog)
+        assert [(r.levelno, r.getMessage()) for r in records] == [
+            (logging.INFO, "Merged 4 physical Hermes sessions into 2 lineages")
+        ]
+
+    def test_merge_line_counts_only_mined_sessions(self, tmp_path, monkeypatch, caplog):
+        sessions = [
+            ("a", "cli", 1.0, _turns("first long prompt here")),
+            ("b", "cli", 2.0, []),
+            ("c", "cli", 3.0, _turns("third long prompt here")),
+        ]
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            _mine(tmp_path, monkeypatch, sessions, {"b": "a", "c": "b"})
+        assert [r.getMessage() for r in _merge_records(caplog)] == [
+            "Merged 2 physical Hermes sessions into 1 lineages"
+        ]
+
+    def test_no_merge_line_without_links(self, tmp_path, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            msgs = _mine(tmp_path, monkeypatch, _CHAIN, None)
+        assert len(msgs) == 3
+        assert _merge_records(caplog) == []
+
+    def test_legacy_json_warns_once_and_keys_on_session_id(self, caplog):
+        write_legacy_session(HermesSessionImporter.session_dir(), "legacy-1")
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            msgs = HermesSessionImporter.extract_messages()
+        assert importer_warnings(caplog) == [legacy_warning()]
+        assert [(m["session_id"], m["lineage_id"]) for m in msgs] == [("legacy-1", "legacy-1")]
+
+    def test_legacy_warning_is_logged_before_the_first_session(self, caplog):
+        write_legacy_session(HermesSessionImporter.session_dir(), "legacy-1")
+        write_legacy_session(HermesSessionImporter.session_dir(), "legacy-2")
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            next(external_importers.iter_hermes_session_lineages())
+        assert importer_warnings(caplog) == [legacy_warning()]
+
+    def test_legacy_warning_not_emitted_for_empty_dir(self, caplog):
+        HermesSessionImporter.session_dir().mkdir(parents=True)
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            assert HermesSessionImporter.extract_messages() == []
+        assert importer_warnings(caplog) == []
+
+    def test_legacy_warning_not_emitted_for_only_malformed_files(self, caplog):
+        session_dir = HermesSessionImporter.session_dir()
+        session_dir.mkdir(parents=True)
+        (session_dir / "bad_utf8.json").write_bytes(b'{"messages": [{"x": "\xff\xfe"}]}')
+        (session_dir / "not_json.json").write_text("not json")
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            assert list(iter_hermes_sessions()) == []
+        assert importer_warnings(caplog) == []
+
+    def test_legacy_warning_not_emitted_for_only_empty_sessions(self, caplog):
+        session_dir = HermesSessionImporter.session_dir()
+        session_dir.mkdir(parents=True)
+        (session_dir / "x.json").write_text(json.dumps({"session_id": "x"}))
+        (session_dir / "y.json").write_text(json.dumps({"session_id": "y", "messages": []}))
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            assert list(iter_hermes_sessions()) == []
+        assert importer_warnings(caplog) == []
+
+    def test_legacy_warning_fires_once_with_a_bad_file_before_a_good_one(self, caplog):
+        session_dir = HermesSessionImporter.session_dir()
+        write_legacy_session(session_dir, "good-old")
+        write_legacy_session(session_dir, "good-new")
+        bad = session_dir / "bad.json"
+        bad.write_text("not json")
+        newest_first = [bad, session_dir / "good-new.json", session_dir / "good-old.json"]
+        for age, path in enumerate(newest_first):
+            os.utime(path, (1_000_000 - age, 1_000_000 - age))
+        with caplog.at_level(logging.INFO, logger="evolution.core.external_importers"):
+            ids = [sid for sid, _ in iter_hermes_sessions()]
+        assert ids == ["good-new", "good-old"]
+        assert importer_warnings(caplog) == [legacy_warning()]
