@@ -705,8 +705,8 @@ class TestIterHermesSessions:
 def _isolate_hermes_home(tmp_path, monkeypatch):
     """Pin ``HOME``, ``SESSION_DIR`` and ``STATE_DB`` inside ``tmp_path``.
 
-    The class attributes are frozen to the real home at import, so a test that patches
-    neither would read the developer's Hermes history.
+    Unassigned paths resolve the Hermes home at call time, so the fixture pins them
+    inside ``tmp_path`` to keep every test off the developer's Hermes history.
     """
     pin_hermes_home(tmp_path, monkeypatch)
 
@@ -855,11 +855,11 @@ class TestStateDbBoundary:
     @pytest.mark.parametrize("kind", UNREADABLE_KINDS)
     def test_unreadable_db_mines_nothing_and_warns_once(self, kind, tmp_path, monkeypatch, caplog):
         monkeypatch.setattr(external_importers, "_STATE_DB_BUSY_TIMEOUT_S", 0.05)
-        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        write_legacy_session(HermesSessionImporter.session_dir(), "legacy-should-not-be-read")
         with state_db_of_kind(kind, tmp_path) as db, caplog.at_level(logging.WARNING):
             monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
             assert call_with_deadline(5, HermesSessionImporter.extract_messages) == []
-            expected = expected_unusable_warning(kind, db, HermesSessionImporter.SESSION_DIR)
+            expected = expected_unusable_warning(kind, db, HermesSessionImporter.session_dir())
         assert importer_warnings(caplog) == [expected]
 
     @pytest.mark.parametrize("exc, busy", [
@@ -887,17 +887,17 @@ class TestStateDbBoundary:
             assert call_with_deadline(5, HermesSessionImporter.extract_messages) == []
         assert importer_warnings(caplog) == [
             f"Hermes state.db at {db} is unreadable, so no Hermes sessions were mined; "
-            f"legacy session files in {HermesSessionImporter.SESSION_DIR} were not read: "
+            f"legacy session files in {HermesSessionImporter.session_dir()} were not read: "
             "OSError: not a regular file"
         ]
 
     @pytest.mark.parametrize("kind", EMPTY_KINDS)
     def test_empty_db_mines_nothing_and_warns_once(self, kind, tmp_path, monkeypatch, caplog):
-        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        write_legacy_session(HermesSessionImporter.session_dir(), "legacy-should-not-be-read")
         with state_db_of_kind(kind, tmp_path) as db, caplog.at_level(logging.WARNING):
             monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
             assert HermesSessionImporter.extract_messages() == []
-            expected = expected_unusable_warning(kind, db, HermesSessionImporter.SESSION_DIR)
+            expected = expected_unusable_warning(kind, db, HermesSessionImporter.session_dir())
         assert expected.endswith("were not read (move state.db aside to mine legacy session files)")
         assert importer_warnings(caplog) == [expected]
 
@@ -932,7 +932,7 @@ class TestStateDbBoundary:
 
     @pytest.mark.parametrize("kind", ["missing", "parent_is_file"])
     def test_absent_db_reads_legacy_without_warning(self, kind, tmp_path, monkeypatch, caplog):
-        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        write_legacy_session(HermesSessionImporter.session_dir(), "legacy-should-not-be-read")
         if kind == "missing":
             db = tmp_path / "nowhere" / "state.db"
         else:
@@ -1147,7 +1147,7 @@ class TestBuildDataset:
                 model="test-model",
             )
         hint = (
-            f"No Hermes messages were mined from {HermesSessionImporter.STATE_DB}; "
+            f"No Hermes messages were mined from {HermesSessionImporter.state_db()}; "
             "if it is unusable, the warning above names the cause."
         )
         assert (hint in capsys.readouterr().out) is expect_hint
@@ -1660,6 +1660,27 @@ class TestCLI:
             result = runner.invoke(main, ["--skill", "nonexistent"])
 
         assert result.exit_code != 0
+
+    def test_refused_hermes_profile_exits_cleanly(self):
+        root = Path.home() / ".hermes"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "active_profile").write_text("ghost")
+        result = CliRunner().invoke(
+            main, ["--skill", "x", "--source", "hermes", "--dry-run"], env={"COLUMNS": "200"}
+        )
+        assert result.exit_code == 2
+        assert "hermes profile create ghost" in result.output
+        assert isinstance(result.exception, SystemExit)
+
+    def test_refused_profile_message_is_not_read_as_markup(self):
+        root = Path.home() / ".hermes"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "active_profile").write_text("Bad Name!")
+        result = CliRunner().invoke(
+            main, ["--skill", "x", "--source", "hermes", "--dry-run"], env={"COLUMNS": "200"}
+        )
+        assert result.exit_code == 2
+        assert "[a-z0-9][a-z0-9_-]{0,63}" in result.output
 
     def test_help_flag(self):
         runner = CliRunner()

@@ -219,7 +219,7 @@ Standalone session-history importer. Useful for previewing what `--eval-source s
 | `--max-examples <int>` | `50` | Cap on generated eval examples. |
 | `--dry-run` | off | Show source counts without LLM scoring. |
 
-**Note:** the standalone CLI uses `_load_skill_text(skill_name)` which expects skills under `~/.hermes/skills/`. The `evolve_skill.py` `--eval-source sessiondb` path uses the same `build_dataset_from_external` orchestration but resolves the skill via `SkillSource` instead.
+**Note:** the standalone CLI uses `_load_skill_text(skill_name)` which expects skills under the Hermes home's `skills/`. The `evolve_skill.py` `--eval-source sessiondb` path uses the same `build_dataset_from_external` orchestration but resolves the skill via `SkillSource` instead.
 
 ## CLI: `python -m evolution.validation.closed_loop`
 
@@ -403,6 +403,7 @@ These are technically internal but tested directly because downstream calibratio
 | Variable | Purpose |
 |---|---|
 | `OPENAI_API_KEY` | Required by litellm for the OpenAI models in the defaults. |
+| `HERMES_HOME` | Hermes home for model resolution, session mining and the closed-loop agent's config, used literally (no `~` expansion). A root still follows its `active_profile`; unset → active profile, then `~/.hermes`. See `docs/model_resolution.md`. |
 | `SKILL_SOURCES_HERMES_REPO` | Points `HermesSkillSource` at a custom repo location. Falls back to `~/.hermes/hermes-agent` then a sibling `hermes-agent/` checkout. |
 
 `HERMES_AGENT_REPO` (without the `SKILL_SOURCES_` prefix) is a legacy alias seen in older shell snippets — only `SKILL_SOURCES_HERMES_REPO` is read by current code.

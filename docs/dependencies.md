@@ -161,7 +161,7 @@ Closed-loop validation and prompt-section evolution shell out to a real agent CL
 
 | Tool | Used by | Auth | Notes |
 |---|---|---|---|
-| `hermes` CLI (`hermes -z`) | Hermes backend / closed-loop tool+skill suites | per the hermes checkout | Sandboxed via `HERMES_HOME`/`HOME` override to a tmp dir. |
+| `hermes` CLI (`hermes -z`) | Hermes backend / closed-loop tool+skill suites | per the hermes checkout | Sandboxed via `HERMES_HOME`/`HOME` override to a tmp dir; the sandbox's `config.yaml` is copied from the resolved Hermes home. |
 | `claude` CLI (`claude -p`) | Claude Code backend (`--target claude`) | `CLAUDE_CODE_OAUTH_TOKEN` env (from `claude setup-token`; subscription billing) — **not** `--bare`, which ignores the token | stream-json parsed for tool calls + cost. |
 | macOS `sandbox-exec` | Claude backend containment | n/a | Wraps `claude -p` in a write-restrict profile (deny writes outside the fixture + HOME + temp). The runner raises `SandboxUnavailableError` rather than running unconfined when it's absent (non-macOS). |
 
@@ -173,7 +173,7 @@ Closed-loop validation and prompt-section evolution shell out to a real agent CL
 |---|---|---|
 | Claude Code | `~/.claude/history.jsonl` | JSONL, one user message per line |
 | Copilot CLI | `~/.copilot/session-state/<id>/{events.jsonl, workspace.yaml}` | JSONL events + YAML metadata |
-| Hermes Agent | `~/.hermes/state.db` (legacy `~/.hermes/sessions/*.json` only when `state.db` is absent) | SQLite `sessions` + `messages`; legacy: OpenAI-format message list |
+| Hermes Agent | `<Hermes home>/state.db` (legacy `<Hermes home>/sessions/*.json` only when `state.db` is absent) | SQLite `sessions` + `messages`; legacy: OpenAI-format message list |
 
 All reads are best-effort — missing files / dirs result in empty message lists, not errors. The exception is a present but unreadable or empty Hermes `state.db`, which yields no Hermes sessions and a warning instead of falling back to the legacy files.
 

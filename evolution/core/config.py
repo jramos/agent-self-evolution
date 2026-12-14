@@ -46,7 +46,7 @@ class EvolutionConfig:
 
     # Per-role model overrides. When set, treated as explicit LiteLLM model
     # strings that bypass Hermes resolution. When None, get_lm() falls back
-    # to resolve_default_lm() against ~/.hermes/config.yaml + auth.json +
+    # to resolve_default_lm() against the Hermes home's config.yaml + auth.json +
     # provider env vars. Field type stays str-or-None for backward
     # compatibility with callers that pass model strings directly.
     optimizer_model: Optional[str] = None

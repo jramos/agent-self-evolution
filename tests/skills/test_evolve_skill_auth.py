@@ -87,14 +87,14 @@ class TestPreflightWiring:
         """--no-preflight should bypass even when not in dry-run mode.
         We can't run a full evolve in a unit test, so we verify the flag
         propagates by checking that preflight wouldn't be called even if
-        it were stubbed to raise — so we use a sentinel that breaks GEPA
-        instead and assert preflight wasn't called."""
+        it were stubbed to raise — so we stop the run at dataset building
+        and assert preflight wasn't called but dataset building was."""
         monkeypatch.setenv("ANTHROPIC_API_KEY", "ant-key")
         with patch("evolution.skills.evolve_skill._preflight_lm_credentials") as mock_preflight, \
              patch("evolution.core.config.discover_skill_sources") as mock_discover, \
              patch("evolution.skills.evolve_skill.load_skill") as mock_load_skill, \
              patch("evolution.skills.evolve_skill.find_skill") as mock_find, \
-             patch("evolution.skills.evolve_skill._build_optimizer_and_compile") as mock_build:
+             patch("evolution.skills.evolve_skill.SyntheticDatasetBuilder") as mock_builder:
             mock_find.return_value = tmp_path / "fake_skill" / "SKILL.md"
             mock_load_skill.return_value = {
                 "name": "fake_skill",
@@ -104,7 +104,9 @@ class TestPreflightWiring:
                 "description": "x" * 50,
             }
             mock_discover.return_value = []
-            mock_build.side_effect = RuntimeError("stop after preflight check")
+            mock_builder.return_value.generate.side_effect = RuntimeError(
+                "stop after preflight check"
+            )
 
             runner = CliRunner()
             runner.invoke(
@@ -117,6 +119,7 @@ class TestPreflightWiring:
                 ],
             )
             mock_preflight.assert_not_called()
+            mock_builder.return_value.generate.assert_called_once()
 
 
 class TestTopLevelCatch:
@@ -157,6 +160,8 @@ class TestTopLevelCatch:
             assert result.exit_code == 2
             # The actionable command must reach the user.
             assert "hermes auth add anthropic" in result.output
+            assert "Authentication" in result.output
+            assert "Hermes home" not in result.output
             # And no Python traceback should appear.
             assert "Traceback" not in result.output
 

@@ -33,9 +33,15 @@ from typing import Any, Callable, Iterator, Optional, Sequence
 import click
 import dspy
 from rich.console import Console
+from rich.markup import escape
 
 from evolution.core.config import EvolutionConfig
-from evolution.core.hermes_provider import instantiate_lm, resolve_default_lm
+from evolution.core.hermes_home import HermesHomeError
+from evolution.core.hermes_provider import (
+    HermesProviderError,
+    instantiate_lm,
+    resolve_default_lm,
+)
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
@@ -1320,40 +1326,46 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
         raise click.UsageError(
             "--saturation-ceiling needs the saturation pre-flight; drop --skip-saturation-check"
         )
-    result = evolve_prompt_section(
-        section_name=section_name,
-        hermes_repo=hermes_repo,
-        tasks_path=tasks_path,
-        target=target,
-        claude_md=claude_md,
-        iterations=iterations,
-        holdout_ratio=holdout_ratio,
-        seed=seed,
-        max_growth=max_growth,
-        optimizer_model=optimizer_model,
-        reflection_model=reflection_model,
-        eval_model=eval_model,
-        agent_model=agent_model,
-        layer2_threshold=layer2_threshold,
-        task_timeout_seconds=task_timeout_seconds,
-        max_total_cost_usd=max_total_cost_usd,
-        fitness_reps=fitness_reps,
-        gate_reps=gate_reps,
-        gepa_minibatch_size=gepa_minibatch_size,
-        gepa_acceptance=gepa_acceptance,
-        skip_saturation_check=skip_saturation_check,
-        force_saturation_check=force_saturation_check,
-        compile_floor=compile_floor,
-        noise_aware_gate=noise_aware_gate,
-        apply=apply,
-        create_pr_flag=create_pr_flag,
-        dry_run=dry_run,
-        output_dir=output_dir,
-        baseline_override_file=baseline_override_file,
-        skills_src=skills_src,
-        agent_tools=agent_tools,
-        saturation_ceiling=saturation_ceiling,
-    )
+    try:
+        result = evolve_prompt_section(
+            section_name=section_name,
+            hermes_repo=hermes_repo,
+            tasks_path=tasks_path,
+            target=target,
+            claude_md=claude_md,
+            iterations=iterations,
+            holdout_ratio=holdout_ratio,
+            seed=seed,
+            max_growth=max_growth,
+            optimizer_model=optimizer_model,
+            reflection_model=reflection_model,
+            eval_model=eval_model,
+            agent_model=agent_model,
+            layer2_threshold=layer2_threshold,
+            task_timeout_seconds=task_timeout_seconds,
+            max_total_cost_usd=max_total_cost_usd,
+            fitness_reps=fitness_reps,
+            gate_reps=gate_reps,
+            gepa_minibatch_size=gepa_minibatch_size,
+            gepa_acceptance=gepa_acceptance,
+            skip_saturation_check=skip_saturation_check,
+            force_saturation_check=force_saturation_check,
+            compile_floor=compile_floor,
+            noise_aware_gate=noise_aware_gate,
+            apply=apply,
+            create_pr_flag=create_pr_flag,
+            dry_run=dry_run,
+            output_dir=output_dir,
+            baseline_override_file=baseline_override_file,
+            skills_src=skills_src,
+            agent_tools=agent_tools,
+            saturation_ceiling=saturation_ceiling,
+        )
+    except (HermesHomeError, HermesProviderError) as exc:
+        refused_home = isinstance(exc, HermesHomeError) or isinstance(exc.__cause__, HermesHomeError)
+        title = "Hermes home" if refused_home else "Authentication"
+        console.print(f"[red]✗ {title}: {escape(str(exc))}[/red]")
+        sys.exit(2)
     sys.exit(0 if result["decision"] in {"deploy", "dry_run"} else 1)
 
 

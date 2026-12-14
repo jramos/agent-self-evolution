@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     # Type-only import; the validation stack is lazy-imported inside the
     # functions that use it to keep it off the cold path.
     from evolution.validation.task import TaskSuite
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -39,6 +40,7 @@ from evolution.core.cost_advisor import (
     find_cheaper_alternative as _find_cheaper_alternative,
     render_suggestion_panel as _render_cost_suggestion_panel,
 )
+from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import (
     HermesProviderError,
     instantiate_lm,
@@ -2275,6 +2277,9 @@ def evolve(
             else:
                 console.print(f"\n[yellow]⚠ Evolution did not improve skill (change: {improvement:+.3f})[/yellow]")
                 console.print("  Try: more iterations, better eval dataset, or different optimizer model")
+        except (HermesHomeError, HermesProviderError) as exc:
+            logger.error("Run stopped: %s", exc)
+            raise
         except CostCeilingExceeded as exc:
             write_cost_ceiling_abort(
                 exc,
@@ -2319,7 +2324,7 @@ def evolve(
     default=None,
     help="LiteLLM model string for the optimizer LM (e.g. anthropic/claude-opus-4-5, "
     "openai/gpt-4.1, openrouter/anthropic/claude-opus-4-5). When unset, defaults "
-    "to the model resolved from ~/.hermes/config.yaml + auth.json + provider env "
+    "to the model resolved from the Hermes home's config.yaml + auth.json + provider env "
     "vars; if neither is configured, exits with an actionable error. "
     "Reflection LM is controlled separately by --reflection-model.",
 )
@@ -2725,7 +2730,7 @@ def evolve(
     type=str,
     help="Override the agent model the closed-loop validator runs `hermes -z` "
          "with (passed as `hermes -m MODEL -z ...`). When unset, the validator "
-         "uses whatever's in your ~/.hermes/config.yaml. Useful when your "
+         "uses whatever's in your Hermes home's config.yaml. Useful when your "
          "daily-driver Hermes model is so capable it saturates the planted-bug "
          "suite at 100%, hiding the behavioral signal closed-loop is supposed "
          "to surface — run validation against a weaker model without touching "
@@ -2897,7 +2902,11 @@ def main(skill, iterations, eval_source, dataset_path, output_dir, optimizer_mod
         # Render a clean error panel instead of dumping a Python traceback
         # — this is the failure mode for stale Hermes credentials and the
         # message contains actionable per-provider recovery commands.
-        console.print(Panel(str(exc), title="[bold]Authentication[/bold]", border_style="red"))
+        title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+        console.print(Panel(escape(str(exc)), title=f"[bold]{title}[/bold]", border_style="red"))
+        sys.exit(2)
+    except HermesHomeError as exc:
+        console.print(Panel(escape(str(exc)), title="[bold]Hermes home[/bold]", border_style="red"))
         sys.exit(2)
 
 

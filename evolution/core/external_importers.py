@@ -9,7 +9,7 @@ already use.
 Supported sources:
   - Claude Code (~/.claude/history.jsonl) — user inputs only
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
-  - Hermes Agent (~/.hermes/state.db, or legacy sessions/*.json when absent) — user + assistant turns
+  - Hermes Agent (<Hermes home>/state.db, or legacy sessions/*.json when absent) — user + assistant turns
 
 Usage as standalone CLI:
     python -m evolution.core.external_importers \\
@@ -47,6 +47,7 @@ from evolution.core.dataset_builder import (
     prompt_dedup_key,
     split_examples,
 )
+from evolution.core.hermes_home import HermesHomeError, get_hermes_home
 from evolution.core.hermes_provider import resolve_default_lm
 
 console = Console()
@@ -403,17 +404,32 @@ def _parse_copilot_events(
 class HermesSessionImporter:
     """Import conversations from Hermes Agent sessions.
 
-    Hermes persists sessions in the SQLite ``~/.hermes/state.db``; older installs
-    wrote OpenAI-format JSON files to ``~/.hermes/sessions/``, read only when
-    ``state.db`` is absent. Sessions carry user and assistant turns, with assistant
-    ``tool_calls`` preserved for the tool-path miner.
+    Hermes persists sessions in the SQLite ``state.db`` of the Hermes home; older
+    installs wrote OpenAI-format JSON files to its ``sessions/``, read only when
+    ``state.db`` is absent. The Hermes home is resolved by
+    ``evolution.core.hermes_home.get_hermes_home``. Sessions carry user and
+    assistant turns, with assistant ``tool_calls`` preserved for the tool-path
+    miner.
 
     This mines user messages paired with the assistant's first non-empty reply,
     giving the LLM judge both the task and how it was actually handled.
     """
 
-    SESSION_DIR = Path.home() / ".hermes" / "sessions"
-    STATE_DB = Path.home() / ".hermes" / "state.db"
+    # Class-level paths would freeze the home at import time, before `HERMES_HOME`
+    # or a profile change takes effect. `None` defers resolution to call time;
+    # assign a `Path` to pin it.
+    SESSION_DIR: Optional[Path] = None
+    STATE_DB: Optional[Path] = None
+
+    @classmethod
+    def session_dir(cls) -> Path:
+        """The legacy ``sessions/`` dir: ``SESSION_DIR`` if pinned, else the Hermes home's."""
+        return cls.SESSION_DIR if cls.SESSION_DIR is not None else get_hermes_home() / "sessions"
+
+    @classmethod
+    def state_db(cls) -> Path:
+        """The ``state.db`` path: ``STATE_DB`` if pinned, else the Hermes home's."""
+        return cls.STATE_DB if cls.STATE_DB is not None else get_hermes_home() / "state.db"
 
     @staticmethod
     def extract_messages(limit: int = 0) -> list[dict]:
@@ -593,7 +609,7 @@ def _unusable_db_suffix(status: HermesDbStatus, exc: Optional[BaseException]) ->
 def iter_hermes_sessions():
     """Yield ``(session_id, messages)`` for each Hermes session.
 
-    Reads the canonical SQLite ``state.db``. Legacy ``~/.hermes/sessions/*.json`` files
+    Reads the canonical SQLite ``state.db``. The Hermes home's legacy ``sessions/*.json`` files
     (newest-first by mtime) are read only when ``state.db`` is absent. A present but
     unreadable or empty ``state.db`` yields nothing and logs one warning per call, naming
     the cause, since stale legacy files would silently stand in for the real history.
@@ -604,7 +620,9 @@ def iter_hermes_sessions():
     Shared by ``HermesSessionImporter`` (skill-path) and
     ``evolution.tools.session_mining`` (tool-path).
     """
-    status, db_sessions, exc = _read_hermes_state_db(HermesSessionImporter.STATE_DB)
+    state_db = HermesSessionImporter.state_db()
+    session_dir = HermesSessionImporter.session_dir()
+    status, db_sessions, exc = _read_hermes_state_db(state_db)
     if status == "ok":
         yield from db_sessions
         return
@@ -612,18 +630,18 @@ def iter_hermes_sessions():
         logger.warning(
             "Hermes state.db at %s is %s, so no Hermes sessions were mined; "
             "legacy session files in %s were not read%s",
-            HermesSessionImporter.STATE_DB,
+            state_db,
             status,
-            HermesSessionImporter.SESSION_DIR,
+            session_dir,
             _unusable_db_suffix(status, exc),
         )
         return
 
-    if not HermesSessionImporter.SESSION_DIR.exists():
+    if not session_dir.exists():
         return
 
     session_files = sorted(
-        HermesSessionImporter.SESSION_DIR.glob("*.json"),
+        session_dir.glob("*.json"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,  # newest first
     )
@@ -907,7 +925,7 @@ def build_dataset_from_external(
         if source == "hermes" and not msgs:
             console.print(
                 f"  [yellow]No Hermes messages were mined from "
-                f"{escape(str(HermesSessionImporter.STATE_DB))}; "
+                f"{escape(str(HermesSessionImporter.state_db()))}; "
                 f"if it is unusable, the warning above names the cause.[/yellow]"
             )
         all_messages.extend(msgs)
@@ -969,7 +987,7 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 
     Args:
         skill_name: Name of the skill directory.
-        skills_dir: Override skills directory (default: ~/.hermes/skills).
+        skills_dir: Override skills directory (default: the Hermes home's skills/).
 
     Returns:
         Tuple of (skill_name, skill_file_contents).
@@ -978,7 +996,7 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
         FileNotFoundError: If no SKILL.md found for the given name.
     """
     if skills_dir is None:
-        skills_dir = Path.home() / ".hermes" / "skills"
+        skills_dir = get_hermes_home() / "skills"
 
     for pattern in [skill_name, f"*/{skill_name}"]:
         for skill_dir in skills_dir.glob(pattern):
@@ -1007,6 +1025,22 @@ def main(source, skill, output, model, max_examples, dry_run):
     """Import external session data into golden eval datasets for self-evolution."""
     console.print(f"\n[bold cyan]External Session Importer[/bold cyan] — skill: [bold]{skill}[/bold]\n")
 
+    try:
+        _run_import(source, skill, output, model, max_examples, dry_run)
+    except HermesHomeError as exc:
+        console.print(f"[red]✗ {escape(str(exc))}[/red]")
+        raise SystemExit(2)
+
+
+def _run_import(
+    source: str,
+    skill: str,
+    output: Optional[str],
+    model: str,
+    max_examples: int,
+    dry_run: bool,
+) -> None:
+    """Body of the CLI, split out so ``main`` can turn ``HermesHomeError`` into a clean exit 2."""
     try:
         skill_name, skill_text = _load_skill_text(skill)
     except FileNotFoundError as e:

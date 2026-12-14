@@ -8,7 +8,7 @@ from tests.hermes_state_db import pin_hermes_home
 def _isolate_hermes_home(tmp_path, monkeypatch):
     """Pin ``HOME``, ``SESSION_DIR`` and ``STATE_DB`` inside ``tmp_path``.
 
-    The class attributes are frozen to the real home at import, so a test that patches
-    neither would read the developer's Hermes history.
+    Unassigned paths resolve the Hermes home at call time, so the fixture pins them
+    inside ``tmp_path`` to keep every test off the developer's Hermes history.
     """
     pin_hermes_home(tmp_path, monkeypatch)

@@ -7,6 +7,7 @@ supports it, and that a *failure* of confinement can never be mistaken for a
 test result.
 """
 
+import os
 import pathlib
 import subprocess
 
@@ -144,12 +145,15 @@ def test_confinement_actually_denies_a_write_outside_the_root(tmp_path):
     confined process and asserts the kernel refuses it. The target must be a
     NON-temp path: the profile blanket-allows the temp roots, and the run root
     lives under one of them, so choosing a temp path here would pass while
-    proving nothing.
+    proving nothing. The account home comes from the password database, not
+    `$HOME`, which the suite points at a temp decoy.
     """
+    import pwd
+
     root = tmp_path / "run"
     root.mkdir()
     outside = tmp_path / "outside.txt"   # outside the root, but still under a temp root
-    forbidden = Path.home() / ".containment_probe_should_not_exist"
+    forbidden = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".containment_probe_should_not_exist"
 
     argv, sandboxed = wrap_argv(
         ["/bin/sh", "-c", f'echo denied > "{forbidden}"'],

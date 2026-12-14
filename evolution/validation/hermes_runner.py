@@ -27,6 +27,7 @@ from typing import Any, Optional
 
 import litellm
 
+from evolution.core.hermes_home import display_path, get_hermes_home
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
@@ -39,6 +40,8 @@ from evolution.validation.agent_runner import (
 )
 
 logger = logging.getLogger(__name__)
+
+_missing_config_warned: bool = False
 
 
 _FINAL_TEXT_TAIL_BYTES = 4096
@@ -104,6 +107,17 @@ def _strip_litellm_provider_prefix(model: str) -> str:
     return model
 
 
+def _warn_if_missing(config_path: Path) -> None:
+    global _missing_config_warned
+    if _missing_config_warned or config_path.exists():
+        return
+    _missing_config_warned = True
+    logger.warning(
+        "No Hermes config at %s; the agent under test will run with Hermes's built-in defaults",
+        display_path(config_path),
+    )
+
+
 class HermesAgentRunner:
     """Invoke ``hermes -z`` and parse the resulting session JSON.
 
@@ -123,13 +137,13 @@ class HermesAgentRunner:
         self.hermes_command = hermes_command
         self.timeout_seconds = timeout_seconds
         self.cost_ledger = cost_ledger
-        # If set, copied into the sandboxed HERMES_HOME so the agent picks
-        # up the user's credentials. Defaults to ``~/.hermes/config.yaml``.
-        self.user_config_path = (
-            user_config_path
-            if user_config_path is not None
-            else Path.home() / ".hermes" / "config.yaml"
-        )
+        # If set, copied into the sandboxed HERMES_HOME so the agent runs with the
+        # same provider and model settings as the Hermes home the framework
+        # resolved. Credentials (``auth.json``, ``.env``) are not copied.
+        if user_config_path is None:
+            user_config_path = get_hermes_home() / "config.yaml"
+            _warn_if_missing(user_config_path)
+        self.user_config_path = user_config_path
         # Optional per-invocation model override (passed as ``hermes -z -m
         # <model>``). When unset, Hermes uses whatever is configured in
         # the sandboxed ``config.yaml``. Useful for closed-loop validation

@@ -19,7 +19,7 @@ def parse_iso_or_epoch(value: Any) -> Optional[float]:
     Different OAuth providers serialize token expiry in different shapes:
 
       * Nous Portal stores ISO 8601 strings ("2026-05-15T10:30:00+00:00")
-        in ``~/.hermes/auth.json``.
+        in the Hermes home's ``auth.json``.
       * Codex stores Unix epoch floats (or decodes from a JWT ``exp`` claim).
       * Older or hand-edited entries may omit it entirely.
 

@@ -11,12 +11,15 @@ Two layers exercised:
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from evolution.core.hermes_home import HermesHomeError
+from evolution.validation import hermes_runner
 from evolution.validation.agent_runner import TaskRunContext
 from evolution.validation.hermes_runner import (
     HermesAgentRunner,
@@ -1262,3 +1265,76 @@ class TestHermesAgentRunnerCostLedger:
         assert result.error is not None
         assert "session db parse failed" in result.error
         fake_ledger.record_agent_cost.assert_called_once_with(None)
+
+
+class TestDefaultUserConfigPath:
+    def test_default_follows_hermes_home_env(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
+        assert HermesAgentRunner().user_config_path == tmp_path / "hh" / "config.yaml"
+
+    def test_default_follows_active_profile(self):
+        root = Path.home() / ".hermes"
+        (root / "profiles" / "coder").mkdir(parents=True)
+        (root / "active_profile").write_text("coder")
+        assert HermesAgentRunner().user_config_path == root / "profiles" / "coder" / "config.yaml"
+
+    def test_explicit_path_still_wins(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))
+        runner = HermesAgentRunner(user_config_path=tmp_path / "x")
+        assert runner.user_config_path == tmp_path / "x"
+
+    def test_missing_default_config_warns_once(self, monkeypatch, caplog):
+        monkeypatch.setattr(hermes_runner, "_missing_config_warned", False)
+        with caplog.at_level(logging.WARNING, logger="evolution.validation.hermes_runner"):
+            HermesAgentRunner()
+            HermesAgentRunner()
+        warnings = [r.getMessage() for r in caplog.records if r.name == "evolution.validation.hermes_runner"]
+        assert warnings == [
+            "No Hermes config at ~/.hermes/config.yaml; the agent under test will run "
+            "with Hermes's built-in defaults"
+        ]
+
+    def test_present_or_explicit_config_does_not_warn(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(hermes_runner, "_missing_config_warned", False)
+        (Path.home() / ".hermes").mkdir()
+        (Path.home() / ".hermes" / "config.yaml").write_text("model: {}\n")
+        with caplog.at_level(logging.WARNING, logger="evolution.validation.hermes_runner"):
+            HermesAgentRunner()
+            HermesAgentRunner(user_config_path=tmp_path / "missing.yaml")
+        assert [r for r in caplog.records if r.name == "evolution.validation.hermes_runner"] == []
+
+    def test_refused_profile_raises_at_construction(self):
+        root = Path.home() / ".hermes"
+        root.mkdir(parents=True)
+        (root / "active_profile").write_text("ghost")
+        with pytest.raises(HermesHomeError):
+            HermesAgentRunner()
+
+    def test_sandbox_receives_the_profile_config_and_keeps_its_env(self, tmp_path, monkeypatch):
+        fixture_dir = tmp_path / "fx"
+        fixture_dir.mkdir()
+        home = tmp_path / "hh"
+        home.mkdir()
+        (home / "config.yaml").write_text("model:\n  default: from-hh\n")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        runner = HermesAgentRunner()
+        seen = {}
+
+        def _fake_run(*args, **kwargs):
+            env = kwargs["env"]
+            sandbox = Path(env["HERMES_HOME"])
+            seen["env"] = dict(env)
+            seen["config"] = (sandbox / "config.yaml").read_text()
+            (sandbox / "sessions").mkdir(exist_ok=True)
+            _write_session(
+                sandbox / "sessions" / "session_test.json",
+                [{"role": "assistant", "content": "ok"}],
+            )
+            return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        with patch("evolution.validation.hermes_runner.subprocess.run", side_effect=_fake_run):
+            runner.run(TaskRunContext(user_message="run", fixture_dir=fixture_dir))
+
+        assert seen["config"] == "model:\n  default: from-hh\n"
+        assert seen["env"]["HERMES_HOME"] == seen["env"]["HOME"]
+        assert seen["env"]["HERMES_HOME"] != str(home)

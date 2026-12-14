@@ -11,7 +11,7 @@ Covers:
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -42,11 +42,16 @@ def _fake_alternative() -> CheaperAlternative:
 @pytest.fixture
 def stub_skill_loader(tmp_path):
     """Plumbs the skill loader so the CLI can reach the preflight + advisor
-    block without needing a real SKILL.md on disk.
+    block without needing a real SKILL.md on disk, and stops the run at
+    dataset building (just past the advisor) so no LM is reached. Yields
+    the dataset-builder mock so tests can prove the run got that far.
     """
+    builder = MagicMock()
+    builder.return_value.generate.side_effect = RuntimeError("stop after advisor")
     with patch("evolution.skills.evolve_skill.load_skill") as mock_load_skill, \
          patch("evolution.skills.evolve_skill.find_skill") as mock_find, \
-         patch("evolution.core.config.discover_skill_sources") as mock_discover:
+         patch("evolution.core.config.discover_skill_sources") as mock_discover, \
+         patch("evolution.skills.evolve_skill.SyntheticDatasetBuilder", builder):
         mock_find.return_value = tmp_path / "fake_skill" / "SKILL.md"
         mock_load_skill.return_value = {
             "name": "fake_skill",
@@ -56,7 +61,7 @@ def stub_skill_loader(tmp_path):
             "description": "fake description for testing the cost advisor",
         }
         mock_discover.return_value = []
-        yield
+        yield builder
 
 
 class TestCostSuggestionFiringRules:
@@ -112,6 +117,7 @@ class TestCostSuggestionFiringRules:
                 ],
             )
             mock_finder.assert_not_called()
+            stub_skill_loader.return_value.generate.assert_called_once()
 
     def test_no_cost_suggest_flag_suppresses_panel(
         self, stub_skill_loader, monkeypatch
@@ -134,6 +140,7 @@ class TestCostSuggestionFiringRules:
                 ["--skill", "fake_skill", "--no-cost-suggest"],
             )
             mock_finder.assert_not_called()
+            stub_skill_loader.return_value.generate.assert_called_once()
 
     def test_dry_run_skips_advisor(self, stub_skill_loader, monkeypatch):
         """--dry-run early-returns before preflight + advisor (matches the
@@ -215,3 +222,4 @@ class TestCostSuggestionFiringRules:
                 ["--skill", "fake_skill"],
             )
             mock_finder.assert_not_called()
+            stub_skill_loader.return_value.generate.assert_called_once()

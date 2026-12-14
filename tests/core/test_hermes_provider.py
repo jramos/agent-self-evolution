@@ -13,12 +13,14 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import json
 import textwrap
 from pathlib import Path
 
 import pytest
 
+from evolution.core import hermes_provider
 from evolution.core.hermes_provider import (
     HermesProviderError,
     ResolvedLM,
@@ -1110,3 +1112,96 @@ class TestMalformedConfigWarning:
         assert "warning" in captured.err
         assert "auth.json" in captured.err
         assert lm.lm_kwargs["api_key"] == "ant-key"
+
+
+class TestDefaultHermesHome:
+    """With no ``hermes_home`` argument, the provider reads the Hermes home
+    that ``get_hermes_home`` resolves, not a hard-coded ``~/.hermes``."""
+
+    @staticmethod
+    def _profile() -> Path:
+        return Path.home() / ".hermes" / "profiles" / "coder"
+
+    @staticmethod
+    def _activate(name: str) -> None:
+        root = Path.home() / ".hermes"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "active_profile").write_text(name)
+
+    def test_default_home_follows_hermes_home_env(self, tmp_path, monkeypatch):
+        home = tmp_path / "hh"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        write_config(home, "model:\n  provider: openai\n  default: gpt-from-env-home\n")
+        assert resolve_default_lm(role="optimizer").model == "openai/gpt-from-env-home"
+
+    def test_default_home_follows_active_profile(self):
+        profile = self._profile()
+        profile.mkdir(parents=True)
+        self._activate("coder")
+        write_config(profile, "model:\n  provider: openai\n  default: gpt-from-profile\n")
+        assert resolve_default_lm(role="optimizer").model == "openai/gpt-from-profile"
+
+    def test_explicit_hermes_home_still_wins(self, tmp_path, monkeypatch):
+        env_home, explicit_home = tmp_path / "a", tmp_path / "b"
+        env_home.mkdir()
+        explicit_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(env_home))
+        write_config(env_home, "model:\n  provider: openai\n  default: gpt-a\n")
+        write_config(explicit_home, "model:\n  provider: openai\n  default: gpt-b\n")
+        lm = resolve_default_lm(role="optimizer", hermes_home=explicit_home)
+        assert lm.model == "openai/gpt-b"
+
+    def test_refused_profile_surfaces_as_provider_error(self):
+        self._activate("ghost")
+        with pytest.raises(HermesProviderError, match="names profile 'ghost', which does not exist"):
+            resolve_default_lm(role="optimizer")
+
+    def test_resolved_lms_dump_reports_refused_profile(self):
+        self._activate("ghost")
+        dump = resolved_lms_dump(optimizer=None)
+        assert "hermes profile create ghost" in dump["optimizer"]["error"]
+
+    def test_explicit_model_skips_home_resolution(self):
+        self._activate("ghost")
+        lm = resolve_default_lm(role="optimizer", explicit_model="openai/x")
+        assert lm.source == "explicit"
+
+    def test_messages_name_the_resolved_home(self, monkeypatch):
+        profile = self._profile()
+        profile.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(profile))
+        write_config(profile, "model:\n  provider: openai-codex\n  default: gpt-5\n")
+        with pytest.raises(HermesProviderError) as excinfo:
+            resolve_default_lm(role="optimizer")
+        text = str(excinfo.value)
+        assert "~/.hermes/profiles/coder/config.yaml sets provider='openai-codex'" in text
+        assert "~/.hermes/profiles/coder/auth.json credential_pool" in text
+
+    def test_default_home_messages_are_unchanged(self):
+        root = Path.home() / ".hermes"
+        root.mkdir()
+        write_config(root, "model:\n  provider: anthropc\n  default: m\n")
+        with pytest.raises(HermesProviderError) as excinfo:
+            resolve_default_lm(role="optimizer")
+        assert "Unknown provider 'anthropc' in ~/.hermes/config.yaml." in str(excinfo.value)
+
+    def test_no_string_literal_hardcodes_the_default_home(self):
+        tree = ast.parse(Path(hermes_provider.__file__).read_text(encoding="utf-8"))
+        docstrings: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and node.body:
+                first = node.body[0]
+                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                    docstrings.add(id(first.value))
+        offenders = [
+            (node.lineno, node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstrings
+            and "~/.hermes" in node.value
+        ]
+        assert offenders == []

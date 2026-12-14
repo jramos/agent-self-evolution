@@ -6,8 +6,11 @@ ledger, resume, stratification, and futility-stop logic deterministically.
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
-from evolution.code.campaign import Skip, run_campaign
+from click.testing import CliRunner
+
+from evolution.code.campaign import Skip, main, run_campaign
 from evolution.code.campaign_report import OrganismResult
 from evolution.code.harvest import Candidate, stratify
 
@@ -91,3 +94,19 @@ class TestCampaignOrchestration:
             organism_runner=lambda c: OrganismResult("tools/t.py", c.fix_sha, [False, False, False]))
         assert rep["n_organisms"] == 4  # stopped at the stage-4 futility boundary
         assert rep["verdict"] == "BELOW_KILL_LINE"
+
+
+class TestCampaignCli:
+    def test_refused_hermes_profile_exits_two_before_harvest(self, tmp_path):
+        root = Path.home() / ".hermes"
+        root.mkdir(parents=True)
+        (root / "active_profile").write_text("ghost")
+        with patch("evolution.code.campaign.harvest_candidates") as harvest:
+            res = CliRunner().invoke(main, [
+                "--repo", str(tmp_path), "--output-dir", str(tmp_path / "out"),
+            ], env={"COLUMNS": "200"})
+        harvest.assert_not_called()
+        assert res.exit_code == 2, res.output
+        assert "hermes profile create ghost" in res.output
+        assert "Hermes home" in res.output
+        assert isinstance(res.exception, SystemExit)

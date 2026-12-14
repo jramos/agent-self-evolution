@@ -5,6 +5,7 @@ Symmetric to tests/tools/test_evolve_tool_saturation_preflight.py.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -45,13 +46,42 @@ def _fake_skill_dataset(n: int = 50):
     )
 
 
+def _shaped_gepa_mock() -> MagicMock:
+    """A ``dspy.GEPA`` stand-in whose compile() output satisfies the val-best
+    path: ``details.val_aggregate_scores[best_idx]`` is a real float and
+    ``details.candidates[best_idx].skill_text`` is a string.
+    """
+    gepa_mock = MagicMock()
+    fake_candidate = MagicMock()
+    fake_candidate.skill_text = "evolved skill text"
+    fake_optimized = MagicMock()
+    fake_optimized.detailed_results = SimpleNamespace(
+        candidates=[fake_candidate],
+        val_aggregate_scores=[1.0],
+        best_idx=0,
+    )
+    gepa_mock.return_value.compile.return_value = fake_optimized
+    return gepa_mock
+
+
 class TestSaturationPreflightCLI:
     def test_no_saturation_check_flag_skips_helper(self, skill_dir):
+        """--no-saturation-check skips the preflight helper AND GEPA still
+        runs; the second assertion proves the run reached the skipped site.
+        """
+        fake_builder = MagicMock()
+        fake_builder.generate.return_value = _fake_skill_dataset()
+        gepa_mock = _shaped_gepa_mock()
         with patch(
+            "evolution.skills.evolve_skill.SyntheticDatasetBuilder", return_value=fake_builder
+        ), patch(
             "evolution.skills.evolve_skill.saturation_preflight"
         ) as mock_preflight, patch(
             "evolution.skills.evolve_skill._preflight_lm_credentials"
-        ), patch("evolution.skills.evolve_skill.dspy.GEPA"):
+        ), patch("evolution.skills.evolve_skill.dspy.GEPA", gepa_mock), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(0.6, [0.6] * 10),
+        ):
             runner = CliRunner()
             runner.invoke(
                 evolve_skill_main,
@@ -59,6 +89,7 @@ class TestSaturationPreflightCLI:
                  "--iterations", "1", "--no-saturation-check", "--no-preflight"],
             )
             mock_preflight.assert_not_called()
+            gepa_mock.assert_called_once()
 
     def test_healthy_band_does_not_prompt(self, skill_dir):
         """When preflight returns healthy: no prompt AND GEPA actually runs.
@@ -71,26 +102,13 @@ class TestSaturationPreflightCLI:
         past the abort branch.
         """
         from evolution.core.saturation_check import SaturationReport
-        from types import SimpleNamespace
         healthy = SaturationReport(
             band="healthy", holdout_score=0.5, holdout_n=10,
             holdout_per_example=[0.5] * 10, suggestions=[], thresholds={},
         )
         fake_builder = MagicMock()
         fake_builder.generate.return_value = _fake_skill_dataset()
-        # Shape the fake GEPA's compile() output so the val-best path's
-        # details.val_aggregate_scores[best_idx] resolves to a real float
-        # and details.candidates[best_idx].skill_text resolves to a string.
-        gepa_mock = MagicMock()
-        fake_candidate = MagicMock()
-        fake_candidate.skill_text = "evolved skill text"
-        fake_optimized = MagicMock()
-        fake_optimized.detailed_results = SimpleNamespace(
-            candidates=[fake_candidate],
-            val_aggregate_scores=[1.0],
-            best_idx=0,
-        )
-        gepa_mock.return_value.compile.return_value = fake_optimized
+        gepa_mock = _shaped_gepa_mock()
         with patch(
             "evolution.skills.evolve_skill.SyntheticDatasetBuilder", return_value=fake_builder
         ), patch(

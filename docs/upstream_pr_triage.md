@@ -1148,6 +1148,21 @@ below lands.
   `STATE_DB`, and CI runs pytest under a runner-temp `HOME`. Left out: Hermes profile resolution and the
   provider/importer home mismatch move to their own change (the Hermes-home row), and the session-data consent
   flag stays parked as an owner policy decision.
+- **2026-12-13** — Hermes home resolution (upstream #220's profile idea, rebuilt) **fixed**. One stdlib resolver, a
+  port of the `hermes` CLI's own pre-resolution, now feeds the LM provider, both session miners, the importer CLI's
+  skills dir and the closed-loop runner's config copy, so they cannot disagree about where the home is. Order:
+  `HERMES_HOME` (literal; a root still follows its `active_profile`), then `active_profile`, then the platform
+  default. A whitespace-only `HERMES_HOME` makes Hermes ignore the profile, and a warning says so when a non-default
+  `active_profile` exists; an empty value counts as unset. Profile names are lowercased and the reserved names are
+  refused. A missing, invalid or reserved profile stops the run as `hermes` does, including when model resolution
+  hits it first, and every CLI that reaches it exits 2: `evolve_skill` and `evolve_tool` title their panel "Hermes
+  home", `evolve_prompt_section`, `evolve_code`, the code campaign and the monitor's `--attempt-top` print a red
+  "Hermes home:" line, and the closed-loop and importer CLIs print the message on one red line. The resolved home stays out of `run_inputs`, and provider and resolution messages show it with `~`. The
+  test suite now blocks live LM calls and runs with `HERMES_HOME` cleared and `HOME` at a decoy. Left out:
+  credential handoff into the agent sandbox (`auth.json`/`.env`, parked), Hermes-managed OAuth credentials not being
+  copied into the closed-loop sandbox (parked), Hermes's in-process ContextVar override, `-p/--profile` and
+  `SUDO_USER` (deliberate non-parity), and the session-data consent flag (still parked). A `HERMES_HOME` nested
+  under the default follows the default root's active profile, exactly as Hermes does.
 
 ## Action items (open)
 
@@ -1191,7 +1206,7 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | #211 (follow-up) | **Session-level (cluster) bootstrap** | `paired_bootstrap` resamples holdout rows as independent; grouped mined holdouts are correlated within a session, so the interval is too narrow. The few-sessions warning surfaces it but does not change the decision. | `evolution/core/stats.py` (`paired_bootstrap`), both deploy gates | **DONE** — grouped holdouts resample sessions; below 15 sessions there is no interval and the interval rules reject — see review log, 2026-12-06 | ✅ |
 | — (#218) | **Fail-closed holdout scoring** — a holdout that could not be scored must not read as a pass or a zero-delta | A skipped or failed holdout evaluation can otherwise reach the gate as an empty or neutral result and certify a deploy on no evidence. | `evolution/core/holdout_eval.py` (new), `evolve_skill.py` / `evolve_tool.py` holdout helpers, `saturation_check.py` | **DONE** — holdout rows that could not be scored now abort skill and tool runs with reason holdout_incomplete (any unscored row, including unparseable replies and a short executor result); band re-evaluation records failures per candidate; the prompt-section pre-flight is unchanged — see review log, 2026-12-13 | ✅ |
 | — (#216, #220) | **Session-importer hygiene (state.db boundary, secret coverage, test isolation)** | Importers and their tests must not read the real `~/.hermes`; `state.db` access needs a clear boundary; the secret patterns used on mined sessions need coverage; CI should run the suite against an isolated home. | `evolution/core/external_importers.py` (`iter_hermes_sessions`, `SECRET_PATTERNS`), test fixtures, `.github/workflows/tests.yml` | **DONE** — a present but unusable `state.db` (unreadable, locked, malformed or empty) yields no sessions and one warning naming the cause instead of stale legacy files; the read-only URI uses `as_uri()`; `SECRET_PATTERNS` covers `gh[pousr]_`, `github_pat_`, Slack `xox?` tokens, any `PRIVATE KEY` header and `(Proxy-)Authorization: Bearer|Basic|Token|Digest`, with left boundaries on token prefixes; tests pin `HOME`/`SESSION_DIR`/`STATE_DB` and CI runs pytest under a runner-temp `HOME` — see review log, 2026-12-13 | ✅ |
-| — (#220) | **Hermes home resolution shared by session mining and the LM provider** | Session mining and the provider each decide where the Hermes home is, and they disagree: the provider takes a `hermes_home` parameter defaulting to `~/.hermes`, the importer hardcodes `~/.hermes`, and neither follows `HERMES_HOME` or Hermes's active profile. One resolver keeps them from drifting (and keeps tests isolatable). | `evolution/core/external_importers.py` (`HermesSessionImporter.SESSION_DIR` / `STATE_DB`, `_load_skill_text` default `skills_dir`), `evolution/core/hermes_provider.py` (`resolve_default_lm`, `hermes_home` default) | **REBUILD** | open |
+| — (#220) | **Hermes home resolution shared by session mining and the LM provider** | Session mining and the provider each decide where the Hermes home is, and they disagree: the provider takes a `hermes_home` parameter defaulting to `~/.hermes`, the importer hardcodes `~/.hermes`, and neither follows `HERMES_HOME` or Hermes's active profile. One resolver keeps them from drifting (and keeps tests isolatable). | `evolution/core/hermes_home.py` (new), `evolution/core/external_importers.py` (`HermesSessionImporter.SESSION_DIR` / `STATE_DB`, `_load_skill_text` default `skills_dir`), `evolution/core/hermes_provider.py` (`resolve_default_lm`, `hermes_home` default), `evolution/validation/hermes_runner.py` | **DONE** — one resolver is shared by the LM provider, both session miners and the closed-loop agent's config copy; `HERMES_HOME` (a root still follows its `active_profile`) comes first, then `active_profile`, then the platform default; a refused profile exits 2; the test suite blocks live LM calls and runs under a decoy home — see review log, 2026-12-13 | ✅ |
 
 ## Optional / low-value (parked)
 

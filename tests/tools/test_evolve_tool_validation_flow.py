@@ -771,7 +771,7 @@ class TestEvalSourceSessiondb:
             )
         printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
         assert "only Hermes session history (state.db) is mined" in printed
-        assert expected.format(db=HermesSessionImporter.STATE_DB) in printed
+        assert expected.format(db=HermesSessionImporter.state_db()) in printed
         assert unexpected not in printed
 
     def test_sessiondb_dry_run_skips_judge_and_gepa(self, temp_manifest: Path, tmp_path: Path):

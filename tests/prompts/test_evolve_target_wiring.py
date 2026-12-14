@@ -1,7 +1,12 @@
-"""--target {hermes,claude} wiring for evolve_prompt_section (dry-run; no LM/agent calls)."""
+"""--target {hermes,claude} wiring for evolve_prompt_section (no LM/agent calls)."""
+from pathlib import Path
+from unittest.mock import patch
+
 import pytest
 from click.testing import CliRunner
 
+from evolution.core.hermes_home import HermesHomeError
+from evolution.prompts.backend import build_backend
 from evolution.prompts.evolve_prompt_section import main
 
 _SUITE = (
@@ -45,6 +50,76 @@ def test_hermes_target_still_requires_hermes_repo(tmp_path):
         "--tasks", str(suite), "--dry-run", "--output-dir", str(tmp_path / "out"),
     ])
     assert res.exit_code != 0  # missing --hermes-repo
+
+
+def _hermes_repo(tmp_path: Path) -> Path:
+    (tmp_path / "repo" / "agent").mkdir(parents=True)
+    (tmp_path / "repo" / "agent" / "prompt_builder.py").write_text('X = "baseline text"\n')
+    return tmp_path / "repo"
+
+
+def _activate(name: str) -> None:
+    root = Path.home() / ".hermes"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "active_profile").write_text(name)
+
+
+@pytest.mark.parametrize(
+    "profile, expected",
+    [("ghost", "hermes profile create ghost"), ("Bad Name!", "[a-z0-9][a-z0-9_-]{0,63}")],
+)
+def test_prompt_section_refused_profile_exits_two(tmp_path, profile, expected):
+    _activate(profile)
+    repo = _hermes_repo(tmp_path)
+    suite = tmp_path / "s.jsonl"
+    suite.write_text(_SUITE)
+    res = CliRunner().invoke(main, [
+        "--target", "hermes", "--section", "X", "--hermes-repo", str(repo),
+        "--tasks", str(suite), "--dry-run", "--output-dir", str(tmp_path / "out"),
+    ], env={"COLUMNS": "200"})
+    assert res.exit_code == 2, res.output
+    assert expected in res.output
+    assert "Hermes home" in res.output
+    assert isinstance(res.exception, SystemExit)
+
+
+def test_claude_target_refused_profile_exits_two_before_any_lm(tmp_path):
+    _activate("ghost")
+    claude_md = tmp_path / "CLAUDE.md"
+    claude_md.write_text(
+        "# Project\n<!-- evolve:CONV start -->\nseed conventions\n<!-- evolve:CONV end -->\n"
+    )
+    suite = tmp_path / "s.jsonl"
+    suite.write_text(_SUITE)
+    unreachable = AssertionError("reached past the Hermes-home refusal")
+    with patch("evolution.prompts.evolve_prompt_section.dspy.GEPA", side_effect=unreachable) as gepa, \
+         patch("evolution.prompts.evolve_prompt_section.instantiate_lm",
+               side_effect=unreachable) as instantiate, \
+         patch("evolution.validation.claude_runner.ClaudeCodeAgentRunner.run",
+               side_effect=unreachable) as agent:
+        res = CliRunner().invoke(main, [
+            "--target", "claude", "--section", "CONV", "--claude-md", str(claude_md),
+            "--tasks", str(suite), "--output-dir", str(tmp_path / "out"),
+        ], env={"COLUMNS": "200"})
+    gepa.assert_not_called()
+    instantiate.assert_not_called()
+    agent.assert_not_called()
+    assert res.exit_code == 2, res.output
+    assert "hermes profile create ghost" in res.output
+    assert "Hermes home" in res.output
+    assert isinstance(res.exception, SystemExit)
+
+
+def test_hermes_backend_refuses_dangling_profile(tmp_path):
+    root = Path.home() / ".hermes"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "active_profile").write_text("ghost")
+    with pytest.raises(HermesHomeError):
+        build_backend(
+            "hermes", section_name="X", hermes_repo=_hermes_repo(tmp_path), claude_md=None,
+            output_dir=tmp_path, agent_model=None, task_timeout_seconds=None,
+            baseline_override_file=None,
+        )
 
 
 _ROUTING_SUITE = (

@@ -1,10 +1,10 @@
 """Hermes-aware LM defaults.
 
 Resolves the model string + LiteLLM kwargs (api_base, api_key) the framework
-should use, by walking ``~/.hermes/config.yaml`` + ``~/.hermes/auth.json``
-+ provider env vars in a fixed precedence chain. When nothing usable is
-found, raises ``HermesProviderError`` with a message that lists what was
-tried and how to fix it.
+should use, by walking the Hermes home's ``config.yaml`` + ``auth.json`` (see
+``evolution.core.hermes_home``) + provider env vars in a fixed precedence
+chain. When nothing usable is found, raises ``HermesProviderError`` with a
+message that lists what was tried and how to fix it.
 
 Mirrors the spirit of Hermes Agent's own ``resolve_runtime_provider`` in
 ``hermes_cli/runtime_provider.py``, without importing Hermes (importing
@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import yaml
+
+from evolution.core.hermes_home import HermesHomeError, display_path, get_hermes_home
 
 
 Role = Literal["optimizer", "reflection", "eval", "judge"]
@@ -254,7 +256,11 @@ def resolve_default_lm(
     if explicit_model:
         return ResolvedLM(model=explicit_model, lm_kwargs={}, source="explicit")
 
-    home = hermes_home if hermes_home is not None else Path.home() / ".hermes"
+    try:
+        home = hermes_home if hermes_home is not None else get_hermes_home()
+    except HermesHomeError as exc:
+        raise HermesProviderError(str(exc)) from exc
+    config_label = display_path(home / "config.yaml")
     config = _load_cli_config(home)
     auth_store = _load_auth_store(home)
 
@@ -277,7 +283,7 @@ def resolve_default_lm(
         if not target_model:
             raise HermesProviderError(
                 f"Auto-detected provider '{provider}' but no model name configured. "
-                f"Set model.default in ~/.hermes/config.yaml or pass "
+                f"Set model.default in {config_label} or pass "
                 f"--{role}-model explicitly."
             )
         return _build_resolved_lm(
@@ -292,7 +298,7 @@ def resolve_default_lm(
     canonical = _PROVIDER_ALIASES.get(requested_provider, requested_provider)
     if canonical not in _KNOWN_PROVIDERS:
         raise HermesProviderError(
-            f"Unknown provider '{requested_provider}' in ~/.hermes/config.yaml. "
+            f"Unknown provider '{requested_provider}' in {config_label}. "
             f"Known: {sorted(_KNOWN_PROVIDERS)}. Set model.provider to one of "
             f"these, or pass --{role}-model to bypass Hermes resolution."
         )
@@ -309,7 +315,7 @@ def resolve_default_lm(
     # for in-memory token refresh. The CodexLM subclass handles all of that.
     if canonical == "openai-codex":
         return _resolve_codex_lm(
-            auth_store=auth_store, target_model=target_model, role=role
+            auth_store=auth_store, target_model=target_model, role=role, hermes_home=home
         )
 
     # Nous Portal: when the credential pool entry has a refresh_token (the
@@ -319,14 +325,14 @@ def resolve_default_lm(
     # below — no behavior change for that simpler setup.
     if canonical == "nous":
         nous_resolved = _maybe_resolve_nous_lm(
-            auth_store=auth_store, target_model=target_model, role=role
+            auth_store=auth_store, target_model=target_model, role=role, hermes_home=home
         )
         if nous_resolved is not None:
             return nous_resolved
 
     if not target_model:
         raise HermesProviderError(
-            f"~/.hermes/config.yaml sets provider='{requested_provider}' "
+            f"{config_label} sets provider='{requested_provider}' "
             f"but model.default is empty. Set it, or pass --{role}-model."
         )
 
@@ -335,6 +341,7 @@ def resolve_default_lm(
         inline_api_key=inline_api_key,
         auth_store=auth_store,
         tried=tried,
+        hermes_home=home,
     )
     if creds is None and not _is_auth_optional(requested_provider, inline_base_url):
         raise HermesProviderError(
@@ -465,11 +472,13 @@ def _resolve_credentials(
     inline_api_key: str,
     auth_store: Dict[str, Any],
     tried: List[str],
+    hermes_home: Path,
 ) -> Optional[_Credential]:
     """Walk inline-config → env vars → auth.json pool for a chosen provider."""
     if inline_api_key:
         return _Credential(api_key=inline_api_key, api_base=None, source="config-inline")
-    tried.append(f"~/.hermes/config.yaml model.api_key for provider={provider}: not set")
+    config = display_path(hermes_home / "config.yaml")
+    tried.append(f"{config} model.api_key for provider={provider}: not set")
 
     for env_key in _PROVIDER_ENV_KEYS.get(provider, ()):
         val = os.getenv(env_key, "").strip()
@@ -487,7 +496,8 @@ def _resolve_credentials(
                 api_base=api_base,
                 source=f"auth.json:credential_pool[{provider}]",
             )
-    tried.append(f"~/.hermes/auth.json credential_pool[{provider}]: no usable entry")
+    auth = display_path(hermes_home / "auth.json")
+    tried.append(f"{auth} credential_pool[{provider}]: no usable entry")
     return None
 
 
@@ -631,10 +641,11 @@ def _resolve_codex_lm(
     auth_store: Dict[str, Any],
     target_model: str,
     role: Role,
+    hermes_home: Path,
 ) -> ResolvedLM:
     """Build a ResolvedLM for OpenAI Codex Responses API.
 
-    Codex creds live in ``~/.hermes/auth.json`` under
+    Codex creds live in the Hermes home's ``auth.json`` under
     ``credential_pool["openai-codex"]``: an access token, a refresh token,
     an expiry timestamp, and an optional base URL override. We pick the
     highest-priority pool entry (lowest ``priority`` integer wins, mirroring
@@ -646,11 +657,13 @@ def _resolve_codex_lm(
     The ``CodexLM`` import is lazy to avoid a circular dependency: codex_lm
     imports HermesProviderError from this module.
     """
+    config = display_path(hermes_home / "config.yaml")
+    auth = display_path(hermes_home / "auth.json")
     pool_entry = _pick_pool_entry(auth_store, "openai-codex")
     if pool_entry is None:
         raise HermesProviderError(
-            f"~/.hermes/config.yaml sets provider='openai-codex' but no usable "
-            f"entry was found in ~/.hermes/auth.json credential_pool[\"openai-codex\"]. "
+            f"{config} sets provider='openai-codex' but no usable "
+            f"entry was found in {auth} credential_pool[\"openai-codex\"]. "
             f"Run `hermes auth add openai-codex` to authenticate, or pass "
             f"--{role}-model to bypass Hermes resolution."
         )
@@ -658,7 +671,7 @@ def _resolve_codex_lm(
     access_token = _str_or_none(pool_entry.get("access_token")) or ""
     if not access_token:
         raise HermesProviderError(
-            "~/.hermes/auth.json credential_pool[\"openai-codex\"] entry has "
+            f"{auth} credential_pool[\"openai-codex\"] entry has "
             "no access_token. Run `hermes auth add openai-codex` to "
             "re-authenticate."
         )
@@ -677,7 +690,7 @@ def _resolve_codex_lm(
     # have access to (gpt-5, gpt-5-codex, etc.).
     if not target_model:
         raise HermesProviderError(
-            "~/.hermes/config.yaml sets provider='openai-codex' but "
+            f"{config} sets provider='openai-codex' but "
             f"model.default is empty. Set it (e.g., 'gpt-5-codex' or 'gpt-5'), "
             f"or pass --{role}-model."
         )
@@ -720,6 +733,7 @@ def _maybe_resolve_nous_lm(
     auth_store: Dict[str, Any],
     target_model: str,
     role: Role,
+    hermes_home: Path,
 ) -> Optional[ResolvedLM]:
     """Build a NousLM-backed ResolvedLM when the pool entry has a
     refresh_token (the OAuth-managed signal). Returns None for env-var
@@ -732,14 +746,16 @@ def _maybe_resolve_nous_lm(
     See ``evolution/core/nous_lm.py`` for the two-stage credential
     model and the in-memory refresh + mint flow.
     """
+    config = display_path(hermes_home / "config.yaml")
+    auth = display_path(hermes_home / "auth.json")
     pool_entry = _pick_pool_entry(auth_store, "nous")
     if pool_entry is None:
         # No pool entry at all → hint operator at the right recovery
         # rather than falling through silently to env-var resolution
         # that probably also won't work.
         raise HermesProviderError(
-            "~/.hermes/config.yaml sets provider='nous' but no usable "
-            "entry was found in ~/.hermes/auth.json credential_pool[\"nous\"]. "
+            f"{config} sets provider='nous' but no usable "
+            f"entry was found in {auth} credential_pool[\"nous\"]. "
             "Run `hermes model` and select Nous Portal to authenticate, "
             f"or pass --{role}-model to bypass Hermes resolution."
         )
@@ -757,7 +773,7 @@ def _maybe_resolve_nous_lm(
         # raise here with a specific recovery hint.
         if agent_key is None:
             raise HermesProviderError(
-                "~/.hermes/auth.json credential_pool[\"nous\"] entry has "
+                f"{auth} credential_pool[\"nous\"] entry has "
                 "an access_token but no refresh_token or agent_key — "
                 "looks like a partial OAuth setup. Run `hermes model` "
                 "and select Nous Portal to complete authentication, or "
@@ -768,14 +784,14 @@ def _maybe_resolve_nous_lm(
     access_token = _str_or_none(pool_entry.get("access_token"))
     if not access_token:
         raise HermesProviderError(
-            "~/.hermes/auth.json credential_pool[\"nous\"] entry has no "
+            f"{auth} credential_pool[\"nous\"] entry has no "
             "access_token. Run `hermes model` and select Nous Portal to "
             "re-authenticate."
         )
 
     if not target_model:
         raise HermesProviderError(
-            "~/.hermes/config.yaml sets provider='nous' but model.default "
+            f"{config} sets provider='nous' but model.default "
             f"is empty. Set it (e.g., 'Hermes-4-405B'), or pass --{role}-model."
         )
 
