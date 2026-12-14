@@ -187,3 +187,25 @@ class TestSessionBootstrap:
         result = paired_bootstrap(b, e, groups=g)
         assert result["session_mean_delta"] == pytest.approx(0.1)
         assert result["mean"] == pytest.approx((0.3 * 8 - 0.1 * 24) / 32)
+
+
+class TestPairedBootstrapFiniteInput:
+    @pytest.mark.parametrize(
+        "bad, shown",
+        [(float("nan"), "nan"), (float("inf"), "inf"), (float("-inf"), "-inf"), (None, "None")],
+    )
+    def test_non_finite_baseline_score_raises(self, bad, shown):
+        with pytest.raises(ValueError, match=rf"finite scores; baseline_scores\[1\] is {shown}$"):
+            paired_bootstrap([0.5, bad, 0.7], [0.6, 0.7, 0.8])
+
+    def test_non_finite_evolved_score_raises_naming_the_array_and_index(self):
+        with pytest.raises(ValueError, match=r"finite scores; evolved_scores\[2\] is inf"):
+            paired_bootstrap([0.5, 0.6, 0.7], [0.6, 0.7, float("inf")])
+
+    def test_non_finite_score_raises_on_the_grouped_path_too(self):
+        with pytest.raises(ValueError, match="finite scores"):
+            paired_bootstrap([0.5, float("nan")], [0.6, 0.7], groups=["a", "a"])
+
+    def test_finite_input_result_is_deterministic(self):
+        first = paired_bootstrap([0.5, 0.6, 0.7], [0.6, 0.7, 0.8])
+        assert first == paired_bootstrap([0.5, 0.6, 0.7], [0.6, 0.7, 0.8])

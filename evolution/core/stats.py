@@ -49,6 +49,10 @@ def paired_bootstrap(
         groups: optional session key per example (same length).
         min_groups: fewest sessions that still get an interval.
 
+    Raises:
+        ValueError: on empty or unequal-length arrays, a ``groups`` length
+            mismatch, or a non-finite score (NaN, infinity, or ``None``).
+
     Returns:
         Dict with mean (sample mean of improvements), lower_bound,
         upper_bound, n_examples, n_resamples, confidence; for session
@@ -69,7 +73,19 @@ def paired_bootstrap(
             f"paired bootstrap groups must match the scores; got {len(groups)} groups for {n} scores"
         )
 
-    diffs = np.asarray(evolved_scores, dtype=float) - np.asarray(baseline_scores, dtype=float)
+    baseline = np.asarray(baseline_scores, dtype=float)
+    evolved = np.asarray(evolved_scores, dtype=float)
+    for name, raw, array in (
+        ("baseline_scores", baseline_scores, baseline),
+        ("evolved_scores", evolved_scores, evolved),
+    ):
+        bad = np.flatnonzero(~np.isfinite(array))
+        if bad.size:
+            i = int(bad[0])
+            shown = None if raw[i] is None else float(array[i])
+            raise ValueError(f"paired bootstrap requires finite scores; {name}[{i}] is {shown}")
+
+    diffs = evolved - baseline
     named = [g for g in groups if g is not None] if groups is not None else []
     if len(set(named)) < len(named):
         return _session_bootstrap(
