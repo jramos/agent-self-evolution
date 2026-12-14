@@ -460,6 +460,56 @@ class TestPreflightCeilingAndGrowth:
         else:
             assert seen["thresholds"]["no_headroom_synthetic"] == expected
 
+    def test_preflight_keeps_scoring_unscored_rows_as_zero(self, tmp_path):
+        seen = {}
+        recorded = []
+        fake = self._fake_preflight(seen, 0.5)
+
+        def capturing(**kwargs):
+            recorded.append(kwargs.get("on_unscored"))
+            return fake(**kwargs)
+
+        with patch(f"{_MOD}.saturation_preflight", new=capturing):
+            _run_claude_routing(tmp_path, skip_saturation_check=False)
+        assert recorded == ["score_zero"]
+
+    def test_real_preflight_scores_a_raising_task_zero_and_continues(self, tmp_path):
+        from evolution.core import saturation_check
+        from evolution.validation.agent_runner import AgentRunResult
+
+        class _Runner:
+            supports_skill_routing = True
+
+            def run(self, ctx):
+                if ctx.user_message == "y":
+                    raise RuntimeError("staging failed")
+                return AgentRunResult(tool_calls_seq=[], final_text_tail="ok",
+                                      duration_seconds=0.0)
+
+        reports = []
+
+        def recording(*, baseline_module, **kwargs):
+            # Skip only the passthrough LM call; the metric scores the task id
+            # and candidate text, as PromptModule.forward attaches them.
+            def forward(task, closed_loop_task_id=None):
+                return SimpleNamespace(_closed_loop_task_id=closed_loop_task_id,
+                                       _candidate_text=baseline_module.section_text)
+
+            reports.append(saturation_check.saturation_preflight(
+                baseline_module=forward, **kwargs,
+            ))
+            return reports[-1]
+
+        with patch(f"{_MOD}.saturation_preflight", new=recording):
+            out, gate = _run_claude_routing(tmp_path, skip_saturation_check=False,
+                                            runner=_Runner())
+        (report,) = reports
+        assert report.holdout_n == 2
+        assert report.holdout_per_example[0] == 0.0
+        assert report.holdout_per_example[1] > 0.0
+        assert gate["decision"] in {"deploy", "reject"}
+        assert gate["saturation_preflight"]["holdout_n"] == 2
+
     def test_preflight_counts_persisted_through_real_scorer(self, tmp_path):
         from evolution.validation.agent_runner import AgentRunResult
 
@@ -638,7 +688,7 @@ class TestPreflightValidityAndValset:
 
     @staticmethod
     def _swallowing_preflight(seen):
-        """Like dspy.Evaluate: an ordinary exception scores the example 0.0."""
+        """Like score_holdout's score_zero policy: an ordinary exception scores the example 0.0."""
         def fake(*, holdout_examples, metric, **kwargs):
             per = []
             for ex in holdout_examples:

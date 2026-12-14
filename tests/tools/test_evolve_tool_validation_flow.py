@@ -33,10 +33,16 @@ import pytest
 from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDatasetBuilder
 from evolution.core.external_importers import HermesSessionImporter
 from evolution.core.fitness import FitnessScore
-from evolution.tools.evolve_tool import _description_from_predictor, evolve
+from evolution.core.holdout_eval import HoldoutIncomplete
+from evolution.tools.evolve_tool import (
+    _description_from_predictor,
+    _holdout_evaluate_with_metric,
+    evolve,
+)
 from evolution.tools.tool_judge import ToolJudge
 from evolution.tools.tool_module import ToolModule
 from evolution.tools.tool_source import ToolManifest
+from tests.core.test_holdout_eval import Echo, RaiseOnRow, examples as holdout_rows
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 
@@ -164,6 +170,24 @@ def _bucket_side_effect(target_correct_count: int, confusable_count: int, regres
     """
     it = iter(_bucket_tasks(target_correct_count, confusable_count, regression_count))
     return lambda *a, **k: next(it)
+
+
+class TestHoldoutEvaluate:
+    def test_unwraps_prediction_score(self):
+        avg, per_example = _holdout_evaluate_with_metric(
+            Echo(), holdout_rows(3), lambda e, p: SimpleNamespace(score=0.7), lm=None,
+        )
+
+        assert avg == pytest.approx(0.7)
+        assert per_example == [0.7, 0.7, 0.7]
+
+    def test_unscored_row_raises(self):
+        with pytest.raises(HoldoutIncomplete) as info:
+            _holdout_evaluate_with_metric(
+                RaiseOnRow(1), holdout_rows(3), lambda e, p: 0.5, lm=None,
+            )
+
+        assert list(info.value.failed_indices) == [1]
 
 
 class TestGateDecisionSchemaOnDeploy:

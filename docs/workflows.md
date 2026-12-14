@@ -76,13 +76,13 @@ sequenceDiagram
     autonumber
     participant CLI as evolve_skill
     participant Sat as saturation_preflight
-    participant Eval as dspy.Evaluate
+    participant Eval as score_holdout
     participant CLC as ClosedLoopFeedbackCache
     participant Panel as render_saturation_panel
     participant U as User
 
     CLI->>Sat: saturation_preflight(baseline, holdout, metric, lm, cl_cache?, baseline_text)
-    Sat->>Eval: evaluate(baseline_module, holdout)
+    Sat->>Eval: score_holdout(baseline_module, holdout)
     Eval-->>Sat: avg_baseline, baseline_per_example
     opt --closed-loop-during-evolution is set
         Sat->>CLC: force_run(baseline_text)
@@ -152,7 +152,7 @@ sequenceDiagram
     autonumber
     participant CLI as evolve_skill
     participant Val as ConstraintValidator
-    participant Eval as dspy.Evaluate
+    participant Eval as score_holdout
     participant Boot as paired_bootstrap
     participant FS as filesystem
     participant U as User
@@ -164,10 +164,10 @@ sequenceDiagram
     alt Phase B.5 cached baseline_per_example
         Note over CLI,Eval: skip baseline call; reuse from saturation_preflight
     else fresh
-        CLI->>Eval: evaluate(baseline_module, holdout)
+        CLI->>Eval: score_holdout(baseline_module, holdout)
         Eval-->>CLI: avg_baseline, baseline_per_example
     end
-    CLI->>Eval: evaluate(optimized_module, holdout)
+    CLI->>Eval: score_holdout(optimized_module, holdout)
     Eval-->>CLI: avg_evolved, evolved_per_example
 
     CLI->>Boot: paired_bootstrap(baseline_per_ex, evolved_per_ex)
@@ -367,7 +367,7 @@ sequenceDiagram
     participant GEPA as dspy.GEPA
     participant Prop as BudgetAwareToolProposer
     participant Val as ConstraintValidator
-    participant Eval as dspy.Evaluate
+    participant Eval as score_holdout
     participant Boot as paired_bootstrap
     participant FS as filesystem
 
@@ -383,7 +383,7 @@ sequenceDiagram
     CLI->>CLI: deploy candidate = details.candidates[details.best_idx] (GEPA val-argmax)
     CLI->>Val: validate_candidate_static(evolved_description, "tool_description", baseline)
     Val-->>CLI: pass
-    CLI->>Eval: evaluate baseline + evolved on holdout
+    CLI->>Eval: score_holdout baseline + evolved on holdout
     Eval-->>CLI: per-example judge scores
     CLI->>Boot: paired_bootstrap(baseline, evolved)
     Boot-->>CLI: mean, lower_bound, upper_bound
@@ -607,7 +607,7 @@ sequenceDiagram
     Note over CLI,DSPy: global LM set so GEPA worker threads can run PromptModule's<br/>passthrough predictor — the pre-flight's dspy.context doesn't reach them
 ```
 
-The `closed_loop_scorer` is the spine of behavioral scoring: `score(task_id, candidate_text)` splices the candidate into the live `prompt_builder.py` **only when it changes** (consecutive tasks for the same candidate reuse the live splice), runs the task via `hermes -z`, and reads the session back from the sandbox `state.db`. The splice+run is serialized under one `threading.Lock` because `dspy.Evaluate` scores with a thread pool but the spliced file is a single shared mutable resource — behavioral scoring is therefore effectively serial, an accepted v1 cost. The explicit `dspy.configure` is load-bearing: `dspy.context` inside the saturation pre-flight does **not** propagate into GEPA's worker threads, so without the global LM the passthrough predictor raises "No LM is loaded" → no trajectories → no proposal.
+The `closed_loop_scorer` is the spine of behavioral scoring: `score(task_id, candidate_text)` splices the candidate into the live `prompt_builder.py` **only when it changes** (consecutive tasks for the same candidate reuse the live splice), runs the task via `hermes -z`, and reads the session back from the sandbox `state.db`. The splice+run is serialized under one `threading.Lock` because GEPA's evaluation and the holdout scorer both score with a thread pool but the spliced file is a single shared mutable resource — behavioral scoring is therefore effectively serial, an accepted v1 cost. The explicit `dspy.configure` is load-bearing: `dspy.context` inside the saturation pre-flight does **not** propagate into GEPA's worker threads, so without the global LM the passthrough predictor raises "No LM is loaded" → no trajectories → no proposal.
 
 ### Phase C — Inside the guard: saturation pre-flight, then GEPA
 

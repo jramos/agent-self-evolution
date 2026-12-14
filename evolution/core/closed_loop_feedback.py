@@ -72,7 +72,8 @@ class ClosedLoopFeedbackCache:
     days on macOS, weekly on most Linux servers).
 
     The cache is shared across metric calls within a run, including across
-    DSPy's parallel ``Evaluate`` workers. The threading lock prevents
+    parallel scoring workers (GEPA's ``Evaluate`` and the holdout scorer's
+    ``ParallelExecutor``). The threading lock prevents
     workers from racing each other into ``ConcurrentRunError`` from the
     validator's cross-process flock.
     """

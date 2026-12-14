@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import dspy
 import pytest
 
 from click.testing import CliRunner
@@ -34,9 +35,11 @@ from evolution.skills.evolve_skill import (
     main as evolve_skill_cli,
 )
 from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDatasetBuilder
+from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.deletion_report import build_deletion_report
 from evolution.core.regression_guard import evaluate_regression_guard
 from evolution.skills.knee_point import CandidatePick
+from tests.core.test_holdout_eval import RaiseOnRow, examples as holdout_rows
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -66,57 +69,34 @@ class TestWriteGateDecision:
 
 class TestHoldoutEvaluate:
     """The metric returns dspy.Prediction(score, feedback); _holdout_evaluate
-    must wrap it for dspy.Evaluate's 2-arg metric protocol and unwrap the
-    .score on return."""
+    must unwrap the .score on return."""
 
     def test_unwraps_prediction_score(self):
-        # Stand-in for dspy.Prediction — only .score matters.
         prediction = SimpleNamespace(output="answer")
         examples = [
-            SimpleNamespace(task_input=f"task {i}", expected_behavior="b",
-                            with_inputs=lambda *a, **k: SimpleNamespace(task_input=f"task {i}"))
+            dspy.Example(task_input=f"task {i}", expected_behavior="b").with_inputs("task_input")
             for i in range(3)
         ]
         module = MagicMock()
         module.return_value = prediction
         metric = MagicMock(return_value=SimpleNamespace(score=0.7))
 
-        # Stand in for dspy.Evaluate without spinning up DSPy's machinery —
-        # invoke the metric per example, mirroring real Evaluate's contract.
-        with patch("evolution.skills.evolve_skill.dspy.Evaluate") as evaluate_cls:
-            captured_metric = {}
-
-            class _FakeEval:
-                def __init__(self, *, devset, metric, num_threads,
-                             provide_traceback, max_errors):
-                    captured_metric["fn"] = metric
-                    self.devset = devset
-
-                def __call__(self, mod):
-                    # dspy.Evaluate returns EvaluationResult(score, results).
-                    # score is mean*100; results is list of (example, prediction, score).
-                    scores = []
-                    results = []
-                    for ex in self.devset:
-                        pred = mod(task_input=getattr(ex, "task_input", ""))
-                        s = captured_metric["fn"](ex, pred)
-                        scores.append(s)
-                        results.append((ex, pred, s))
-                    return SimpleNamespace(
-                        score=sum(scores) / len(scores) * 100,
-                        results=results,
-                    )
-
-            evaluate_cls.side_effect = _FakeEval
-
-            avg, per_example = _holdout_evaluate_with_metric(
-                module, examples, metric, lm=MagicMock(),
-            )
+        avg, per_example = _holdout_evaluate_with_metric(
+            module, examples, metric, lm=MagicMock(),
+        )
 
         assert avg == pytest.approx(0.7)
         assert per_example == [0.7, 0.7, 0.7]
         # Metric called once per example; each call passed (example, prediction).
         assert metric.call_count == 3
+
+    def test_unscored_row_raises(self):
+        with pytest.raises(HoldoutIncomplete) as info:
+            _holdout_evaluate_with_metric(
+                RaiseOnRow(1), holdout_rows(3), lambda e, p: 0.5, lm=None,
+            )
+
+        assert list(info.value.failed_indices) == [1]
 
 
 class TestStaticValidationShortCircuitsBeforeHoldout:
@@ -529,7 +509,7 @@ class TestEvaluateBandOnHoldout:
 
         scores_by_idx = {5: (0.80, [0.7, 0.9, 0.8]), 12: (0.65, [0.6, 0.7, 0.65])}
 
-        def fake_eval(module, examples, metric, lm):
+        def fake_eval(module, examples, metric, lm, *, label=None):
             for idx, cand in candidates.items():
                 if cand is module:
                     return scores_by_idx[idx]
@@ -560,6 +540,113 @@ class TestEvaluateBandOnHoldout:
         assert cand5["holdout_score"] == 0.80
         assert cand5["holdout_per_example"] == [0.7, 0.9, 0.8]
 
+    def test_failed_candidate_is_recorded_and_others_scored(self, tmp_path: Path, capsys):
+        roster = [
+            {"idx": 5, "val_score": 0.95, "body_chars": 412},
+            {"idx": 12, "val_score": 0.93, "body_chars": 380},
+        ]
+        knee_pick = self._make_pick(roster)
+        candidates = {
+            5: SimpleNamespace(skill_text="cand-5"),
+            12: SimpleNamespace(skill_text="cand-12"),
+        }
+
+        labels = []
+
+        def fake_eval(module, examples, metric, lm, *, label=None):
+            labels.append(label)
+            if module is candidates[12]:
+                raise HoldoutIncomplete(
+                    n_total=3, failed_indices=[1], exception_types={"RuntimeError": 1},
+                )
+            return (0.80, [0.7, 0.9, 0.8])
+
+        with patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            side_effect=fake_eval,
+        ):
+            path = _evaluate_band_on_holdout(
+                knee_pick=knee_pick,
+                candidates=candidates,
+                holdout_examples=["ex1", "ex2", "ex3"],
+                metric=MagicMock(),
+                lm=MagicMock(),
+                output_dir=tmp_path,
+                seed=42,
+            )
+
+        by_idx = {c["idx"]: c for c in json.loads(path.read_text())["candidates"]}
+        assert labels == ["band[5]", "band[12]"]
+        assert by_idx[5]["holdout_score"] == 0.80
+        assert by_idx[12] == {
+            "idx": 12,
+            "val_score": 0.93,
+            "body_chars": 380,
+            "holdout_score": None,
+            "holdout_per_example": None,
+            "holdout_failure": {
+                "n_failed": 1,
+                "n_total": 3,
+                "failed_indices": [1],
+                "exception_types": {"RuntimeError": 1},
+            },
+        }
+        assert (
+            "⚠ 1 of 2 band candidates had unscored rows; see band_holdout.json"
+            in capsys.readouterr().out
+        )
+
+    def test_no_warning_when_every_candidate_scores(self, tmp_path: Path, capsys):
+        knee_pick = self._make_pick([{"idx": 0, "val_score": 0.9, "body_chars": 10}])
+
+        with patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(0.5, [0.5]),
+        ):
+            _evaluate_band_on_holdout(
+                knee_pick=knee_pick,
+                candidates={0: SimpleNamespace(skill_text="cand-0")},
+                holdout_examples=["ex0"],
+                metric=MagicMock(),
+                lm=MagicMock(),
+                output_dir=tmp_path,
+                seed=42,
+            )
+
+        assert "band candidates had unscored rows" not in capsys.readouterr().out
+
+    def test_subsampled_failure_indices_are_holdout_positions(self, tmp_path: Path):
+        knee_pick = self._make_pick([{"idx": 0, "val_score": 0.9, "body_chars": 10}])
+        holdout = [f"ex{i}" for i in range(150)]
+        expected = []
+
+        def fake_eval(module, examples, metric, lm, *, label=None):
+            assert len(examples) == 100
+            expected.extend(sorted(int(examples[i][2:]) for i in (0, 57, 99)))
+            raise HoldoutIncomplete(
+                n_total=100, failed_indices=[0, 57, 99], exception_types={"RuntimeError": 3},
+            )
+
+        with patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            side_effect=fake_eval,
+        ):
+            path = _evaluate_band_on_holdout(
+                knee_pick=knee_pick,
+                candidates={0: SimpleNamespace(skill_text="cand-0")},
+                holdout_examples=holdout,
+                metric=MagicMock(),
+                lm=MagicMock(),
+                output_dir=tmp_path,
+                seed=42,
+            )
+
+        failure = json.loads(path.read_text())["candidates"][0]["holdout_failure"]
+        assert expected != [0, 57, 99]
+        assert failure["failed_indices"] == expected
+        assert failure["n_total"] == 100
+        assert failure["n_failed"] == 3
+
     def test_subsamples_when_holdout_exceeds_cap(self, tmp_path: Path):
         roster = [{"idx": 0, "val_score": 0.95, "body_chars": 100}]
         knee_pick = self._make_pick(roster)
@@ -567,7 +654,7 @@ class TestEvaluateBandOnHoldout:
         holdout = [f"ex{i}" for i in range(150)]
         seen_examples: list[list] = []
 
-        def fake_eval(module, examples, metric, lm):
+        def fake_eval(module, examples, metric, lm, *, label=None):
             seen_examples.append(list(examples))
             return (0.5, [0.5] * len(examples))
 

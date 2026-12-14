@@ -7,6 +7,7 @@ without depending on the skill pipeline.
 """
 
 import json
+import logging
 import math
 import os
 import subprocess
@@ -18,8 +19,11 @@ from typing import Any, Literal, Optional
 from rich.console import Console
 
 from evolution.core.constraints import ConstraintResult
+from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete
 from evolution.core.lm_timing_callback import COST_LEDGER, CostCeilingExceeded
 from evolution.skills.budget_aware_proposer import ProposerMode
+
+logger = logging.getLogger(__name__)
 
 _console = Console()
 
@@ -323,6 +327,36 @@ def write_cost_ceiling_abort(
     if extra_fields:
         payload.update(extra_fields)
     return write_gate_decision(output_dir, payload)
+
+
+def write_holdout_incomplete_abort(
+    exc: HoldoutIncomplete,
+    *,
+    arm: HoldoutArm,
+    output_dir: Path,
+    run_inputs: dict[str, Any],
+    extra_fields: dict[str, Any] | None = None,
+) -> Path:
+    """Write a ``decision="aborted"`` gate_decision for a holdout arm with unscored rows.
+
+    A mean over a partly-scored arm is not comparable to the other arm, so
+    the run stops without a verdict. ``holdout_failure`` records exception
+    type names only, never messages.
+    """
+    logger.error("Run aborted: holdout_incomplete (%s arm): %s", arm, exc)
+    _console.print(f"\n[bold red]✗ Aborting without a verdict ({arm} arm): {exc}[/bold red]")
+    _console.print("[dim]  Per-row errors are in run.log; fix the cause and re-run.[/dim]")
+    record = {k: v for k, v in exc.as_record().items() if k != "arm"}
+    return write_gate_decision(output_dir, {
+        "schema_version": "5",
+        "decision": "aborted",
+        "reason": "holdout_incomplete",
+        "decision_signal": "synthetic",
+        "holdout_failure": {"arm": arm, **record},
+        "run_inputs": run_inputs,
+        "cost_summary": COST_LEDGER.summary(),
+        **(extra_fields or {}),
+    })
 
 
 def run_benchmark_hook(

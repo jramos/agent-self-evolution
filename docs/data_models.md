@@ -458,6 +458,45 @@ Written when `--max-total-cost-usd` is set and cumulative LM cost exceeds the ce
 
 `decision="aborted"` is a third value alongside `"deploy"` and `"reject"` — calibration scripts that group by decision should add it to the dimension. The schema test (`TestGrowthGateDecisionSchema`) doesn't enforce this variant since it only fires on opt-in `--max-total-cost-usd` and an additive third decision value doesn't break the existing required-field set.
 
+### Holdout-incomplete-abort variant (skill and tool paths)
+
+Written when a holdout arm has rows that could not be scored: the forward pass or the metric raised, or the metric returned a non-finite value (for example, a judge call that raised `AdapterParseError`; a malformed score string still degrades to 0.5 via `_clamp_to_unit`). A mean over a partly-scored arm is not comparable to the other arm, so the run stops without a verdict rather than scoring those rows 0.0.
+
+```json
+{
+  "schema_version": "5",
+  "decision": "aborted",
+  "reason": "holdout_incomplete",
+  "decision_signal": "synthetic",
+  "holdout_failure": {
+    "arm": "evolved",                            // "baseline" | "evolved"
+    "n_failed": 2,
+    "n_total": 10,
+    "failed_indices": [0, 7],                    // positions in the holdout split
+    "exception_types": {"AdapterParseError": 1, "RuntimeError": 1}   // type names only, never messages
+  },
+  "run_inputs": { /* same shape as the deploy/reject variant */ },
+  "cost_summary": { /* same shape as the cost-ceiling-abort variant: spend up to the abort */ },
+  // Present when the abort follows GEPA (evolved arm, or a baseline arm scored after GEPA):
+  "baseline_chars": 4210,
+  "evolved_chars": 4388,
+  "growth_pct": 0.042,                           // (evolved_chars - baseline_chars) / baseline_chars
+  "knee_point": { /* same shape as the deploy/reject variant */ },
+  "dataset": { /* same shape as the deploy/reject variant */ },
+  // Tool-path runs additionally include:
+  "artifact_type": "tool_description",
+  "target_tool": "search_files"
+}
+```
+
+**When each arm fires.** The `baseline` arm fires from the saturation pre-flight, before GEPA starts, or, when `--no-saturation-check` skipped the pre-flight, from the post-GEPA baseline score. A pre-flight abort carries only `run_inputs` and `dataset` (plus the tool-path fields) because no candidate exists yet. It also writes no saturation-ledger row. The `evolved` arm fires from the post-GEPA holdout score and is only reached when the baseline arm scored completely, so a run that cannot reach a verdict spends no judge calls on the evolved arm.
+
+**Files written.** `gate_decision.json` first, then `evolved_FAILED.md` (skill) or `evolved_FAILED.json` (tool) when an evolved candidate exists; a failure to write the candidate file is logged and does not change the decision. Nothing else: no `metrics.json`, `lineage.json`, `dossier.md`, `power_diagnostics.json`, search-telemetry row, PR automation, or `--apply`. The skill CLI exits 0 (`evolve()` returns without raising); the tool path returns `{"decision": "aborted", "reason": "holdout_incomplete"}`. `cost_summary` is `COST_LEDGER.summary()` at the abort, as in the cost-ceiling variant. The abort is also logged at ERROR in `run.log`, next to the per-row warnings that name each failed row and carry its exception message and traceback; those messages never reach `gate_decision.json`.
+
+**Band re-evaluation (skill path).** When knee-point band re-evaluation scores several candidates on the holdout, one candidate with unscored rows does not abort the run. Its entry in `band_holdout.json` carries `"holdout_score": null`, `"holdout_per_example": null` and a `holdout_failure` block (`n_failed`, `n_total`, `failed_indices`, `exception_types`, no `arm`), and the other candidates are scored as usual. When the holdout exceeds 100 rows the band scores a seeded subsample (`holdout_subsample_size`): `n_total` is then the subsample size, while `failed_indices` are mapped back to positions in the full holdout split. The console prints `⚠ N of M band candidates had unscored rows; see band_holdout.json` when any candidate failed.
+
+**Prompt-section runs.** The prompt-section pre-flight does not abort. It scores rows that raised as 0.0 (`on_unscored="score_zero"`) and maps a NaN or infinite metric value to 0.0 instead of propagating it.
+
 ### Growth-quality-gate variant (deploy or reject)
 
 ```json
@@ -615,7 +654,7 @@ What the live baseline contains that the artifact this run wrote does not. On th
 - **Prose** units are paragraphs, each list item, each table row, and blockquotes. A unit is listed when no single candidate unit keeps at least half of its content words, i.e. ASCII words of three or more characters that aren't common function words. A unit with fewer than three content words is matched on normalised text (case and whitespace) instead, as is non-Latin prose, which has no content words. This is a lexical test: a reworded unit can be listed, and a deleted near-duplicate of a surviving unit is not.
 - A comment block (`<!-- … -->` starting a line and closed later) is skipped. A mid-line or never-closed `<!--` is ordinary text. Fences may be indented, e.g. under a list item.
 - **Not recognised:** indented (non-fenced) code blocks, tables without leading pipes, and setext headings over multi-line paragraphs. These are read as prose.
-- The block is present on every growth-quality-gate outcome on both paths, including closed-loop-primary rejects and benchmark failures on the main path. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, the `cl_eval_failed` and `cl_eval_incomplete` aborts, and the cost-ceiling abort.
+- The block is present on every growth-quality-gate outcome on both paths, including closed-loop-primary rejects and benchmark failures on the main path. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, the `cl_eval_failed`, `cl_eval_incomplete` and `holdout_incomplete` aborts, and the cost-ceiling abort.
 - It is `null` if the report could not be built. That failure is logged and never affects the decision.
 - It's an additive key, so `schema_version` stays `"5"`.
 
@@ -740,7 +779,7 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
 | `sentinel_failures` | `int` | Count of reflection-LM proposals rejected for failing sentinel preservation (same meaning as the tool path). |
 | `elapsed_seconds` / `cost` | float / dict | Wall-clock + per-model cost ledger. |
 | `run_inputs` | `dict` | Reproduction inputs. Besides the shared keys (seed, iterations, models, `eval_source: "closed_loop"`) it carries `split` (`"pinned"` when every suite row sets `split`, else `"ratio"`), `holdout_ratio` (the effective ratio, `null` when pinned), `n_train` / `n_holdout`, `fitness_reps`, `gate_reps`, `max_growth`, `saturation_ceiling`, `suite_sha256`, `baseline_sha256` (of the starting text: the override file's contents when given, else the live section), `skills_src_tree_sha256` (`skills_tree_sha256` of the run-wide catalog, `null` without one), `row_skills_src_tree_sha256` (suite-relative path → tree hash of every distinct row-level `skills_src`), `valset` (`"train"` for a pinned suite, whose holdout is reserved for the gate; else `"holdout"`), `agent_tools` and `agent_model`. Written identically on every outcome. |
-| `saturation_preflight` | `dict` | Present on every outcome after the saturation pre-flight ran (absent with `--skip-saturation-check` and on dry runs): `holdout_score` (the baseline's mean per-task pass rate on the holdout at `fitness_reps`, abstained reps excluded per task, a fully abstained task scoring 0.0), `holdout_n`, `thresholds` (the band thresholds used; `no_headroom_synthetic` is the one this path reads, replaced by `--saturation-ceiling` when set), `ceiling`, `reps` / `expected_reps` / `abstained_reps` (agent runs during the pre-flight, and `holdout_n × fitness_reps`) and `valid` (`reps == expected_reps > 0` and `abstained_reps / reps <= 0.05`; a task whose scorer raised is scored 0.0 by `dspy.Evaluate` and shows up only as missing reps). With `--saturation-ceiling`, an invalid pre-flight denies the run (`reason: "invalid_preflight"`). |
+| `saturation_preflight` | `dict` | Present on every outcome after the saturation pre-flight ran (absent with `--skip-saturation-check` and on dry runs): `holdout_score` (the baseline's mean per-task pass rate on the holdout at `fitness_reps`, abstained reps excluded per task, a fully abstained task scoring 0.0), `holdout_n`, `thresholds` (the band thresholds used; `no_headroom_synthetic` is the one this path reads, replaced by `--saturation-ceiling` when set), `ceiling`, `reps` / `expected_reps` / `abstained_reps` (agent runs during the pre-flight, and `holdout_n × fitness_reps`) and `valid` (`reps == expected_reps > 0` and `abstained_reps / reps <= 0.05`; a task whose scorer raised is scored 0.0 under `on_unscored="score_zero"` and shows up only as missing reps). With `--saturation-ceiling`, an invalid pre-flight denies the run (`reason: "invalid_preflight"`). |
 | `routing` | `dict` | Present when the holdout has `skill_select` tasks (main path only — it needs the gate's report). `arms.{baseline,evolved}.{positive,negative}`: `tasks`, `attempted_reps`, `scored_reps`, `abstained_reps`, `abstention_rate`, `passed_reps`, `builtin_calls` (Skill calls without the `cl-candidate:` prefix, `<invalid>` excluded), `per_task` (pass rate, `null` with no scored rep). `deltas.positive` (`metric: "accuracy"`, better when > 0) and `deltas.negative` (`metric: "false_trigger_rate"`, evolved − baseline of 1 − pass rate, better when < 0): `pairs`, `dropped_one_arm`, `dropped_both_arms`, `mean`, `lower_bound`, `upper_bound` — a 90% paired bootstrap over tasks (2000 resamples, seed 42) on tasks both arms scored; `null` with no pair. `validity`: `valid`, `reasons`, `max_abstention_rate` (0.05), `max_unpaired_fraction` (0.10) — invalid when any arm/class abstains above the first, any class loses more than the second of its tasks to unpaired drops, or a class has no paired task (no interval). `bootstrap`: the interval settings. |
 | `pr_created` | `dict` | Shape-stable with the skill/tool path, but the prompt-section path currently emits a `status: "skipped"` block (PR automation for in-place `prompt_builder.py` splices is not wired). |
 

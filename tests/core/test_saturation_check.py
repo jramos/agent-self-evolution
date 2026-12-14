@@ -6,15 +6,20 @@ LM spend. Pattern mirrors tests/core/test_closed_loop_feedback.py.
 
 from __future__ import annotations
 
+import math
+
+import dspy
 import pytest
 from unittest.mock import MagicMock, patch
 
+from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.saturation_check import (
     DEFAULT_THRESHOLDS,
     SaturationReport,
     _classify_band,
     saturation_preflight,
 )
+from tests.core.test_holdout_eval import Echo, RaiseOnRow, examples
 
 
 class TestClassifyBand:
@@ -183,6 +188,57 @@ class TestSaturationPreflightNoClosedLoop:
                 suite_path=tmp_path / "no_sidecar.jsonl",
             )
         assert report.noise is None
+
+
+class TestSaturationPreflightUnscored:
+    def test_default_raises_before_closed_loop(self):
+        cache = MagicMock()
+
+        with pytest.raises(HoldoutIncomplete) as info:
+            saturation_preflight(
+                baseline_module=RaiseOnRow(0),
+                holdout_examples=examples(4),
+                metric=lambda e, p: 0.5,
+                lm=None,
+                closed_loop_cache=cache,
+                baseline_artifact_text="b",
+            )
+
+        assert list(info.value.failed_indices) == [0]
+        cache.force_run.assert_not_called()
+
+    def test_score_zero_matches_evaluate_mean(self):
+        report = saturation_preflight(
+            baseline_module=RaiseOnRow(0),
+            holdout_examples=examples(4),
+            metric=lambda e, p: 0.5,
+            lm=None,
+            baseline_artifact_text="b",
+            on_unscored="score_zero",
+        )
+
+        expected = dspy.Evaluate(
+            devset=examples(4), metric=lambda e, p, *_a, **_k: 0.5,
+            num_threads=4, max_errors=100,
+        )(RaiseOnRow(0))
+        assert report.holdout_per_example == [0.0, 0.5, 0.5, 0.5]
+        assert report.holdout_score == expected.score / 100.0
+        assert report.holdout_score == 0.375
+
+    def test_score_zero_maps_non_finite_to_zero(self):
+        def metric(example, prediction) -> float:
+            return float("nan") if example.q == "1" else 0.5
+
+        report = saturation_preflight(
+            baseline_module=Echo(),
+            holdout_examples=examples(4),
+            metric=metric,
+            lm=None,
+            on_unscored="score_zero",
+        )
+
+        assert report.holdout_per_example == [0.5, 0.0, 0.5, 0.5]
+        assert math.isfinite(report.holdout_score)
 
 
 class TestSaturationPreflightWithClosedLoop:

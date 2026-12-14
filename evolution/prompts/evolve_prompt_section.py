@@ -334,8 +334,8 @@ def _row_catalog_hashes(suite: TaskSuite) -> dict[str, str]:
 def _preflight_block(
     report, ceiling: Optional[float], *, reps: int, abstained: int, expected_reps: int
 ) -> dict:
-    # dspy.Evaluate scores a task whose scorer raised as 0.0 without telling us,
-    # so a task that never finished its reps shows up only as reps < expected.
+    # The pre-flight runs with on_unscored="score_zero", so a task whose scorer
+    # raised counts as 0.0 and shows up here only as reps < expected.
     return {
         "holdout_score": report.holdout_score,
         "holdout_n": report.holdout_n,
@@ -632,8 +632,8 @@ def evolve_prompt_section(
         suite_dir=suite_dir,
     )
 
-    # One lock serializes splice+run across dspy.Evaluate's thread pool — the
-    # spliced prompt_builder.py is a single shared mutable file.
+    # One lock serializes splice+run across GEPA's and the holdout scorer's
+    # thread pools — the spliced prompt_builder.py is a single shared mutable file.
     scorer = make_memoizing_splice_scorer(
         install_fn=install_candidate,
         score_fn=score_task_id,
@@ -703,6 +703,7 @@ def evolve_prompt_section(
                         {**DEFAULT_THRESHOLDS, "no_headroom_synthetic": saturation_ceiling}
                         if saturation_ceiling is not None else None
                     ),
+                    on_unscored="score_zero",
                 )
                 render_saturation_panel(sat_report, console=console)
                 preflight_block = _preflight_block(

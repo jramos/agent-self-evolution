@@ -20,7 +20,7 @@ Reference of the major modules in `evolution/`. Each entry: what it owns, the pu
 5b. Candidate selection from `optimized_module.detailed_results.candidates`: the default `val-best` path deploys GEPA's val-argmax; `--knee-point-strategy smallest` walks the ε-band via `select_knee_point` (skipped on MIPROv2 fallback — no `detailed_results`).
 6. Reassemble evolved frontmatter + body.
 7. Static constraints on evolved artifact — short-circuit reject before holdout if any fail.
-8. `dspy.Evaluate` baseline + evolved against holdout (≈ 2 × |holdout| judge calls).
+8. Fail-closed `score_holdout` baseline + evolved against holdout (≈ 2 × |holdout| judge calls); an unscored row aborts with `holdout_incomplete`.
 9. `paired_bootstrap()` on per-example deltas → `validate_growth_with_quality()` → write `gate_decision.json`.
 10. On deploy: write `evolved_skill.md`, `baseline_skill.md`, `metrics.json`.
 
@@ -159,7 +159,7 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
 **Owns:** the integration seam between `ClosedLoopValidator` and the GEPA loop — runs validator, caches results by candidate text, and renders verdicts as deterministic text blocks for the reflection LM's feedback channel.
 
 **Public surface:**
-- `ClosedLoopFeedbackCache(validator, suite, tool_name, baseline_description, saturation_threshold=0.95, min_iters=3, window_size=8, gate_mode="sampled")` — single instance per `evolve_tool`/`evolve_skill` run. Threading-locked so DSPy's parallel `Evaluate` workers don't race into `ConcurrentRunError` from the validator's cross-process flock. Tmp dir for baseline/evolved manifest JSON lives for the cache's lifetime; OS reclaims at process exit.
+- `ClosedLoopFeedbackCache(validator, suite, tool_name, baseline_description, saturation_threshold=0.95, min_iters=3, window_size=8, gate_mode="sampled")` — single instance per `evolve_tool`/`evolve_skill` run. Threading-locked so parallel scoring workers (GEPA's `Evaluate` and the holdout scorer) don't race into `ConcurrentRunError` from the validator's cross-process flock. Tmp dir for baseline/evolved manifest JSON lives for the cache's lifetime; OS reclaims at process exit.
 - `.record_judge_score(score)` — call from the metric on every invocation; feeds the saturation gate's recent-window history.
 - `.should_run() -> bool` — the gate. `gate_mode="sampled"` (default, opportunistic feedback-only use): fire when `min(recent_window) >= saturation_threshold` OR `iters_since_last_run >= min_iters`. `gate_mode="always"` (selection-affecting trainset use): always open — every novel candidate must score every time.
 - `.get_or_run(candidate_text) -> Optional[ValidationReport]` — cache key is `sha256(candidate + suite.sha256)`. Cache hit returns cached report; miss writes the candidate's description into a tmp JSON manifest and calls `validator.validate()`. Validator failures (`ConcurrentRunError`, `StaleBackupError`, `ChecksumDriftError`) log `WARNING` and return `None` — closed-loop failure must never take the GEPA run down.
@@ -182,7 +182,7 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
 - `SaturationBand: Literal["healthy", "no_headroom", "weak_signal", "uniform_failure"]` — the four-band classification.
 - `DEFAULT_THRESHOLDS: dict[str, float]` — `no_headroom_synthetic=0.99`, `weak_signal_synthetic=0.95`, `no_headroom_closed_loop=0.95`, `uniform_failure_closed_loop=0.15`.
 - `SaturationReport` dataclass — the contract between the helper and the call site. Carries the band, holdout score + per-example list (reused downstream for cache reuse), the closed-loop score + per-example list when present, the band-specific suggestion strings, and the thresholds that produced the band.
-- `saturation_preflight(baseline_module, holdout_examples, metric, lm, closed_loop_cache=None, baseline_artifact_text=None, thresholds=None) -> SaturationReport` — pure function. Scores baseline via `_score_baseline_on_holdout` (a thin wrapper around `dspy.Evaluate` carved out so tests can patch the DSPy boundary), then fires `closed_loop_cache.force_run(baseline_artifact_text)` when the cache is provided. Raises `ValueError` on empty `holdout_examples` before any LM call.
+- `saturation_preflight(*, baseline_module, holdout_examples, metric, lm, closed_loop_cache=None, baseline_artifact_text=None, thresholds=None, suite_path=None, floor_text=None, on_unscored="raise") -> SaturationReport` — pure function. Scores baseline via `_score_baseline_on_holdout` (a thin wrapper around `score_holdout`, carved out so tests can patch the scoring boundary), then fires `closed_loop_cache.force_run(baseline_artifact_text)` when the cache is provided. Raises `ValueError` on empty `holdout_examples` before any LM call, and `HoldoutIncomplete` when a row could not be scored and `on_unscored` is `"raise"` (the default).
 - `render_saturation_panel(report, console=None) -> None` — emits a one-line dim acknowledgement for the `healthy` band, or a Rich `Panel` (yellow border) with band, score lines, and bulleted suggestions for the warn bands.
 - `interactive_confirm(prompt="Continue anyway? [y/N] ") -> bool` — reads stdin; returns `True` only for `{y, yes}` case-insensitive. Catches `KeyboardInterrupt` and `EOFError`, returning `False` (treats as "n", no traceback noise).
 - `is_non_interactive() -> bool` — `not sys.stdin.isatty()`. Call sites use it to decide between prompting and printing the override hint.
@@ -196,7 +196,22 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
 3. **`weak_signal`** if `holdout_score >= 0.95 AND 0.15 < closed_loop_score < 0.95` — judge saturating but closed-loop discriminates; GEPA's small-minibatch acceptance will struggle (per the deviation #8 finding); expect many proposals rejected.
 4. **`healthy`** otherwise — no panel, just a one-line dim log.
 
-**Call-site integration:** both `evolve_skill.py` and `evolve_tool.py` invoke the helper after the dataset is built and `baseline_module`/`metric`/`closed_loop_cache` are constructed but before GEPA setup. The `holdout_per_example` list from the report is stashed and reused at the post-GEPA `_holdout_evaluate_with_metric` site — so the baseline isn't re-scored at run end. Net cost: ~zero (the probe is the holdout eval shifted earlier). See `--no-saturation-check` / `--force-saturation-check` in `interfaces.md`.
+**Call-site integration:** both `evolve_skill.py` and `evolve_tool.py` invoke the helper after the dataset is built and `baseline_module`/`metric`/`closed_loop_cache` are constructed but before GEPA setup. The `holdout_per_example` list from the report is stashed and reused at the post-GEPA `_holdout_evaluate_with_metric` site — so the baseline isn't re-scored at run end. Skill and tool call sites catch `HoldoutIncomplete` from the pre-flight and abort with `holdout_incomplete` before GEPA starts. Net cost: ~zero (the probe is the holdout eval shifted earlier). See `--no-saturation-check` / `--force-saturation-check` in `interfaces.md`.
+
+## evolution/core/holdout_eval.py — fail-closed holdout scorer
+
+**Owns:** scoring a module on a holdout split into one mean plus per-example scores. Drives dspy's `ParallelExecutor` directly rather than `dspy.Evaluate`, so a forward or metric failure is attributable to its row. Imports only stdlib and `dspy`.
+
+**Public surface:**
+
+- `score_holdout(module, examples, metric, lm, *, on_unscored, num_threads=4, label=None) -> tuple[float, list[float]]` — returns `(mean, per_example)` in devset order. The mean uses `dspy.Evaluate`'s two-decimal percentage rounding. `label` names the pass (`"baseline"`, `"evolved"`, `"band[<idx>]"`, `"preflight baseline"`) in each unscored row's log line. Raises `ValueError` on empty `examples` or an unknown `on_unscored`.
+- `on_unscored: "raise" | "score_zero"` — required, no default. A row is unscored when its forward pass or metric raised an `Exception`, or its metric value is not a finite number (NaN, ±inf, `None`, non-numeric) (the recorded type is `NonFiniteScore` for NaN/±inf and the conversion error otherwise). A row the executor returned no result for is unscored as `NotExecuted`. `"raise"` raises `HoldoutIncomplete`; `"score_zero"` scores those rows 0.0.
+- `HoldoutIncomplete` — carries `n_total`, `failed_indices` (a tuple), `exception_types` (a read-only mapping of type name to count) and `n_failed`; the constructor raises `ValueError` unless `failed_indices` is non-empty, sorted, unique and within `range(n_total)` and the type counts sum to its length. `as_record()` returns the dict written under `holdout_failure`, with a list and a plain dict. It never carries exception messages in the record.
+- `OnUnscored` and `HoldoutArm` (`"baseline" | "evolved"`) — type aliases for the policy and the arm named in an abort.
+
+`BaseException` (`CostCeilingExceeded`, `HermesProviderError`, `AgentRateLimited`) is never caught and propagates. Each unscored row is logged at WARNING with its pass label (and the traceback when it raised), which reaches `run.log`.
+
+**Callers:** the skill and tool `_holdout_evaluate_with_metric` helpers and the band re-evaluation pass `"raise"`; the skill and tool saturation pre-flights rely on the `"raise"` default; both abort with `reason: "holdout_incomplete"` (see `data_models.md`). The prompt-section pre-flight passes `"score_zero"`.
 
 ## evolution/core/constraints.py — deploy gate
 
@@ -351,7 +366,7 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
 5b. Candidate selection: the tool path deploys GEPA's val-argmax (`details.best_idx`); the `text_extractor` measures description length, not full rendered-manifest length, so the recorded parsimony telemetry tracks the artifact the user actually evolves.
 6. Reassemble evolved manifest (`ToolManifest.replace_description`).
 7. Static constraints on the evolved description — short-circuit reject before holdout if any fail.
-8. `dspy.Evaluate` baseline + evolved against holdout.
+8. Fail-closed `score_holdout` baseline + evolved against holdout; an unscored row aborts with `holdout_incomplete`.
 9. `paired_bootstrap` → `validate_growth_with_quality` → `write_gate_decision`. Growth + ceiling check is on the description, not the rendered manifest.
 10. On deploy: write `evolved_manifest.json`, `baseline_manifest.json`, `metrics.json`. Optional `--apply` rewrites the source manifest in place (refuses to write into a Claude Code plugin cache); `--patch` emits a unified diff of the manifest to stdout.
 
@@ -405,7 +420,7 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
   - `SaveCallJudge` — LLM-as-judge scoring an individual memory-save's content against `MEMORY_GUIDANCE`'s rules (durable, declarative, fact-focused; not task progress / PR numbers / completed-work logs). Unparseable judge output falls back to a neutral 0.5 (logged so it's distinguishable from a real mediocre score).
   - `judge_save_calls` — the Layer-2 aggregate. Only judges `SAVE_ACTIONS = {add, replace}` (the real Hermes `memory` tool actions that carry a `content` payload; `remove` is not a save), caps judged calls at `MAX_JUDGED_CALLS_PER_TASK = 5` (excess score 0 each), and returns a vacuous 1.0 when there are no save calls or no judge/rubric is configured.
   - `make_prompt_fitness_metric` — the GEPA 5-arg metric. Routes purely behaviorally: a prediction missing `_closed_loop_task_id` is degenerate and scores 0 with a diagnostic; otherwise `closed_loop_scorer(task_id, candidate_text)` runs one closed-loop trial. Appends a `[BUDGET]` feedback line.
-  - `make_memoizing_splice_scorer` — builds `closed_loop_scorer(task_id, candidate_text)` that splices **only when `candidate_text` changes** (consecutive tasks for one candidate reuse the live splice). Serialized under a `threading.Lock` because `dspy.Evaluate` is multi-threaded but `prompt_builder.py` is one shared mutable file — behavioral scoring is therefore effectively serial, an accepted v1 cost of splice-and-restore. Backup/restore is the caller's job (the guard wraps the whole run).
+  - `make_memoizing_splice_scorer` — builds `closed_loop_scorer(task_id, candidate_text)` that splices **only when `candidate_text` changes** (consecutive tasks for one candidate reuse the live splice). Serialized under a `threading.Lock` because holdout scoring is multi-threaded but `prompt_builder.py` is one shared mutable file — behavioral scoring is therefore effectively serial, an accepted v1 cost of splice-and-restore. Backup/restore is the caller's job (the guard wraps the whole run).
 
 ### Claude Code backend (`--target claude`)
 

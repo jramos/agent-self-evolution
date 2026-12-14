@@ -234,7 +234,8 @@ def make_memoizing_splice_scorer(
     runs the task through the agent with whatever candidate is installed.
 
     The splice + run is serialized under ``lock`` (a fresh ``threading.Lock``
-    by default). ``dspy.Evaluate`` scores with a thread pool, but the spliced
+    by default). GEPA's evaluation and the holdout scorer (``score_holdout``)
+    both score with a thread pool, but the spliced
     ``prompt_builder.py`` is one shared mutable file — without serialization a
     second thread could re-splice a different candidate while the first thread's
     ``hermes -z`` subprocess is mid-read. Behavioral scoring is therefore
