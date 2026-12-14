@@ -35,19 +35,51 @@ class TestUnanimityRule:
         assert result["guards"] == [] and result["vetoing"] == []
         assert result["partial_drops"] == []
 
-    def test_candidate_abstention_is_inconclusive(self):
+    def test_candidate_abstention_on_a_guard_is_undecided(self):
         result = _evaluate({"t1": (3, 3)}, {"t1": (0, 2)})
         assert result["vetoing"] == [] and result["guards"] == []
-        assert result["inconclusive"] == ["t1"]
+        assert result["undecided"] == ["t1"]
+        assert result["inconclusive"] == []
 
-    def test_baseline_abstention_is_inconclusive(self):
+    def test_fully_abstained_candidate_on_a_held_guard_is_undecided(self):
+        result = _evaluate({"t1": (3, 3)}, {"t1": (0, 0)})
+        assert result["undecided"] == ["t1"]
+        assert result["vetoing"] == []
+
+    def test_baseline_abstention_leaves_a_veto_undecided(self):
         result = _evaluate({"t1": (2, 2)}, {"t1": (0, 3)})
         assert result["guards"] == [] and result["vetoing"] == []
-        assert result["inconclusive"] == ["t1"]
+        assert result["undecided"] == ["t1"]
 
-    def test_task_missing_from_candidate_is_inconclusive(self):
+    def test_task_missing_from_candidate_is_undecided(self):
         result = _evaluate({"t1": (3, 3)}, {})
-        assert result["inconclusive"] == ["t1"] and result["vetoing"] == []
+        assert result["undecided"] == ["t1"] and result["vetoing"] == []
+        assert result["per_task"]["t1"]["candidate"] == []
+
+    def test_scored_pass_cannot_veto_so_stays_inconclusive(self):
+        result = _evaluate({"t1": (3, 3)}, {"t1": (2, 2)})
+        assert result["inconclusive"] == ["t1"] and result["undecided"] == []
+
+    def test_unguarded_baseline_stays_inconclusive(self):
+        for candidate in ({"t1": (0, 2)}, {}):
+            result = _evaluate({"t1": (2, 3)}, candidate)
+            assert result["inconclusive"] == ["t1"] and result["undecided"] == []
+
+    def test_fully_abstained_baseline_is_undecided(self):
+        result = _evaluate({"t1": (0, 0)}, {"t1": (0, 3)})
+        assert result["undecided"] == ["t1"] and result["inconclusive"] == []
+
+    def test_veto_and_undecided_coexist(self):
+        result = _evaluate(
+            {"t1": (3, 3), "t2": (3, 3)}, {"t1": (0, 3), "t2": (0, 2)},
+        )
+        assert result["vetoing"] == ["t1"] and result["undecided"] == ["t2"]
+
+    def test_key_order(self):
+        assert list(_evaluate({"t1": (3, 3)}, {"t1": (3, 3)})) == [
+            "reps", "guards", "vetoing", "partial_drops", "undecided",
+            "inconclusive", "per_task",
+        ]
 
     def test_single_rep(self):
         assert _evaluate({"t1": (1, 1)}, {"t1": (0, 1)}, reps=1)["vetoing"] == ["t1"]

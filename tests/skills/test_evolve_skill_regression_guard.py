@@ -194,13 +194,14 @@ class TestHealthyBand:
         assert payload["decision"] == "deploy"
         assert payload["regression_guard"]["partial_drops"] == ["t1"]
 
-    def test_abstention_is_inconclusive_and_deploys(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+    def test_undecided_guard_is_recorded(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
         monkeypatch.chdir(tmp_path)
         _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, {"t1": (0, 2), "t2": (3, 3)}))
 
         payload = _latest_gate_decision(tmp_path)
         assert payload["decision"] == "deploy"
-        assert payload["regression_guard"]["inconclusive"] == ["t1"]
+        assert payload["regression_guard"]["undecided"] == ["t1"]
+        assert payload["regression_guard"]["inconclusive"] == []
 
     def test_a_rejected_candidate_spends_nothing_on_guards(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
         monkeypatch.chdir(tmp_path)

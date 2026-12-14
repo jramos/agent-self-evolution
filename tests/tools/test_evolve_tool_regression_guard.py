@@ -164,13 +164,14 @@ class TestHealthyBand:
         assert payload["decision"] == "deploy"
         assert payload["regression_guard"]["partial_drops"] == ["t1"]
 
-    def test_abstention_is_inconclusive_and_deploys(self, temp_manifest, tmp_path, suite_file):
+    def test_undecided_guard_is_recorded(self, temp_manifest, tmp_path, suite_file):
         run_dir = tmp_path / "run"
         _run(temp_manifest, run_dir, _FakeGuardValidator(_HELD, {"t1": (0, 2)}),
              extra=_guarded(suite_file))
         payload = _gate(run_dir)
         assert payload["decision"] == "deploy"
-        assert payload["regression_guard"]["inconclusive"] == ["t1"]
+        assert payload["regression_guard"]["undecided"] == ["t1"]
+        assert payload["regression_guard"]["inconclusive"] == []
 
     def test_no_guards_warns_and_deploys(self, temp_manifest, tmp_path, suite_file, capsys):
         run_dir = tmp_path / "run"

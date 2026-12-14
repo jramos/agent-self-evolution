@@ -289,8 +289,8 @@ class TestGrowthGateDecisionSchema:
         loaded = json.loads(_write_gate_decision(tmp_path, payload).read_text())
         assert loaded["schema_version"] == "5"
         assert set(loaded["regression_guard"]) == {
-            "ran", "reps", "guards", "vetoing", "partial_drops", "inconclusive",
-            "per_task", "suite_sha256", "cost_usd", "artifact",
+            "ran", "reps", "guards", "vetoing", "partial_drops", "undecided",
+            "inconclusive", "per_task", "suite_sha256", "cost_usd", "artifact",
         }
         assert loaded["regression_guard"]["per_task"]["t1"] == {
             "baseline": [3, 3], "candidate": [0, 3],
