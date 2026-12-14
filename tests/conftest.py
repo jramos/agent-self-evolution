@@ -3,11 +3,11 @@
 Many tests construct ``EvolutionConfig()`` and patch ``dspy.LM`` upstream
 to avoid real network calls. With Hermes-aware LM resolution, the
 resolver runs *before* ``dspy.LM`` at every construction site, so a CI
-runner with no ``~/.hermes/config.yaml`` and no provider env vars hits
+runner with no Hermes-home ``config.yaml`` and no provider env vars hits
 ``HermesProviderError`` before the patched ``dspy.LM`` ever sees the
 mock.
 
-This autouse fixture:
+These autouse fixtures:
 
 1. Seeds a fake ``OPENAI_API_KEY`` for the test session so the resolver
    finds *something* and returns a deterministic ``ResolvedLM``.
@@ -15,6 +15,7 @@ This autouse fixture:
    patch ``dspy.LM`` upstream don't accidentally make real
    ``litellm.completion`` calls during preflight (preflight bypasses
    dspy by design).
+3. Blocks live LM calls (see `_block_live_lm_calls`).
 
 Tests that explicitly need the no-credentials path or want to exercise
 preflight clear env vars / patch preflight in their own fixtures.
@@ -26,8 +27,36 @@ out below.
 
 from __future__ import annotations
 
+import threading
+import traceback
+from collections.abc import Iterator
+from pathlib import Path
 
+import litellm
 import pytest
+
+from evolution.core import auth_check
+
+_REAL_PREFLIGHT = auth_check.preflight
+
+_SYNC_LM_APIS = (
+    "completion", "text_completion", "responses", "embedding", "completion_with_retries",
+)
+_ASYNC_LM_APIS = (
+    "acompletion", "atext_completion", "aresponses", "aembedding", "acompletion_with_retries",
+)
+
+_ORIGINAL_LM_APIS = {
+    name: getattr(litellm, name)
+    for name in (*_SYNC_LM_APIS, *_ASYNC_LM_APIS)
+    if hasattr(litellm, name)
+}
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class LiveLMCallBlocked(RuntimeError):
+    """Raised in place of a live litellm network call during tests."""
 
 
 @pytest.fixture(autouse=True)
@@ -65,3 +94,64 @@ def _stub_auth_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
         "evolution.tools.evolve_tool._preflight_lm_credentials",
     ):
         monkeypatch.setattr(module_path, noop, raising=False)
+
+
+def _call_site() -> str:
+    for frame in reversed(traceback.extract_stack()):
+        if frame.filename == __file__:
+            continue
+        try:
+            rel = Path(frame.filename).resolve().relative_to(_REPO_ROOT)
+        except ValueError:
+            continue
+        if rel.parts and rel.parts[0] in ("evolution", "tests"):
+            return f"{rel.as_posix()}:{frame.lineno} in {frame.name}"
+    return "<unknown>"
+
+
+@pytest.fixture(autouse=True)
+def _block_live_lm_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Block every litellm network API and fail the test at teardown if one was called.
+
+    A blocked call raises at once, but product code (CLI runners, dspy's
+    evaluator) may catch and swallow that exception, so the teardown audit is
+    what makes a leak fail instead of silently retrying or spending on the
+    developer's credentials. dspy resolves ``litellm.<fn>`` at call time, so
+    patching the module covers it; ``auth_check.preflight`` binds its defaults
+    at import, so those are replaced too.
+    """
+    attempts: list[str] = []
+    lock = threading.Lock()
+
+    def record(name: str, args: tuple, kwargs: dict) -> LiveLMCallBlocked:
+        model = kwargs.get("model", args[0] if args else None)
+        entry = f"litellm.{name}(model={model!r}) at {_call_site()}"
+        with lock:
+            attempts.append(entry)
+        return LiveLMCallBlocked(f"test attempted a live litellm.{name} call")
+
+    def sync_blocker(name: str):
+        def blocked(*args, **kwargs):
+            raise record(name, args, kwargs)
+        return blocked
+
+    def async_blocker(name: str):
+        async def blocked(*args, **kwargs):
+            raise record(name, args, kwargs)
+        return blocked
+
+    blockers = {name: sync_blocker(name) for name in _SYNC_LM_APIS}
+    blockers.update({name: async_blocker(name) for name in _ASYNC_LM_APIS})
+    for name, blocker in blockers.items():
+        monkeypatch.setattr(litellm, name, blocker, raising=False)
+    assert {"completion_fn", "responses_fn"} <= set(_REAL_PREFLIGHT.__kwdefaults__ or {})
+    monkeypatch.setitem(_REAL_PREFLIGHT.__kwdefaults__, "completion_fn", blockers["completion"])
+    monkeypatch.setitem(_REAL_PREFLIGHT.__kwdefaults__, "responses_fn", blockers["responses"])
+
+    yield attempts
+
+    if attempts:
+        pytest.fail(
+            "live LM call attempted (mock the LM seam instead): " + "; ".join(attempts),
+            pytrace=False,
+        )
