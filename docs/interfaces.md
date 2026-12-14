@@ -32,7 +32,7 @@ The primary user-facing interface.
 | Flag | Default | Notes |
 |---|---|---|
 | `--eval-source {synthetic,golden,sessiondb}` | `synthetic` | Where eval examples come from. |
-| `--dataset-path <dir>` | — | Required for `golden`; optional override for `sessiondb` output dir. |
+| `--dataset-path <dir>` | — | Required for `golden`; optional override for `sessiondb` output dir. A single-file golden dataset accepts `input` / `expected` / `group` aliases and reports errors as `file:line` (format in [data_models.md](data_models.md)); pre-split `train/val/holdout.jsonl` files are loaded as is. |
 | `--skill-source-dir <path>` | — | Repeatable. Adds a `LocalDirSkillSource` ahead of auto-discovered sources. |
 | `--eval-dataset-size <int>` | `EvolutionConfig.eval_dataset_size` (150) | Total examples generated; train/val/holdout splits derived via the configured ratios. The synthetic generator treats this as a soft target — actual count may be lower for small skills. |
 | `--holdout-ratio <float>` | `EvolutionConfig.holdout_ratio` (0.50) | Fraction of the dataset reserved for the holdout split (after train/val are taken). Higher → tighter bootstrap CI, smaller train+val. |
@@ -367,7 +367,7 @@ Per-run directory: `output/<skill_name>/<YYYYMMDD_HHMMSS>/`. Contents vary by ou
 | `gate_decision.json` | always (deploy + reject paths) | Structured decision payload. See [data_models.md](data_models.md). |
 | `evolved_skill.md` | deploy only | Full reassembled SKILL.md with new body + original frontmatter. |
 | `baseline_skill.md` | deploy only | Baseline SKILL.md verbatim (for diffing). |
-| `metrics.json` | deploy only | Top-level run metrics (skill name, scores, sizes, timing). |
+| `metrics.json` | deploy only | Top-level run metrics (skill name, scores, sizes, timing, and `baseline_sha256` / `evolved_sha256` of the sibling artifact files; skill and tool). |
 | `evolved_FAILED.md` | reject only | The proposed body that failed; saved for post-hoc inspection. |
 | `gepa_failure.log` | only on GEPA→MIPROv2 fallback | Path is `output/<skill>/gepa_failure.log` (not per-timestamp). Contains GEPA exception + traceback. |
 

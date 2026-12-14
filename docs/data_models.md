@@ -20,7 +20,7 @@ class EvolutionConfig:
     judge_model: str = "openai/gpt-4.1"
 
     # Static constraints
-    max_skill_size: int = 15_000            # absolute deployment-cost backstop
+    max_skill_size: int = 15_000            # default size cap for a skill; a baseline over the cap raises the limit to its own length
     max_tool_desc_size: int = 500
     max_param_desc_size: int = 200
 
@@ -70,6 +70,8 @@ class EvalExample:
 `source` is consumed by `_dataset_payload()` to bucket per-source counts in `gate_decision.json`. Empty/None source is bucketed as `"unknown"`.
 
 `split_group` keeps related rows on one side of the train/val/holdout boundary. The session miners set it to `{source}:session:{id}` (or `{source}:prompt:{sha256 of the stored task_input}` when a message has no session id), so turns of one conversation never train on one side and score on the other. `split_examples` gathers rows by key, shuffles the groups with the seed, and assigns each whole group by cumulative row count; an ungrouped row is its own group, so synthetic and golden datasets split exactly as before. The key is written to JSONL only when set; older files without it load as ungrouped, though an older checkout re-saving a newer file drops it. Because the key is per session, the same prompt typed in two sessions or mined from two sources would get two keys; both miners therefore keep one copy per `prompt_dedup_key` (the stored 2000-character prefix, whitespace collapsed, casefolded) before the split. The skill miner keeps the first copy carrying an assistant response, the tool miner the first copy in walk order, and the tool miner drops a prompt mined with more than one manifest tool entirely.
+
+**Golden row format.** `GoldenDatasetLoader` reads one JSON object per line. Rows use the native keys (`task_input`, `expected_behavior`, `difficulty`, `category`, `source`, `split_group`) or the aliases `input`, `expected` and `group`; when both spellings are present the native key wins. A list of strings is accepted for `expected` only (not `expected_behavior`) and is joined with newlines. `input`/`task_input` and `expected`/`expected_behavior` must be non-blank strings, and an empty `expected` list is an error, as is a list containing a non-string. `difficulty` must be `easy`, `medium` or `hard`; `category`, `source` and `split_group`/`group` must be strings when present (a null `split_group` falls back to `group`). `source` is not defaulted by the loader: a row without it keeps the `EvalExample` default. Blank lines are skipped but still count toward line numbers. Any malformed row raises `GoldenCaseError`, whose message is `<file>:<line>: <reason>` (invalid JSON and bytes that are not valid UTF-8 included). This validation and the aliases apply to the single-file golden path only; a directory with pre-split `train/val/holdout.jsonl` files is loaded as is.
 
 `category` defaults to `"general"` on skill datasets. Tool-selection datasets produced by `SyntheticDatasetBuilder.generate_tool_selection` populate it with one of `"target_correct"` (target is the correct tool), `"confusable_neighbor"` (a known-confusable neighbor is the correct tool — surfaces cross-tool regressions), or `"regression_detection"` (an unrelated tool is correct — guards against the evolved description "stealing" selections). Bucketed per-category counts are recorded in `gate_decision.json.dataset.categories` on tool-path runs.
 
@@ -899,9 +901,13 @@ Written to `output/<skill>/<timestamp>/metrics.json` only on deploy. Top-level s
   "val_examples": 4,
   "holdout_examples": 6,
   "elapsed_seconds": 80.44,
-  "constraints_passed": true
+  "constraints_passed": true,
+  "baseline_sha256": "<64 hex chars>",
+  "evolved_sha256": "<64 hex chars>"
 }
 ```
+
+`baseline_sha256` and `evolved_sha256` are the SHA-256 of the bytes of the sibling artifact files (`baseline_skill.md` / `evolved_skill.md` for a skill, `baseline_manifest.json` / `evolved_manifest.json` for a tool). The artifacts are written as utf-8 bytes with no newline translation on any platform (skill text is read with universal newlines, so it has LF line endings; the file need not end in a newline), so `sha256sum` of each file equals the recorded value; the hash covers the text actually shipped, which on a floor deploy is the floor text.
 
 Note: `gate_decision.json` is the source of truth for the deploy decision and contains far richer detail — `metrics.json` is a convenience summary for scanning runs.
 
