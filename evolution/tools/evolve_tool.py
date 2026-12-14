@@ -38,6 +38,7 @@ from evolution.core.cost_advisor import (
     find_cheaper_alternative as _find_cheaper_alternative,
     render_suggestion_panel as _render_cost_suggestion_panel,
 )
+from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import (
     HermesProviderError,
     instantiate_lm,
@@ -128,6 +129,7 @@ logging.basicConfig(
     datefmt="%Y/%m/%d %H:%M:%S",
 )
 
+logger = logging.getLogger(__name__)
 console = Console()
 
 
@@ -639,7 +641,7 @@ def evolve(
                     else:
                         cause = (
                             "No Hermes sessions were mined from "
-                            f"{escape(str(HermesSessionImporter.STATE_DB))}."
+                            f"{escape(str(HermesSessionImporter.state_db()))}."
                         )
                     console.print(
                         f"[red]✗ Session mining produced 0 usable examples. {cause} "
@@ -1664,6 +1666,9 @@ def evolve(
                 )
 
             return metrics
+        except (HermesHomeError, HermesProviderError) as exc:
+            logger.error("Run stopped: %s", exc)
+            raise
         except CostCeilingExceeded as exc:
             # Abort may fire before `run_inputs` is built in the deploy path;
             # fall back to a minimal equivalent so gate_decision.json is still useful.
@@ -2139,7 +2144,11 @@ def main(
     except HermesProviderError as exc:
         # Render a clean error panel instead of dumping a Python traceback —
         # auth failures contain actionable per-provider recovery commands.
-        console.print(Panel(str(exc), title="[bold]Authentication[/bold]", border_style="red"))
+        title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+        console.print(Panel(escape(str(exc)), title=f"[bold]{title}[/bold]", border_style="red"))
+        sys.exit(2)
+    except HermesHomeError as exc:
+        console.print(Panel(escape(str(exc)), title="[bold]Hermes home[/bold]", border_style="red"))
         sys.exit(2)
 
 

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from evolution.core import hermes_home
+from evolution.core.external_importers import HermesSessionImporter
 from evolution.core.hermes_home import get_hermes_home
 
 pwd = pytest.importorskip("pwd")
@@ -21,6 +22,8 @@ class TestHermesPathsUnderDecoy:
 
     def test_every_hermes_path_resolves_under_the_decoy(self):
         assert get_hermes_home() == Path.home() / ".hermes"
+        assert HermesSessionImporter.state_db() == Path.home() / ".hermes" / "state.db"
+        assert HermesSessionImporter.session_dir() == Path.home() / ".hermes" / "sessions"
 
     def test_root_isolation_fixture_is_defined_once(self):
         tests_root = Path(__file__).parent
@@ -32,3 +35,23 @@ class TestHermesPathsUnderDecoy:
         assert hermes_home._resolution_logged is False
         assert hermes_home._last_resolution is None
         assert hermes_home._blank_env_warned is False
+
+
+HOME_BASED_HERMES_READS = {
+    "evolution/core/hermes_home.py": "the platform default",
+    "evolution/core/skill_sources.py": "`~/.hermes/hermes-agent` is a checkout, not the Hermes home",
+    "evolution/validation/hermes_runner.py": "config-source default; moves in the next commit",
+}
+
+
+def test_no_new_home_based_hermes_reads():
+    """A Hermes path built from the user's home bypasses profile and
+    ``HERMES_HOME`` resolution; new code should call ``get_hermes_home``."""
+    repo = Path(__file__).resolve().parent.parent
+    found = {}
+    for path in sorted((repo / "evolution").rglob("*.py")):
+        rel = path.relative_to(repo).as_posix()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if ("Path.home()" in line or 'expanduser("~' in line) and ".hermes" in line:
+                found[rel] = HOME_BASED_HERMES_READS.get(rel, "unexpected")
+    assert found == HOME_BASED_HERMES_READS

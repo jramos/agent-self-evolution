@@ -160,6 +160,8 @@ class TestTopLevelCatch:
             assert result.exit_code == 2
             # The actionable command must reach the user.
             assert "hermes auth add anthropic" in result.output
+            assert "Authentication" in result.output
+            assert "Hermes home" not in result.output
             # And no Python traceback should appear.
             assert "Traceback" not in result.output
 

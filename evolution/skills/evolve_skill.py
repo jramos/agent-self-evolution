@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     # Type-only import; the validation stack is lazy-imported inside the
     # functions that use it to keep it off the cold path.
     from evolution.validation.task import TaskSuite
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -39,6 +40,7 @@ from evolution.core.cost_advisor import (
     find_cheaper_alternative as _find_cheaper_alternative,
     render_suggestion_panel as _render_cost_suggestion_panel,
 )
+from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import (
     HermesProviderError,
     instantiate_lm,
@@ -2275,6 +2277,9 @@ def evolve(
             else:
                 console.print(f"\n[yellow]⚠ Evolution did not improve skill (change: {improvement:+.3f})[/yellow]")
                 console.print("  Try: more iterations, better eval dataset, or different optimizer model")
+        except (HermesHomeError, HermesProviderError) as exc:
+            logger.error("Run stopped: %s", exc)
+            raise
         except CostCeilingExceeded as exc:
             write_cost_ceiling_abort(
                 exc,
@@ -2897,7 +2902,11 @@ def main(skill, iterations, eval_source, dataset_path, output_dir, optimizer_mod
         # Render a clean error panel instead of dumping a Python traceback
         # — this is the failure mode for stale Hermes credentials and the
         # message contains actionable per-provider recovery commands.
-        console.print(Panel(str(exc), title="[bold]Authentication[/bold]", border_style="red"))
+        title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+        console.print(Panel(escape(str(exc)), title=f"[bold]{title}[/bold]", border_style="red"))
+        sys.exit(2)
+    except HermesHomeError as exc:
+        console.print(Panel(escape(str(exc)), title="[bold]Hermes home[/bold]", border_style="red"))
         sys.exit(2)
 
 

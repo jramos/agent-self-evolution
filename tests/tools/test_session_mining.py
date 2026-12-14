@@ -98,13 +98,13 @@ class TestToolMinerStateDbBoundary:
         self, kind, manifest, tmp_path, monkeypatch, caplog
     ):
         monkeypatch.setattr(external_importers, "_STATE_DB_BUSY_TIMEOUT_S", 0.05)
-        write_legacy_session(HermesSessionImporter.SESSION_DIR, "legacy-should-not-be-read")
+        write_legacy_session(HermesSessionImporter.session_dir(), "legacy-should-not-be-read")
         with state_db_of_kind(kind, tmp_path) as db, caplog.at_level(logging.WARNING):
             monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
             candidates, drops = call_with_deadline(
                 5, lambda: HermesToolImporter.extract_candidates(manifest)
             )
-            expected = expected_unusable_warning(kind, db, HermesSessionImporter.SESSION_DIR)
+            expected = expected_unusable_warning(kind, db, HermesSessionImporter.session_dir())
         assert candidates == []
         assert all(v == 0 for v in drops.values())
         assert importer_warnings(caplog) == [expected]
