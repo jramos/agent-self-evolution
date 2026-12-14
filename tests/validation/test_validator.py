@@ -885,3 +885,45 @@ class TestAbstentionVerdict:
         ), patch("evolution.validation.validator.decide", wraps=decide) as spy:
             validator.validate(inputs)
         assert spy.call_args.kwargs["per_task_tolerance"] == {"t1": 0.25}
+
+
+class TestClosedLoopValidatorCostAbort:
+    def test_target_restored_when_runner_raises_cost_ceiling(self, tmp_path):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+
+        target = tmp_path / "tool.py"
+        original = b"# original\n"
+        target.write_bytes(original)
+        baseline = tmp_path / "baseline.py"
+        baseline.write_text("# baseline\n")
+        evolved = tmp_path / "evolved.py"
+        evolved.write_text("# evolved\n")
+        suite = _write_suite(tmp_path, [
+            {"task_id": "t1", "user_message": "do", "expected_tools": ["patch"]},
+        ])
+
+        class _AbortingRunner:
+            def __init__(self):
+                self.calls = 0
+                self.installed: list[bytes] = []
+
+            def run(self, ctx):
+                self.calls += 1
+                self.installed.append(target.read_bytes())
+                if self.calls == 2:
+                    raise CostCeilingExceeded(1.0, 0.5)
+                return AgentRunResult(
+                    tool_calls_seq=[], final_text_tail="ok",
+                    duration_seconds=0.1, model_name="test-model",
+                )
+
+        runner = _AbortingRunner()
+        validator = ClosedLoopValidator(_StubInstaller(target), runner)
+        with pytest.raises(CostCeilingExceeded):
+            validator.validate(ValidationInputs(
+                tool_name="patch", suite=suite,
+                baseline_artifact=baseline, evolved_artifact=evolved,
+            ))
+        assert runner.installed == [b"# baseline\n", b"# evolved\n"]
+        assert target.read_bytes() == original
+        assert not list(tmp_path.glob("*.cl_backup*"))
