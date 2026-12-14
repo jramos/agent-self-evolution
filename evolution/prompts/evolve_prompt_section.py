@@ -1345,7 +1345,7 @@ def _agent_tools_option(ctx, param, value: Optional[str]) -> Optional[list[str]]
 @click.option("--task-timeout-seconds", default=None,
               type=click.IntRange(min=1),
               help="Per-agent-run timeout. Default: 120s (hermes) / 300s (claude).")
-@click.option("--max-cost-usd", "max_total_cost_usd", default=150.0, type=float,
+@click.option("--max-cost-usd", "--max-total-cost-usd", "max_total_cost_usd", default=150.0, type=float,
               help="Abort if cumulative spend exceeds this (default $150).")
 @click.option("--allow-unpriced-models", is_flag=True, default=False,
               help="Run models litellm cannot price even under a cost ceiling; their calls "

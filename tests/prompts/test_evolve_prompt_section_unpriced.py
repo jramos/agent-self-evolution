@@ -97,3 +97,14 @@ def test_mid_run_unpriced_abort_is_labeled_unpriced(tmp_path):
     assert result == {"decision": "aborted", "reason": "unpriced_model"}
     assert gate["reason"] == "unpriced_model"
     assert gate["unpriced_model"] == "qwen3-8b"
+
+
+def test_max_total_cost_usd_alias_arms_the_ceiling(tmp_path):
+    resolved = ResolvedLM(model="openai/qwen3-8b",
+                          lm_kwargs={"api_base": "https://gw.example.com/v1"},
+                          source="hermes-config:custom")
+    res, agent = _invoke(tmp_path, resolved, "--max-total-cost-usd", "5")
+    assert res.exit_code == 2, res.output
+    assert "$5.0000 cost ceiling" in res.output
+    assert "--allow-unpriced-models" in res.output
+    agent.assert_not_called()

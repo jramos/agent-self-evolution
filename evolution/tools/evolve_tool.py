@@ -1959,6 +1959,8 @@ def evolve(
                    "for deterministic run-dir capture.")
 @click.option(
     "--max-total-cost-usd",
+    "--max-cost-usd",
+    "max_total_cost_usd",
     default=None,
     type=click.FloatRange(min=0.0),
     help="Safety net, best-effort: abort the run cleanly when cumulative LM "

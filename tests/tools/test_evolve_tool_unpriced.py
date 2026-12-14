@@ -54,6 +54,13 @@ def test_unpriced_remote_model_refused_before_spend(tmp_path):
     assert not (tmp_path / "run" / "gate_decision.json").exists()
 
 
+def test_max_cost_usd_alias_arms_the_ceiling(tmp_path):
+    res, builder = _invoke(tmp_path, "--max-cost-usd", "5")
+    assert res.exit_code == 2, res.output
+    assert "--allow-unpriced-models" in res.output
+    builder.assert_not_called()
+
+
 def test_opt_out_proceeds(tmp_path):
     res, _ = _invoke(tmp_path, "--max-total-cost-usd", "5", "--allow-unpriced-models")
     assert isinstance(res.exception, _Reached), res.output

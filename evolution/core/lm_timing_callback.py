@@ -58,9 +58,9 @@ _HEARTBEAT_TIERS: tuple[tuple[int, int], ...] = (
 
 
 class CostCeilingExceeded(BaseException):
-    """Cumulative LM cost exceeded ``--max-total-cost-usd``, or (with
-    ``reason="unpriced_model"``) the armed ceiling met a remote model it
-    cannot price.
+    """Cumulative LM cost exceeded the ceiling set by ``--max-total-cost-usd``
+    / ``--max-cost-usd``, or (with ``reason="unpriced_model"``) the armed
+    ceiling met a remote model it cannot price.
 
     Inherits from ``BaseException`` so routine ``except Exception:`` in
     litellm callbacks, DSPy callbacks, and ``dspy.Evaluate``'s per-call
