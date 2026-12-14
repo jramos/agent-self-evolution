@@ -159,7 +159,8 @@ class ClosedLoopValidator:
             baseline, evolved, per_task_tolerance=per_task_tol,
         )
         decision, reasons = decide(
-            baseline, evolved, delta, aggregate_tolerance=aggregate_tol,
+            baseline, evolved, delta,
+            aggregate_tolerance=aggregate_tol, per_task_tolerance=per_task_tol,
         )
         if per_task_tol or aggregate_tol:
             # How many movements the noise floor neutralized vs the strict gate
