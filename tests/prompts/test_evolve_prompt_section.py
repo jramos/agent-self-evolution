@@ -544,6 +544,125 @@ def test_rate_limited_agent_aborts_the_run(tmp_path, monkeypatch):
     assert gate["reason"] == "agent_rate_limited"
 
 
+class TestSelectionSets:
+    def test_duplicate_train_ids_raise(self):
+        from evolution.prompts.evolve_prompt_section import _check_selection_sets
+        with pytest.raises(ValueError, match="repeats task id"):
+            _check_selection_sets(["a", "a"], ["a", "a"], ["b"])
+
+    def test_valset_must_equal_train(self):
+        from evolution.prompts.evolve_prompt_section import _check_selection_sets
+        with pytest.raises(ValueError, match="exactly the train split"):
+            _check_selection_sets(["a", "b"], ["b"], ["c"])
+
+    def test_train_holdout_overlap_raises(self):
+        from evolution.prompts.evolve_prompt_section import _check_selection_sets
+        with pytest.raises(ValueError, match="share task id"):
+            _check_selection_sets(["a", "b"], ["a", "b"], ["b", "c"])
+
+    def test_disjoint_sets_pass(self):
+        from evolution.prompts.evolve_prompt_section import _check_selection_sets
+        assert _check_selection_sets(["a", "b"], ["a", "b"], ["c"]) is None
+
+
+class _Stop(Exception):
+    pass
+
+
+class TestRatioSuiteSelection:
+    def _call(self, tmp_path, monkeypatch, **kwargs):
+        import evolution.prompts.evolve_prompt_section as eps
+        from evolution.prompts.backend import PromptBackend
+        from evolution.validation.artifact_installer import ClaudeAppendPromptInstaller
+
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        def fake_build_backend(target, **kw):
+            return PromptBackend(
+                source=MagicMock(),
+                installer=ClaudeAppendPromptInstaller(workdir=workdir, baseline_text="seed"),
+                runner=MagicMock(supports_skill_routing=True),
+                baseline_text="seed",
+                deploy_target=tmp_path / "CLAUDE.md",
+            )
+
+        monkeypatch.setattr(eps, "build_backend", fake_build_backend)
+        suite = tmp_path / "s.jsonl"
+        suite.write_text("".join(
+            json.dumps({"task_id": f"t{i}", "expected_tools": ["Read"], "user_message": f"m{i}"}) + "\n"
+            for i in range(5)))
+        model = "openai/gpt-4o-mini"
+        return eps.evolve_prompt_section(
+            "S", None, suite, target="claude", claude_md=tmp_path / "CLAUDE.md",
+            skip_saturation_check=True, output_dir=tmp_path / "out",
+            optimizer_model=model, reflection_model=model, eval_model=model, **kwargs)
+
+    def test_ratio_suite_selects_on_train(self, tmp_path, monkeypatch):
+        import evolution.prompts.evolve_prompt_section as eps
+        from evolution.validation.task import TaskSuite, split_train_holdout
+
+        seen = {}
+
+        class _GEPA:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, student, *, trainset, valset):
+                seen["val"] = [e.closed_loop_task_id for e in valset]
+                seen["train"] = [e.closed_loop_task_id for e in trainset]
+                raise _Stop
+
+        monkeypatch.setattr(eps.dspy, "GEPA", _GEPA)
+        with pytest.raises(_Stop):
+            self._call(tmp_path, monkeypatch)
+        tasks = TaskSuite.from_jsonl(tmp_path / "s.jsonl").tasks
+        train, holdout = split_train_holdout(tasks, holdout_ratio=0.5, seed=42)
+        assert seen["val"] == seen["train"] == [t.task_id for t in train]
+        assert set(seen["val"]).isdisjoint({t.task_id for t in holdout})
+
+    def test_bad_valset_is_rejected_before_gepa(self, tmp_path, monkeypatch):
+        import evolution.prompts.evolve_prompt_section as eps
+
+        real = eps._behavioral_examples
+        calls = []
+        reached = []
+
+        def short_second_call(tasks):
+            calls.append(tasks)
+            out = real(tasks)
+            return out[:-1] if len(calls) == 2 else out
+
+        class _GEPA:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, student, *, trainset, valset):
+                reached.append(True)
+                raise _Stop
+
+        monkeypatch.setattr(eps, "_behavioral_examples", short_second_call)
+        monkeypatch.setattr(eps.dspy, "GEPA", _GEPA)
+        with pytest.raises(ValueError, match="valset must be exactly the train split"):
+            self._call(tmp_path, monkeypatch)
+        assert not reached
+
+    def test_gepa_budget_counts_the_train_split_twice(self, tmp_path, monkeypatch):
+        cap = {}
+
+        def fake(**kw):
+            cap.update(kw)
+            raise _Stop
+
+        monkeypatch.setattr("gepa.optimize", fake)
+        with pytest.raises(_Stop):
+            self._call(tmp_path, monkeypatch, iterations=3)
+        n_train = len(cap["trainset"])
+        assert cap["max_metric_calls"] == 3 * (n_train + n_train)
+        assert [e.closed_loop_task_id for e in cap["valset"]] == [
+            e.closed_loop_task_id for e in cap["trainset"]]
+
+
 def test_score_counts_accumulate(tmp_path):
     from unittest.mock import MagicMock
 
