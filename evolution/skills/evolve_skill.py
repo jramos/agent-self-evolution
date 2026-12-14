@@ -1715,7 +1715,7 @@ def evolve(
                     "\n[bold]Evaluating evolved skill body on closed-loop suite[/bold] "
                     "(weak_signal band → CL-primary gate)"
                 )
-                cl_eval_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                cl_eval_cost_before = COST_LEDGER.summary()["total_cost_usd"]
                 # Probe before force_run, which fills the cache on a miss; the
                 # provenance label below records which earlier draw a hit reused.
                 evolved_cl_was_cached = closed_loop_cache.is_cached(evolved_body)
@@ -1725,7 +1725,7 @@ def evolve(
                     # the cache's writer installs it as the whole SKILL.md.
                     evolved_cl_report = closed_loop_cache.force_run(evolved_body)
                 except Exception as exc:  # ValidatorError or downstream
-                    cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
+                    cl_eval_cost_usd = COST_LEDGER.summary()["total_cost_usd"] - cl_eval_cost_before
                     console.print(
                         f"[red]✗ Evolved closed-loop eval failed: {exc}[/red] — writing aborted decision"
                     )
@@ -1752,7 +1752,7 @@ def evolve(
                         "run_inputs": run_inputs,
                     })
                     return
-                cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
+                cl_eval_cost_usd = COST_LEDGER.summary()["total_cost_usd"] - cl_eval_cost_before
 
                 gate_baseline_cl_per_example, evolved_cl_per_example = _paired_cl_vectors(
                     evolved_cl_report
@@ -2002,7 +2002,7 @@ def evolve(
                 if growth_pass:
                     import tempfile
 
-                    guard_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                    guard_cost_before = COST_LEDGER.summary()["total_cost_usd"]
                     guarded_artifact = "compiled_floor" if floor_deployed else "evolved"
                     try:
                         with tempfile.TemporaryDirectory(prefix="cl_guard_workdir_") as guard_workdir:
@@ -2041,7 +2041,7 @@ def evolve(
                                 "ran": False,
                                 "reps": regression_guard_reps,
                                 "artifact": guarded_artifact,
-                                "cost_usd": COST_LEDGER.summary().get("total_usd", 0.0)
+                                "cost_usd": COST_LEDGER.summary()["total_cost_usd"]
                                 - guard_cost_before,
                             },
                             "baseline_chars": baseline_chars,
@@ -2054,7 +2054,7 @@ def evolve(
                         return
                     regression_guard_block["artifact"] = guarded_artifact
                     regression_guard_block["cost_usd"] = (
-                        COST_LEDGER.summary().get("total_usd", 0.0) - guard_cost_before
+                        COST_LEDGER.summary()["total_cost_usd"] - guard_cost_before
                     )
                     vetoing = regression_guard_block["vetoing"]
                     guards = regression_guard_block["guards"]

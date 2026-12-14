@@ -27,6 +27,7 @@ import pytest
 from evolution.core import saturation_check
 from evolution.core.dataset_builder import EvalExample
 from evolution.core.holdout_eval import HoldoutRows
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.core.saturation_check import SaturationReport
 from evolution.tools.evolve_tool import evolve
 from evolution.validation.report import (
@@ -1122,3 +1123,44 @@ def test_summary_panel_uses_synthetic_delta_when_not_cl_primary(
     )
     assert "CL gained" not in out
     assert "CL gain" not in out
+
+
+class TestClEvalCostIncludesAgentSpend:
+    def test_cl_eval_cost_includes_agent_spend(self, temp_manifest: Path, tmp_path: Path):
+        fake_cache = MagicMock()
+
+        def _force_run(_description):
+            COST_LEDGER.record_agent_cost(0.40)
+            return _fake_validation_report(
+                baseline_pass=[True, True, True, True, True, False, False],
+                evolved_pass=[True] * 7,
+            )
+
+        fake_cache.force_run.side_effect = _force_run
+        run_dir = tmp_path / "run"
+        with _patch_stack(
+            sat_report=_weak_signal_report(), fake_cache=fake_cache,
+            evolved_description=_LOW_GROWTH_EVOLVED,
+        ):
+            _run_evolve(manifest_path=temp_manifest, output_dir=run_dir)
+
+        payload = json.loads((run_dir / "gate_decision.json").read_text())
+        assert payload["evolved_cl_eval_cost_usd"] == pytest.approx(0.40)
+
+    def test_failed_cl_eval_cost_includes_agent_spend(
+        self, temp_manifest: Path, tmp_path: Path,
+    ):
+        fake_cache = MagicMock()
+
+        def _force_run(_description):
+            COST_LEDGER.record_agent_cost(0.40)
+            raise RuntimeError("validator crashed")
+
+        fake_cache.force_run.side_effect = _force_run
+        run_dir = tmp_path / "run"
+        with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache):
+            _run_evolve(manifest_path=temp_manifest, output_dir=run_dir)
+
+        payload = json.loads((run_dir / "gate_decision.json").read_text())
+        assert payload["reason"] == "cl_eval_failed"
+        assert payload["evolved_cl_eval_cost_usd"] == pytest.approx(0.40)

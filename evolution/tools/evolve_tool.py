@@ -1203,14 +1203,14 @@ def evolve(
                     "\n[bold]Evaluating evolved description on closed-loop suite[/bold] "
                     "(weak_signal band → CL-primary gate)"
                 )
-                cl_eval_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                cl_eval_cost_before = COST_LEDGER.summary()["total_cost_usd"]
                 # Probe BEFORE force_run: a cache hit means the verdict reuses
                 # the search-phase draw that selected this winner (winner's curse).
                 evolved_cl_was_cached = closed_loop_cache.is_cached(evolved_description)
                 try:
                     evolved_cl_report = closed_loop_cache.force_run(evolved_description)
                 except Exception as exc:  # ValidatorError or downstream
-                    cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
+                    cl_eval_cost_usd = COST_LEDGER.summary()["total_cost_usd"] - cl_eval_cost_before
                     console.print(
                         f"[red]✗ Evolved closed-loop eval failed: {exc}[/red] — writing aborted decision"
                     )
@@ -1239,7 +1239,7 @@ def evolve(
                         **tool_payload_fields,
                     })
                     return {"decision": "aborted", "reason": "cl_eval_failed"}
-                cl_eval_cost_usd = COST_LEDGER.summary().get("total_usd", 0.0) - cl_eval_cost_before
+                cl_eval_cost_usd = COST_LEDGER.summary()["total_cost_usd"] - cl_eval_cost_before
 
                 # Any abstained rep leaves a task incomplete, even when its
                 # scored reps passed: a runner flake is not a quality verdict,
@@ -1377,7 +1377,7 @@ def evolve(
             if regression_guard:
                 regression_guard_block = {"ran": False, "reps": regression_guard_reps}
                 if growth_pass:
-                    guard_cost_before = COST_LEDGER.summary().get("total_usd", 0.0)
+                    guard_cost_before = COST_LEDGER.summary()["total_cost_usd"]
                     try:
                         guard_validator = _build_closed_loop_validator_tool(
                             tool_name=tool_name,
@@ -1415,7 +1415,7 @@ def evolve(
                                 "ran": False,
                                 "reps": regression_guard_reps,
                                 "artifact": "evolved",
-                                "cost_usd": COST_LEDGER.summary().get("total_usd", 0.0)
+                                "cost_usd": COST_LEDGER.summary()["total_cost_usd"]
                                 - guard_cost_before,
                             },
                             "baseline_chars": baseline_chars,
@@ -1429,7 +1429,7 @@ def evolve(
                         return {"decision": "aborted", "reason": "regression_guard_failed"}
                     regression_guard_block["artifact"] = "evolved"
                     regression_guard_block["cost_usd"] = (
-                        COST_LEDGER.summary().get("total_usd", 0.0) - guard_cost_before
+                        COST_LEDGER.summary()["total_cost_usd"] - guard_cost_before
                     )
                     vetoing = regression_guard_block["vetoing"]
                     guards = regression_guard_block["guards"]

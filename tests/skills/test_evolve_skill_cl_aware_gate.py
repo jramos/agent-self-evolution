@@ -35,6 +35,7 @@ import pytest
 
 from evolution.core import saturation_check
 from evolution.core.dataset_builder import EvalDataset, EvalExample
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.core.saturation_check import SaturationReport
 from evolution.skills.evolve_skill import evolve
 from evolution.validation.report import (
@@ -1256,3 +1257,44 @@ def test_misaligned_arms_raise(
     with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache):
         with pytest.raises(ValueError, match="different tasks"):
             _run_evolve(skill_dir=skill_dir)
+
+
+class TestClEvalCostIncludesAgentSpend:
+    def test_cl_eval_cost_includes_agent_spend(
+        self, skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        fake_cache = MagicMock()
+
+        def _force_run(_body):
+            COST_LEDGER.record_agent_cost(0.40)
+            return _fake_validation_report(
+                baseline_pass=[True, True, True, True, True, False, False],
+                evolved_pass=[True] * 7,
+            )
+
+        fake_cache.force_run.side_effect = _force_run
+        with _patch_stack(
+            sat_report=_weak_signal_report(), fake_cache=fake_cache, evolved_body=_LOW_GROWTH_BODY,
+        ):
+            _run_evolve(skill_dir=skill_dir)
+
+        assert _latest_gate_decision(tmp_path)["evolved_cl_eval_cost_usd"] == pytest.approx(0.40)
+
+    def test_failed_cl_eval_cost_includes_agent_spend(
+        self, skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        fake_cache = MagicMock()
+
+        def _force_run(_body):
+            COST_LEDGER.record_agent_cost(0.40)
+            raise RuntimeError("validator crashed")
+
+        fake_cache.force_run.side_effect = _force_run
+        with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache):
+            _run_evolve(skill_dir=skill_dir)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["reason"] == "cl_eval_failed"
+        assert payload["evolved_cl_eval_cost_usd"] == pytest.approx(0.40)
