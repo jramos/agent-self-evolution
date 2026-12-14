@@ -70,7 +70,8 @@ class TestIncompleteGate:
     def test_incomplete_logs_why_and_warns_on_uncaptured_cost(self, tmp_path, capsys, caplog):
         summary = {
             "total_usd": 0.0, "by_model": {}, "agent_cost_usd": 0.0,
-            "n_agent_runs": 4, "n_cost_uncaptured": 2, "total_cost_usd": 0.0,
+            "n_agent_runs": 4, "n_cost_uncaptured": 2, "n_lm_cost_uncaptured": 0,
+            "total_cost_usd": 0.0,
         }
         with patch(f"{_MOD}.COST_LEDGER.summary", return_value=summary), \
                 caplog.at_level(logging.ERROR, logger=_MOD):

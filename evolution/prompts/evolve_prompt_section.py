@@ -56,6 +56,7 @@ from evolution.core.lm_timing_callback import (
     LMTimingCallback,
     register_litellm_cost_callback,
     register_litellm_failure_callback,
+    uncaptured_cost_note,
 )
 from evolution.core.pr_automation import disabled_pr_block
 from evolution.core.quality_gate import (
@@ -228,13 +229,9 @@ def _prompt_pr_block(create_pr_flag: bool) -> dict[str, Any]:
 
 
 def _warn_uncaptured_cost() -> None:
-    cost_summary = COST_LEDGER.summary()
-    n_uncaptured = cost_summary["n_cost_uncaptured"]
-    if n_uncaptured > 0:
-        console.print(
-            f"[yellow]{n_uncaptured} of {cost_summary['n_agent_runs']} agent runs "
-            f"had uncaptured cost; the recorded total is a lower bound.[/yellow]"
-        )
+    note = uncaptured_cost_note(COST_LEDGER.summary())
+    if note is not None:
+        console.print(f"[yellow]{note}[/yellow]")
 
 
 def _section_text_from_candidate(candidate: Any, section_name: str) -> str:

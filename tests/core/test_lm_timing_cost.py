@@ -11,7 +11,9 @@ they survive litellm version bumps that change the price table.
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -22,6 +24,7 @@ from evolution.core.lm_timing_callback import (
     CostCeilingExceeded,
     CostLedger,
     _log_litellm_cost,
+    uncaptured_cost_note,
 )
 
 
@@ -160,11 +163,12 @@ class TestCostLedgerAccounting:
         assert row["tokens_out"] == 0
         assert row["cache_hit_rate"] == 0.0
 
-    def test_completion_cost_failure_records_zero_dollars(self):
+    def test_completion_cost_failure_records_tokens_as_uncaptured(self):
         """If litellm.completion_cost raises (unknown model, bad price
         table, etc.), the ledger must still record token counts for
-        diagnostic value — just credit $0 for cost so a failed
-        price-lookup doesn't crash the run."""
+        diagnostic value, add nothing to the total, and count the call as
+        uncaptured so a failed price-lookup neither crashes the run nor
+        passes for a free call."""
         ledger = CostLedger()
         response = _make_response(prompt_tokens=100, completion_tokens=50)
         with patch(
@@ -174,6 +178,7 @@ class TestCostLedgerAccounting:
             _log_litellm_cost({}, response, None, None, ledger=ledger)
         summary = ledger.summary()
         assert summary["total_usd"] == 0.0
+        assert summary["n_lm_cost_uncaptured"] == 1
         row = summary["by_model"]["openai/gpt-4.1-mini"]
         assert row["calls"] == 1
         assert row["tokens_in_uncached"] == 100
@@ -476,3 +481,181 @@ class TestAgentCostCapture:
         assert summary["total_cost_usd"] == pytest.approx(0.03)
         # Existing key must still be present for back-compat.
         assert summary["total_usd"] == pytest.approx(0.01)
+
+
+def _record_unpriced(ledger: CostLedger, model: str) -> None:
+    ledger.record(
+        model=model,
+        prompt_tokens=10,
+        cached_tokens=0,
+        completion_tokens=5,
+        reasoning_tokens=0,
+        cost_usd=None,
+    )
+
+
+def _unpriced_warnings(caplog) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "has no litellm price" in r.getMessage()
+    ]
+
+
+class _SlowSet(set):
+    """Widens the check-then-add window so a non-atomic warn-once claim
+    lets every racing thread through."""
+
+    def __contains__(self, item):
+        result = super().__contains__(item)
+        time.sleep(0.01)
+        return result
+
+
+class TestUnpricedCalls:
+    """A model litellm cannot price is not a free model: its calls still
+    count tokens, but the cost is tallied as uncaptured so the recorded
+    total is reported as a lower bound."""
+
+    def test_unpriced_call_counts_as_uncaptured(self):
+        ledger = CostLedger()
+        response = _make_response(prompt_tokens=100, completion_tokens=50)
+        with patch(
+            "evolution.core.lm_timing_callback.litellm.completion_cost",
+            side_effect=Exception("This model isn't mapped yet"),
+        ):
+            _log_litellm_cost({}, response, None, None, ledger=ledger)
+        s = ledger.summary()
+        row = s["by_model"]["openai/gpt-4.1-mini"]
+        assert s["total_usd"] == 0.0
+        assert s["n_lm_cost_uncaptured"] == 1
+        assert row["calls"] == 1
+        assert row["cost_uncaptured_calls"] == 1
+        assert row["tokens_in_uncached"] == 100
+
+    def test_free_model_is_priced_not_uncaptured(self):
+        ledger = CostLedger()
+        response = _make_response(prompt_tokens=100, completion_tokens=50)
+        with patch(
+            "evolution.core.lm_timing_callback.litellm.completion_cost",
+            return_value=0.0,
+        ):
+            _log_litellm_cost({}, response, None, None, ledger=ledger)
+        s = ledger.summary()
+        row = s["by_model"]["openai/gpt-4.1-mini"]
+        assert s["n_lm_cost_uncaptured"] == 0
+        assert row["cost_uncaptured_calls"] == 0
+        assert row["calls"] == 1
+
+    def test_unpriced_model_warns_once_per_model(self, caplog):
+        caplog.set_level(logging.WARNING, logger="evolution.core.lm_timing_callback")
+        ledger = CostLedger()
+        for _ in range(3):
+            _record_unpriced(ledger, "a")
+        _record_unpriced(ledger, "b")
+        warnings = _unpriced_warnings(caplog)
+        assert len(warnings) == 2
+        assert "'a'" in warnings[0].getMessage()
+        assert "'b'" in warnings[1].getMessage()
+        assert all("cost ceiling" not in w.getMessage() for w in warnings)
+
+        caplog.clear()
+        ledger.reset()
+        ledger.set_ceiling(2.0)
+        _record_unpriced(ledger, "a")
+        warnings = _unpriced_warnings(caplog)
+        assert len(warnings) == 1
+        assert warnings[0].getMessage().endswith(
+            "; the $2.0000 cost ceiling cannot meter it"
+        )
+
+    def test_reset_rearms_unpriced_warning(self, caplog):
+        caplog.set_level(logging.WARNING, logger="evolution.core.lm_timing_callback")
+        ledger = CostLedger()
+        _record_unpriced(ledger, "a")
+        _record_unpriced(ledger, "a")
+        assert len(_unpriced_warnings(caplog)) == 1
+        ledger.reset()
+        _record_unpriced(ledger, "a")
+        assert len(_unpriced_warnings(caplog)) == 2
+
+    def test_unpriced_warning_is_atomic_under_concurrency(self, caplog):
+        caplog.set_level(logging.WARNING, logger="evolution.core.lm_timing_callback")
+        n_threads = 32
+        for _ in range(5):
+            caplog.clear()
+            ledger = CostLedger()
+            ledger._warned_unpriced = _SlowSet()
+            barrier = threading.Barrier(n_threads)
+
+            def worker():
+                barrier.wait()
+                _record_unpriced(ledger, "qwen3-8b")
+
+            threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert len(_unpriced_warnings(caplog)) == 1
+            assert ledger.summary()["n_lm_cost_uncaptured"] == n_threads
+
+    def test_unpriced_calls_never_trip_ceiling(self):
+        ledger = CostLedger()
+        ledger.set_ceiling(0.0)
+        for _ in range(3):
+            _record_unpriced(ledger, "qwen3-8b")
+        assert ledger.get_abort_state() is None
+
+
+def _note_summary(
+    *, n_cost_uncaptured: int, n_agent_runs: int,
+    n_lm_cost_uncaptured: int, calls: list[int],
+) -> dict:
+    return {
+        "n_cost_uncaptured": n_cost_uncaptured,
+        "n_agent_runs": n_agent_runs,
+        "n_lm_cost_uncaptured": n_lm_cost_uncaptured,
+        "by_model": {f"m{i}": {"calls": c} for i, c in enumerate(calls)},
+    }
+
+
+class TestUncapturedNote:
+    @pytest.mark.parametrize(
+        ("summary", "expected"),
+        [
+            (
+                _note_summary(
+                    n_cost_uncaptured=0, n_agent_runs=0,
+                    n_lm_cost_uncaptured=0, calls=[],
+                ),
+                None,
+            ),
+            (
+                _note_summary(
+                    n_cost_uncaptured=2, n_agent_runs=9,
+                    n_lm_cost_uncaptured=0, calls=[],
+                ),
+                "2 of 9 agent runs had uncaptured cost; "
+                "the recorded total is a lower bound.",
+            ),
+            (
+                _note_summary(
+                    n_cost_uncaptured=0, n_agent_runs=0,
+                    n_lm_cost_uncaptured=14, calls=[30, 10],
+                ),
+                "14 of 40 in-process LM calls had uncaptured cost; "
+                "the recorded total is a lower bound.",
+            ),
+            (
+                _note_summary(
+                    n_cost_uncaptured=2, n_agent_runs=9,
+                    n_lm_cost_uncaptured=14, calls=[30, 10],
+                ),
+                "2 of 9 agent runs and 14 of 40 in-process LM calls had "
+                "uncaptured cost; the recorded total is a lower bound.",
+            ),
+        ],
+        ids=["none", "agent-only", "in-process-only", "both"],
+    )
+    def test_note(self, summary, expected):
+        assert uncaptured_cost_note(summary) == expected

@@ -211,6 +211,7 @@ class _ModelCostRow:
     reasoning_tokens: int = 0
     cost_usd: float = 0.0
     calls: int = 0
+    cost_uncaptured_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         prompt_total = self.tokens_in_uncached + self.tokens_in_cached
@@ -221,6 +222,7 @@ class _ModelCostRow:
             "reasoning_tokens": self.reasoning_tokens,
             "cost_usd": round(self.cost_usd, 6),
             "calls": self.calls,
+            "cost_uncaptured_calls": self.cost_uncaptured_calls,
             "cache_hit_rate": (
                 self.tokens_in_cached / prompt_total if prompt_total > 0 else 0.0
             ),
@@ -252,6 +254,8 @@ class CostLedger:
         self._agent_cost_usd: float = 0.0
         self._n_agent_runs: int = 0
         self._n_cost_uncaptured: int = 0
+        self._n_lm_cost_uncaptured: int = 0
+        self._warned_unpriced: set[str] = set()
 
     def reset(self) -> None:
         # Must also clear the abort flags — the cost + failure callbacks
@@ -265,6 +269,8 @@ class CostLedger:
             self._agent_cost_usd = 0.0
             self._n_agent_runs = 0
             self._n_cost_uncaptured = 0
+            self._n_lm_cost_uncaptured = 0
+            self._warned_unpriced.clear()
 
     def _set_auth_abort(self, message: str) -> None:
         """Set the auth-abort sentinel. First message wins — the original
@@ -285,8 +291,8 @@ class CostLedger:
 
     def set_ceiling(self, usd: Optional[float]) -> None:
         """Set the total-cost ceiling in USD. ``None`` disables. After the
-        ceiling is exceeded, the next LM call will raise
-        ``CostCeilingExceeded`` from ``LMTimingCallback.on_lm_start``.
+        ceiling is exceeded, the next LM call raises ``CostCeilingExceeded``
+        from the ``BaseLM`` guard.
         """
         with self._lock:
             self._ceiling_usd = usd
@@ -303,8 +309,15 @@ class CostLedger:
         cached_tokens: int,
         completion_tokens: int,
         reasoning_tokens: int,
-        cost_usd: float,
+        cost_usd: float | None,
     ) -> None:
+        """Record one in-process LM call.
+
+        ``cost_usd is None`` means the call happened but litellm has no price
+        for the model: tokens and the call still count, nothing is added to
+        the total, and the call is tallied as uncaptured (the recorded total
+        becomes a lower bound). The first such call per model logs a warning.
+        """
         # Single critical section over the dict insert + the ceiling check
         # so concurrent dspy.Evaluate threads can't observe a half-updated
         # row or read a stale total when setting the abort flag.
@@ -314,11 +327,33 @@ class CostLedger:
             row.tokens_in_cached += cached_tokens
             row.tokens_out += completion_tokens
             row.reasoning_tokens += reasoning_tokens
-            row.cost_usd += cost_usd
             row.calls += 1
+            if cost_usd is None:
+                row.cost_uncaptured_calls += 1
+                self._n_lm_cost_uncaptured += 1
+            else:
+                row.cost_usd += cost_usd
+            should_warn = cost_usd is None and model not in self._warned_unpriced
+            if should_warn:
+                self._warned_unpriced.add(model)
+            ceiling = self._ceiling_usd
             if self._ceiling_usd is not None and not self._abort_requested:
                 if self._combined_total() > self._ceiling_usd:
                     self._abort_requested = True
+        if should_warn:
+            if ceiling is None:
+                logger.warning(
+                    "model '%s' has no litellm price; its calls are not counted "
+                    "toward the cost total (recorded total is a lower bound)",
+                    model,
+                )
+            else:
+                logger.warning(
+                    "model '%s' has no litellm price; its calls are not counted "
+                    "toward the cost total (recorded total is a lower bound); "
+                    "the $%.4f cost ceiling cannot meter it",
+                    model, ceiling,
+                )
 
     def record_agent_cost(self, usd: Optional[float]) -> None:
         """Record cost from an agent run captured out-of-process (state.db).
@@ -362,6 +397,7 @@ class CostLedger:
             agent_cost_usd = self._agent_cost_usd
             n_agent_runs = self._n_agent_runs
             n_cost_uncaptured = self._n_cost_uncaptured
+            n_lm_cost_uncaptured = self._n_lm_cost_uncaptured
         inprocess_total = sum(row["cost_usd"] for row in by_model.values())
         total_usd = round(inprocess_total, 6)
         total_cost_usd = round(inprocess_total + agent_cost_usd, 6)
@@ -371,8 +407,31 @@ class CostLedger:
             "agent_cost_usd": round(agent_cost_usd, 6),
             "n_agent_runs": n_agent_runs,
             "n_cost_uncaptured": n_cost_uncaptured,
+            "n_lm_cost_uncaptured": n_lm_cost_uncaptured,
             "total_cost_usd": total_cost_usd,
         }
+
+
+def uncaptured_cost_note(summary: dict[str, Any]) -> str | None:
+    """One-line lower-bound note for a ``CostLedger.summary()``, or ``None``
+    when every agent run and in-process LM call was priced.
+    """
+    parts: list[str] = []
+    if summary["n_cost_uncaptured"] > 0:
+        parts.append(
+            f"{summary['n_cost_uncaptured']} of {summary['n_agent_runs']} agent runs"
+        )
+    if summary["n_lm_cost_uncaptured"] > 0:
+        n_calls = sum(r["calls"] for r in summary["by_model"].values())
+        parts.append(
+            f"{summary['n_lm_cost_uncaptured']} of {n_calls} in-process LM calls"
+        )
+    if not parts:
+        return None
+    return (
+        f"{' and '.join(parts)} had uncaptured cost; "
+        "the recorded total is a lower bound."
+    )
 
 
 # Module-level singleton so the litellm success callback (a free function,
@@ -418,14 +477,15 @@ def _log_litellm_cost(
     prompt_t, cached_t, completion_t, reasoning_t = _extract_usage_fields(
         completion_response
     )
+    cost: float | None
     try:
         cost = float(litellm.completion_cost(completion_response=completion_response))
     except Exception as exc:  # noqa: BLE001 — litellm raises a wide range
         logger.debug(
-            "litellm.completion_cost failed for model=%s: %s — recording 0.0",
+            "litellm.completion_cost failed for model=%s: %s — recording as uncaptured",
             model, exc,
         )
-        cost = 0.0
+        cost = None
     target_ledger.record(
         model=model,
         prompt_tokens=prompt_t,
@@ -435,8 +495,9 @@ def _log_litellm_cost(
         cost_usd=cost,
     )
     logger.info(
-        "[LM cost] model=%s tokens=%d+%d(cached=%d)→%d cost=$%.6f",
-        model, prompt_t - cached_t, cached_t, cached_t, completion_t, cost,
+        "[LM cost] model=%s tokens=%d+%d(cached=%d)→%d cost=%s",
+        model, prompt_t - cached_t, cached_t, cached_t, completion_t,
+        "uncaptured" if cost is None else f"${cost:.6f}",
     )
 
 

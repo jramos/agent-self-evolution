@@ -21,7 +21,11 @@ from rich.console import Console
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete
-from evolution.core.lm_timing_callback import COST_LEDGER, CostCeilingExceeded
+from evolution.core.lm_timing_callback import (
+    COST_LEDGER,
+    CostCeilingExceeded,
+    uncaptured_cost_note,
+)
 from evolution.skills.budget_aware_proposer import ProposerMode
 
 logger = logging.getLogger(__name__)
@@ -406,6 +410,9 @@ def write_cost_ceiling_abort(
         f"\n[bold red]✗ Aborting: cost ${exc.total_usd:.4f} exceeded "
         f"ceiling ${exc.ceiling_usd:.4f}[/bold red]"
     )
+    note = uncaptured_cost_note(cost_summary)
+    if note is not None:
+        _console.print(f"[yellow]{note}[/yellow]")
     payload: dict[str, Any] = {
         "schema_version": schema_version,
         "decision": "aborted",
