@@ -12,13 +12,13 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Optional, TypeAlias
+from typing import Any, Callable, Literal, Optional, TypeAlias
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from evolution.core.holdout_eval import OnUnscored, score_holdout
+from evolution.core.holdout_eval import OnUnscored, score_holdout, score_holdout_rows
 
 SaturationBand: TypeAlias = Literal[
     "healthy", "no_headroom", "weak_signal", "uniform_failure"
@@ -52,6 +52,7 @@ class SaturationReport:
     floor_score: Optional[float] = None
     floor_n: Optional[int] = None
     floor_per_example: Optional[list[float]] = None
+    holdout_details: Optional[list[Any]] = None
 
 
 def _classify_band(
@@ -142,6 +143,7 @@ def saturation_preflight(
     suite_path: Optional[Path] = None,
     floor_text: Optional[str] = None,
     on_unscored: OnUnscored = "raise",
+    holdout_detail: Optional[Callable[[Any, Any], Any]] = None,
 ) -> SaturationReport:
     """Score baseline on holdout (and closed-loop suite if cache provided),
     classify into a band, return a report.
@@ -158,13 +160,22 @@ def saturation_preflight(
         raise ValueError("holdout_examples is empty; nothing to score")
     thresholds = thresholds if thresholds is not None else dict(DEFAULT_THRESHOLDS)
 
-    holdout_mean, holdout_per_example = _score_baseline_on_holdout(
-        baseline_module=baseline_module,
-        holdout_examples=holdout_examples,
-        metric=metric,
-        lm=lm,
-        on_unscored=on_unscored,
-    )
+    holdout_details: Optional[list[Any]] = None
+    if holdout_detail is None:
+        holdout_mean, holdout_per_example = _score_baseline_on_holdout(
+            baseline_module=baseline_module,
+            holdout_examples=holdout_examples,
+            metric=metric,
+            lm=lm,
+            on_unscored=on_unscored,
+        )
+    else:
+        rows = score_holdout_rows(
+            baseline_module, holdout_examples, metric, lm,
+            on_unscored=on_unscored, detail=holdout_detail, label="preflight baseline",
+        )
+        holdout_mean, holdout_per_example = rows.mean, rows.per_example
+        holdout_details = rows.details
 
     closed_loop_mean: Optional[float] = None
     closed_loop_n: Optional[int] = None
@@ -225,6 +236,7 @@ def saturation_preflight(
         floor_score=floor_mean,
         floor_n=floor_n,
         floor_per_example=floor_per_example,
+        holdout_details=holdout_details,
     )
 
 

@@ -232,6 +232,16 @@ def _format_pr_body(gate_decision: dict[str, Any], metrics: dict[str, Any]) -> s
             "",
         ]
 
+    nb = gate_decision.get("neighbor_routing")
+    if isinstance(nb, dict) and nb.get("available") and (nb.get("lost") or nb.get("captured")):
+        lines += [
+            "### Neighbor routing (report only)",
+            f"- lost {nb['lost']} of {nb['n_baseline_correct_neighbors']} baseline-correct neighbor rows "
+            f"({nb['lost_to_target']} to `{nb['target_tool']}`), captured {nb['captured']}, "
+            f"recovered {nb['recovered']}; labels: `{nb['label_source']}`",
+            "",
+        ]
+
     deletion_report = gate_decision.get("deletion_report")
     if isinstance(deletion_report, dict) and has_missing(deletion_report):
         lines += render_section(

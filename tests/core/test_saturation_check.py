@@ -19,7 +19,7 @@ from evolution.core.saturation_check import (
     _classify_band,
     saturation_preflight,
 )
-from tests.core.test_holdout_eval import Echo, RaiseOnRow, examples
+from tests.core.test_holdout_eval import Echo, RaiseOnRow, examples, half
 
 
 class TestClassifyBand:
@@ -544,3 +544,39 @@ class TestInteractiveConfirm:
         monkeypatch.setattr("builtins.input", _raise)
         from evolution.core.saturation_check import interactive_confirm
         assert interactive_confirm() is False
+
+
+class TestPreflightDetail:
+    def test_without_detail_unchanged(self):
+        with patch(
+            "evolution.core.saturation_check._score_baseline_on_holdout",
+            return_value=(0.5, [0.5] * 4),
+        ) as scorer:
+            report = saturation_preflight(
+                baseline_module=Echo(), holdout_examples=examples(4), metric=half, lm=None,
+            )
+
+        assert report.holdout_details is None
+        assert report.holdout_per_example == [0.5] * 4
+        scorer.assert_called_once()
+
+    def test_with_detail_returns_details(self):
+        scorer = MagicMock()
+        with patch("evolution.core.saturation_check._score_baseline_on_holdout", scorer):
+            report = saturation_preflight(
+                baseline_module=Echo(), holdout_examples=examples(4), metric=half, lm=None,
+                holdout_detail=lambda ex, p: p.a,
+            )
+
+        assert report.holdout_details == ["0", "1", "2", "3"]
+        assert report.holdout_per_example == [0.5] * 4
+        scorer.assert_not_called()
+
+    def test_detail_path_fails_closed(self):
+        with pytest.raises(HoldoutIncomplete) as err:
+            saturation_preflight(
+                baseline_module=RaiseOnRow(0), holdout_examples=examples(3), metric=half,
+                lm=None, holdout_detail=lambda ex, p: p.a,
+            )
+
+        assert err.value.failed_indices == (0,)

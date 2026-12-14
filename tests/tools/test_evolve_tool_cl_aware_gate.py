@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from evolution.core.dataset_builder import EvalExample
+from evolution.core.holdout_eval import HoldoutRows
 from evolution.core.saturation_check import SaturationReport
 from evolution.tools.evolve_tool import evolve
 from evolution.validation.report import (
@@ -212,7 +213,7 @@ def _patch_stack(
         ))
         stack.enter_context(patch(
             "evolution.tools.evolve_tool._holdout_evaluate_with_metric",
-            return_value=(holdout_evolved_mean, evolved_per),
+            return_value=HoldoutRows(holdout_evolved_mean, evolved_per),
         ))
         # In headless test envs stdin is non-TTY. For non-healthy bands
         # the orchestrator otherwise sys.exit(3)s before the deploy gate.
@@ -734,7 +735,7 @@ class TestSchemaV5Regression:
         "absolute_char_ceiling", "effective_absolute_char_ceiling",
         "growth_free_threshold", "fitness_profile", "proposer_mode",
         "growth_quality_slope", "baseline_per_example",
-        "evolved_per_example",
+        "evolved_per_example", "neighbor_routing",
     })
 
     def test_synthetic_path_writes_all_v4_fields(

@@ -39,10 +39,10 @@ from evolution.tools.evolve_tool import (
     _holdout_evaluate_with_metric,
     evolve,
 )
+from evolution.tools.neighbor_routing import RowChoice, row_hash
 from evolution.tools.tool_judge import ToolJudge
 from evolution.tools.tool_module import ToolModule
 from evolution.tools.tool_source import ToolManifest
-from tests.core.test_holdout_eval import Echo, RaiseOnRow, examples as holdout_rows
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 
@@ -172,19 +172,45 @@ def _bucket_side_effect(target_correct_count: int, confusable_count: int, regres
     return lambda *a, **k: next(it)
 
 
+def _tool_rows(n: int) -> list[dspy.Example]:
+    return [
+        dspy.Example(
+            task=f"t{i}", task_input=f"t{i}", expected_behavior="search_files", source="synthetic",
+        ).with_inputs("task")
+        for i in range(n)
+    ]
+
+
+def _picks(tool: str, raise_on: int | None = None):
+    def module(*, task: str) -> dspy.Prediction:
+        if raise_on is not None and task == f"t{raise_on}":
+            raise RuntimeError("down")
+        return dspy.Prediction(chosen_tool=tool, reasoning="r")
+
+    return module
+
+
 class TestHoldoutEvaluate:
+    manifest = ToolManifest.from_json_file(FIXTURES / "multiple_tools.json")
+
     def test_unwraps_prediction_score(self):
-        avg, per_example = _holdout_evaluate_with_metric(
-            Echo(), holdout_rows(3), lambda e, p: SimpleNamespace(score=0.7), lm=None,
+        rows = _holdout_evaluate_with_metric(
+            _picks("Search-Files"), _tool_rows(3), lambda e, p: SimpleNamespace(score=0.7),
+            lm=None, manifest=self.manifest,
         )
 
-        assert avg == pytest.approx(0.7)
-        assert per_example == [0.7, 0.7, 0.7]
+        assert rows.mean == pytest.approx(0.7)
+        assert rows.per_example == [0.7] * 3
+        assert rows.details == [
+            RowChoice(row_hash(f"t{i}", "search_files", "synthetic"), "search_files")
+            for i in range(3)
+        ]
 
     def test_unscored_row_raises(self):
         with pytest.raises(HoldoutIncomplete) as info:
             _holdout_evaluate_with_metric(
-                RaiseOnRow(1), holdout_rows(3), lambda e, p: 0.5, lm=None,
+                _picks("search_files", raise_on=1), _tool_rows(3), lambda e, p: 0.5,
+                lm=None, manifest=self.manifest,
             )
 
         assert list(info.value.failed_indices) == [1]

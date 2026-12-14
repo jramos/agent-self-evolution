@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from evolution.core.dataset_builder import EvalDataset, EvalExample
+from evolution.core.holdout_eval import HoldoutRows
 from evolution.core.stats import paired_bootstrap
 from tests.tools.test_evolve_tool_cl_aware_gate import (
     FIXTURES,
@@ -60,7 +61,7 @@ def test_precondition_row_interval_passes_session_interval_fails():
 def _run(manifest: Path, run_dir: Path, n_sessions: int, quality_gate: str, dataset=None) -> dict:
     b, e, _ = _scores(n_sessions)
     holdout = patch("evolution.tools.evolve_tool._holdout_evaluate_with_metric",
-                    side_effect=[(sum(b) / len(b), b), (sum(e) / len(e), e)])
+                    side_effect=[HoldoutRows(sum(b) / len(b), b), HoldoutRows(sum(e) / len(e), e)])
     with _patch_stack(sat_report=_healthy_report(), fake_cache=MagicMock()), holdout, \
             patch("evolution.tools.evolve_tool.split_examples",
                   return_value=dataset or _grouped(n_sessions)):

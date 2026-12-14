@@ -69,8 +69,18 @@ class HoldoutIncomplete(Exception):
 
 
 @dataclass(frozen=True)
+class HoldoutRows:
+    """Holdout scores plus one caller-defined detail per row (None when no detail was asked for)."""
+
+    mean: float
+    per_example: list[float]
+    details: list[Any] | None = None
+
+
+@dataclass(frozen=True)
 class _Scored:
     score: float
+    detail: Any = None
 
 
 @dataclass(frozen=True)
@@ -98,32 +108,42 @@ def _score_row(
     module: Callable[..., Any],
     metric: Callable[[Any, Any], Any],
     label: str | None,
+    detail: Callable[[Any, Any], Any] | None = None,
 ) -> Callable[[tuple[int, Any]], _Scored | _Unscored]:
     def score(item: tuple[int, Any]) -> _Scored | _Unscored:
         index, example = item
         try:
-            result = metric(example, module(**example.inputs()))
+            prediction = module(**example.inputs())
+            result = metric(example, prediction)
             value = float(getattr(result, "score", result))
+            extra = detail(example, prediction) if detail is not None else None
         except Exception as exc:
             return _unscored(index, type(exc).__name__, str(exc), label=label, exc=exc)
         if not math.isfinite(value):
             return _unscored(index, "NonFiniteScore", repr(value), label=label)
-        return _Scored(value)
+        return _Scored(value, extra)
 
     return score
 
 
-def score_holdout(
+def score_holdout_rows(
     module: Callable[..., Any],
     examples: Sequence[Any],
     metric: Callable[[Any, Any], Any],
     lm: Any,
     *,
     on_unscored: OnUnscored,
+    detail: Callable[[Any, Any], Any] | None = None,
     num_threads: int = 4,
     label: str | None = None,
-) -> tuple[float, list[float]]:
-    """Score `module` on `examples`; returns (mean, per_example) in devset order.
+) -> HoldoutRows:
+    """Score `module` on `examples`; returns mean, per_example and optional details in devset order.
+
+    `detail(example, prediction)` runs in the same attempt as the metric, so a
+    resubmitted straggler cannot pair one attempt's score with another's
+    detail. A `detail` that raises makes its row unscored. `details` is None
+    when `detail` is None, else aligned to `examples`; a row left unscored
+    under `on_unscored="score_zero"` scores 0.0 and has detail None.
 
     A row is unscored when its forward pass or metric raised, or its metric
     value is not a finite number. `on_unscored="raise"` raises
@@ -137,11 +157,11 @@ def score_holdout(
     if on_unscored not in get_args(OnUnscored):
         raise ValueError(f"on_unscored must be one of {get_args(OnUnscored)}, got {on_unscored!r}")
     if not examples:
-        raise ValueError("score_holdout needs at least one example")
+        raise ValueError("score_holdout_rows needs at least one example")
     with dspy.context(lm=lm):
         slots = ParallelExecutor(
             num_threads=num_threads, disable_progress_bar=True,
-        ).execute(_score_row(module, metric, label), list(enumerate(examples)))
+        ).execute(_score_row(module, metric, label, detail), list(enumerate(examples)))
     # The row function never raises, so a missing or empty slot should be
     # impossible; treat one as unscored rather than trusting it.
     records = [
@@ -159,4 +179,31 @@ def score_holdout(
     per_example = [r.score if isinstance(r, _Scored) else 0.0 for r in records]
     # dspy.Evaluate reports a percentage rounded to two places; keep that
     # precision so means stay comparable across runs.
-    return round(100 * sum(per_example) / len(per_example), 2) / 100.0, per_example
+    details = (
+        [r.detail if isinstance(r, _Scored) else None for r in records]
+        if detail is not None else None
+    )
+    return HoldoutRows(
+        round(100 * sum(per_example) / len(per_example), 2) / 100.0, per_example, details,
+    )
+
+
+def score_holdout(
+    module: Callable[..., Any],
+    examples: Sequence[Any],
+    metric: Callable[[Any, Any], Any],
+    lm: Any,
+    *,
+    on_unscored: OnUnscored,
+    num_threads: int = 4,
+    label: str | None = None,
+) -> tuple[float, list[float]]:
+    """Score `module` on `examples`; returns (mean, per_example) in devset order.
+
+    See `score_holdout_rows` for the unscored-row policy.
+    """
+    rows = score_holdout_rows(
+        module, examples, metric, lm,
+        on_unscored=on_unscored, num_threads=num_threads, label=label,
+    )
+    return rows.mean, rows.per_example
