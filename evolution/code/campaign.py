@@ -152,6 +152,7 @@ def run_campaign(
     max_per_tool: int = 3,
     max_tool_chars: int = MAX_TOOL_CHARS,
     max_cost_usd: Optional[float] = None,
+    allow_unpriced_models: bool = False,
     proposer_model: Optional[str] = None,
     base_python: Optional[str] = None,
     require_sandbox: bool = False,
@@ -188,6 +189,7 @@ def run_campaign(
         import dspy  # noqa: PLC0415
         from evolution.core.lm_timing_callback import (  # noqa: PLC0415
             LMTimingCallback,
+            enforce_unpriced_model_policy,
             register_litellm_cost_callback,
             register_litellm_failure_callback,
         )
@@ -204,6 +206,9 @@ def run_campaign(
         COST_LEDGER.reset()
         if max_cost_usd is not None:
             COST_LEDGER.set_ceiling(max_cost_usd)
+        enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
+                                      ceiling_usd=max_cost_usd,
+                                      allow_unpriced=allow_unpriced_models)
         engine = RepairEngine(build_dspy_proposer(lm), max_rounds=max_rounds)
         cost_summary = COST_LEDGER.summary
         orphans = prune_orphan_worktrees(repo)  # self-heal leaks from hard-killed runs
@@ -227,6 +232,7 @@ def run_campaign(
             fh.write(json.dumps(row) + "\n")
 
     aborted = False
+    abort_fields: dict = {}
     for c in candidates:
         if len(organisms) >= max_organisms:
             break
@@ -234,9 +240,12 @@ def run_campaign(
             continue
         try:
             org = organism_runner(c)
-        except CostCeilingExceeded:
-            console.print("[yellow]cost ceiling reached — stopping with partial ledger[/yellow]")
+        except CostCeilingExceeded as exc:
+            console.print(f"[yellow]{escape(str(exc))} — stopping with partial ledger[/yellow]")
             aborted = True
+            abort_fields = {"abort_reason": exc.reason}
+            if exc.model is not None:
+                abort_fields["unpriced_model"] = exc.model
             break
         done.add(c.fix_sha)
         if not isinstance(org, OrganismResult):
@@ -270,6 +279,7 @@ def run_campaign(
         "required": require_sandbox,
     }
     report["aborted_on_cost"] = aborted
+    report.update(abort_fields)
     report["cost_summary"] = cost_summary()
     (output_dir / "campaign_report.json").write_text(json.dumps(report, indent=2))
     console.print(f"\n[bold]verdict: {report['verdict']}[/bold] — deploy-reachable "
@@ -294,6 +304,9 @@ def run_campaign(
               help="Skip tools whose source exceeds this (whole-file rewrite ceiling).")
 @click.option("--max-cost-usd", default=None, type=click.FloatRange(min=0.0),
               help="Abort cleanly when cumulative LM cost exceeds this.")
+@click.option("--allow-unpriced-models", is_flag=True, default=False,
+              help="Run models litellm cannot price even under a cost ceiling; their calls "
+                   "count as uncaptured and are not metered. Local endpoints never need this.")
 @click.option("--proposer-model", default=None)
 @click.option("--base-python", default=None,
               help="Interpreter for the isolated venv (default: the repo's venv/.venv).")
@@ -301,7 +314,10 @@ def run_campaign(
               help="Refuse to run tests unless the OS can confine writes to the run dir.")
 @click.option("--output-dir", default=None, type=click.Path(file_okay=False, path_type=Path))
 def main(repo_root, max_organisms, seeds, repair_rounds, max_per_tool, max_tool_chars,
-         max_cost_usd, proposer_model, base_python, require_sandbox, output_dir):
+         max_cost_usd, allow_unpriced_models, proposer_model, base_python, require_sandbox,
+         output_dir):
+    from evolution.core.lm_timing_callback import UnpricedModelRefused  # noqa: PLC0415
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s",
                         datefmt="%H:%M:%S")
     if output_dir is None:
@@ -311,11 +327,15 @@ def main(repo_root, max_organisms, seeds, repair_rounds, max_per_tool, max_tool_
         run_campaign(repo_root, output_dir=Path(output_dir), max_organisms=max_organisms,
                      seeds=seeds, max_rounds=repair_rounds, max_per_tool=max_per_tool,
                      max_tool_chars=max_tool_chars, max_cost_usd=max_cost_usd,
+                     allow_unpriced_models=allow_unpriced_models,
                      proposer_model=proposer_model, base_python=base_python,
                      require_sandbox=require_sandbox)
     except HermesProviderError as exc:
         title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
         console.print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
+        raise SystemExit(2)
+    except UnpricedModelRefused as exc:
+        console.print(f"[red]✗ Unpriced model:[/red] {escape(str(exc))}")
         raise SystemExit(2)
 
 

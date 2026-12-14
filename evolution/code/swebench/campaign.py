@@ -14,6 +14,7 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from evolution.code.campaign import PROPOSER_MAX_TOKENS, Skip, run_campaign
 from evolution.code.harvest import stratify
@@ -58,10 +59,14 @@ def _arm_cost_ledger(max_cost_usd: Optional[float]) -> None:
 
 
 def build_swebench_runner(*, seeds: int, max_rounds: int, proposer_model: Optional[str],
-                          characterization: list, max_cost_usd: Optional[float]):
+                          characterization: list, max_cost_usd: Optional[float],
+                          allow_unpriced_models: bool = False):
     import dspy  # noqa: PLC0415
+    from evolution.core.lm_timing_callback import enforce_unpriced_model_policy  # noqa: PLC0415
     _arm_cost_ledger(max_cost_usd)
     rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
+    enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
+                                  ceiling_usd=max_cost_usd, allow_unpriced=allow_unpriced_models)
     lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS)
     engine = RepairEngine(build_dspy_proposer(lm), max_rounds=max_rounds)
 
@@ -105,13 +110,18 @@ def build_swebench_runner(*, seeds: int, max_rounds: int, proposer_model: Option
 @click.option("--repair-rounds", default=5, type=click.IntRange(min=1))
 @click.option("--max-cost-usd", required=True, type=click.FloatRange(min=0.0),
               help="REQUIRED — abort when cumulative LM cost exceeds this.")
+@click.option("--allow-unpriced-models", is_flag=True, default=False,
+              help="Run models litellm cannot price even under a cost ceiling; their calls "
+                   "count as uncaptured and are not metered. Local endpoints never need this.")
 @click.option("--limit-instances", default=None, type=int)
 @click.option("--exclude-repos", default="",
               help="Comma-separated repos to skip (e.g. arch-unreachable: pydata/xarray,scikit-learn/scikit-learn).")
 @click.option("--proposer-model", default=None)
 @click.option("--output-dir", default=None, type=click.Path(file_okay=False, path_type=Path))
-def main(max_organisms, stages, seeds, repair_rounds, max_cost_usd, limit_instances,
-         exclude_repos, proposer_model, output_dir):
+def main(max_organisms, stages, seeds, repair_rounds, max_cost_usd, allow_unpriced_models,
+         limit_instances, exclude_repos, proposer_model, output_dir):
+    from evolution.core.lm_timing_callback import UnpricedModelRefused  # noqa: PLC0415
+
     logging.basicConfig(level=logging.INFO)
     output_dir = Path(output_dir or Path("output") / "swebench_campaign" /
                       datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -126,9 +136,15 @@ def main(max_organisms, stages, seeds, repair_rounds, max_cost_usd, limit_instan
     console.print(f"[bold]swebench external-validity[/bold] — {len(candidates)} single-file Lite "
                   f"organisms across {len({c.tool_path for c in candidates})} repos (stratified)")
     characterization: list = []
-    runner = build_swebench_runner(seeds=seeds, max_rounds=repair_rounds,
-                                   proposer_model=proposer_model, characterization=characterization,
-                                   max_cost_usd=max_cost_usd)
+    try:
+        runner = build_swebench_runner(seeds=seeds, max_rounds=repair_rounds,
+                                       proposer_model=proposer_model,
+                                       characterization=characterization,
+                                       max_cost_usd=max_cost_usd,
+                                       allow_unpriced_models=allow_unpriced_models)
+    except UnpricedModelRefused as exc:
+        console.print(f"[red]✗ Unpriced model:[/red] {escape(str(exc))}")
+        raise SystemExit(2)
     run_campaign(output_dir, output_dir=output_dir, max_organisms=max_organisms,
                  stages=tuple(int(s) for s in stages.split(",")), seeds=seeds, max_rounds=repair_rounds,
                  max_cost_usd=max_cost_usd, candidates=candidates,

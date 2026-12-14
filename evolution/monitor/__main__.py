@@ -40,11 +40,14 @@ console = Console()
                    "annotate the queue (0 = scan/queue only; never opens a PR).")
 @click.option("--max-cost-usd", default=None, type=click.FloatRange(min=0.0),
               help="Cost ceiling for --attempt-top.")
+@click.option("--allow-unpriced-models", is_flag=True, default=False,
+              help="Run models litellm cannot price even under a cost ceiling; their calls "
+                   "count as uncaptured and are not metered. Local endpoints never need this.")
 @click.option("--proposer-model", default=None)
 @click.option("--base-python", default=None)
 @click.option("--output-dir", default=None, type=click.Path(file_okay=False, path_type=Path))
 def main(repo_root, since_days, max_per_tool, top, attempt_top, max_cost_usd,
-         proposer_model, base_python, output_dir):
+         allow_unpriced_models, proposer_model, base_python, output_dir):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s",
                         datefmt="%H:%M:%S")
     if output_dir is None:
@@ -65,13 +68,21 @@ def main(repo_root, since_days, max_per_tool, top, attempt_top, max_cost_usd,
     payload = build_queue(candidates, repo=str(repo_root), since_days=since_days)
 
     if attempt_top:
+        from evolution.core.lm_timing_callback import UnpricedModelRefused  # noqa: PLC0415
         from evolution.monitor.attempt import attempt_candidates  # noqa: PLC0415
         try:
             attempt_candidates(repo_root, candidates[:attempt_top], payload,
-                               max_cost_usd=max_cost_usd, proposer_model=proposer_model,
+                               max_cost_usd=max_cost_usd,
+                               allow_unpriced_models=allow_unpriced_models,
+                               proposer_model=proposer_model,
                                base_python=base_python, console=console)
-        except HermesProviderError as exc:
-            title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+        except (HermesProviderError, UnpricedModelRefused) as exc:
+            if isinstance(exc, UnpricedModelRefused):
+                title = "Unpriced model"
+            elif isinstance(exc.__cause__, HermesHomeError):
+                title = "Hermes home"
+            else:
+                title = "Authentication"
             console.print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
             raise SystemExit(2)
 

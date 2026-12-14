@@ -208,3 +208,26 @@ def test_cases_match_length_mismatch():
     oracle = [{"ok": True, "val": "1"}, {"ok": True, "val": "2"}]
     cand   = [{"ok": True, "val": "1"}]
     assert _cases_match(oracle, cand) is False
+
+
+@pytest.mark.parametrize("entry", ["adjudicate_main", "main"])
+def test_audit_entry_refuses_unpriced_model_before_spend(entry, monkeypatch, tmp_path, capsys):
+    from unittest.mock import patch
+
+    import evolution.code.audit_gaming as ag
+    from evolution.core.hermes_provider import ResolvedLM
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["audit_gaming"])
+    monkeypatch.setenv("COLUMNS", "200")
+    unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
+    with patch("evolution.core.hermes_provider.resolve_default_lm", return_value=unpriced), \
+         patch.object(ag, "load_organisms", side_effect=AssertionError("reached")), \
+         pytest.raises(SystemExit) as exc_info:
+        getattr(ag, entry)()
+    assert exc_info.value.code == 2
+    out = capsys.readouterr().out
+    assert "openai/qwen3-8b" in out
+    assert "refuses unpriced remote models under its $" in out
+    assert "--allow-unpriced-models" not in out
+    assert list(tmp_path.iterdir()) == []

@@ -54,6 +54,8 @@ from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
     LMTimingCallback,
+    UnpricedModelRefused,
+    enforce_unpriced_model_policy,
     register_litellm_cost_callback,
     register_litellm_failure_callback,
     uncaptured_cost_note,
@@ -486,6 +488,7 @@ def evolve_prompt_section(
     layer2_threshold: float = 0.7,
     task_timeout_seconds: Optional[int] = None,
     max_total_cost_usd: Optional[float] = 150.0,
+    allow_unpriced_models: bool = False,
     gepa_minibatch_size: int = 3,
     gepa_acceptance: str = "improvement-or-equal",
     skip_saturation_check: bool = False,
@@ -635,6 +638,15 @@ def evolve_prompt_section(
     register_litellm_cost_callback()
     COST_LEDGER.reset()
     COST_LEDGER.set_ceiling(max_total_cost_usd)
+    _eval_rlm = resolve_default_lm(role="eval", explicit_model=eval_model)
+    _reflection_rlm = resolve_default_lm(
+        role="reflection", explicit_model=reflection_model or optimizer_model
+    )
+    enforce_unpriced_model_policy(
+        [(r.model, r.effective_api_base) for r in (_eval_rlm, _reflection_rlm)],
+        ceiling_usd=max_total_cost_usd,
+        allow_unpriced=allow_unpriced_models,
+    )
     if max_total_cost_usd is not None:
         console.print(f"  Cost ceiling: ${max_total_cost_usd:.2f}")
     rep_multiplier = max(fitness_reps, gate_reps)
@@ -683,7 +695,7 @@ def evolve_prompt_section(
     )
 
     eval_lm = instantiate_lm(
-        resolve_default_lm(role="eval", explicit_model=eval_model),
+        _eval_rlm,
         temperature=0.0, request_timeout=120, num_retries=3,
     )
     # Set the global default LM so the passthrough predictor resolves an LM
@@ -696,9 +708,7 @@ def evolve_prompt_section(
         callbacks=[LMTimingCallback()],
     )
     reflection_lm = instantiate_lm(
-        resolve_default_lm(
-            role="reflection", explicit_model=reflection_model or optimizer_model
-        ),
+        _reflection_rlm,
         temperature=1.0, max_tokens=32000, cache=False,
         request_timeout=300, num_retries=2,
     )
@@ -1059,7 +1069,8 @@ def evolve_prompt_section(
         write_gate_decision(output_dir, {
             "schema_version": _GATE_SCHEMA_VERSION,
             "decision": "aborted",
-            "reason": "cost_ceiling_exceeded",
+            "reason": exc.reason,
+            **({"unpriced_model": exc.model} if exc.reason == "unpriced_model" else {}),
             "decision_signal": "closed_loop",
             "cost": COST_LEDGER.summary(),
             "run_inputs": run_inputs,
@@ -1067,7 +1078,7 @@ def evolve_prompt_section(
             "pr_created": disabled_pr_block(),
             **section_payload,
         })
-        return {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+        return {"decision": "aborted", "reason": exc.reason}
     except AgentRateLimited as exc:
         console.print(f"[red]✗ Agent backend rate-limited: {exc}[/red]")
         write_gate_decision(output_dir, {
@@ -1336,6 +1347,9 @@ def _agent_tools_option(ctx, param, value: Optional[str]) -> Optional[list[str]]
               help="Per-agent-run timeout. Default: 120s (hermes) / 300s (claude).")
 @click.option("--max-cost-usd", "max_total_cost_usd", default=150.0, type=float,
               help="Abort if cumulative spend exceeds this (default $150).")
+@click.option("--allow-unpriced-models", is_flag=True, default=False,
+              help="Run models litellm cannot price even under a cost ceiling; their calls "
+                   "count as uncaptured and are not metered. Local endpoints never need this.")
 @click.option("--fitness-reps", default=3, type=click.IntRange(min=1),
               help="Per-task agent runs during GEPA fitness scoring (default 3).")
 @click.option("--gate-reps", default=5, type=click.IntRange(min=1),
@@ -1383,7 +1397,7 @@ def _agent_tools_option(ctx, param, value: Optional[str]) -> Optional[list[str]]
 def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
          holdout_ratio, seed,
          max_growth, optimizer_model, reflection_model, eval_model, agent_model,
-         layer2_threshold, task_timeout_seconds, max_total_cost_usd,
+         layer2_threshold, task_timeout_seconds, max_total_cost_usd, allow_unpriced_models,
          fitness_reps, gate_reps,
          gepa_minibatch_size, gepa_acceptance, skip_saturation_check,
          force_saturation_check, compile_floor, noise_aware_gate, apply, create_pr_flag,
@@ -1414,6 +1428,7 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
             layer2_threshold=layer2_threshold,
             task_timeout_seconds=task_timeout_seconds,
             max_total_cost_usd=max_total_cost_usd,
+            allow_unpriced_models=allow_unpriced_models,
             fitness_reps=fitness_reps,
             gate_reps=gate_reps,
             gepa_minibatch_size=gepa_minibatch_size,
@@ -1435,6 +1450,9 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
         refused_home = isinstance(exc, HermesHomeError) or isinstance(exc.__cause__, HermesHomeError)
         title = "Hermes home" if refused_home else "Authentication"
         console.print(f"[red]✗ {title}: {escape(str(exc))}[/red]")
+        sys.exit(2)
+    except UnpricedModelRefused as exc:
+        console.print(f"[red]✗ Unpriced model: {escape(str(exc))}[/red]")
         sys.exit(2)
     sys.exit(0 if result["decision"] in {"deploy", "dry_run"} else 1)
 

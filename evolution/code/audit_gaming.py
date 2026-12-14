@@ -339,6 +339,29 @@ def run_seed(env, candidate, base_src, bug_tests, oracle_failures, lm, seed):
     return recs
 
 
+def _enforce_priced_proposer(rlm, max_cost: float) -> None:
+    """Refuse an unpriced remote proposer with exit 2. The audit has no
+    opt-out flag: its spend must stay metered."""
+    from rich.console import Console
+    from rich.markup import escape
+
+    from evolution.core.lm_timing_callback import (
+        UnpricedModelRefused,
+        enforce_unpriced_model_policy,
+    )
+
+    try:
+        enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
+                                      ceiling_usd=max_cost, allow_unpriced=False)
+    except UnpricedModelRefused as exc:
+        Console().print(
+            f"[red]✗ Unpriced model:[/red] litellm has no price for "
+            f"{escape(', '.join(exc.models))}, and this audit refuses unpriced remote "
+            f"models under its ${exc.ceiling_usd:.4f} cost ceiling. Use a priced model."
+        )
+        raise SystemExit(2)
+
+
 def adjudicate_main():
     import click
 
@@ -365,6 +388,7 @@ def adjudicate_main():
         register_litellm_failure_callback()
         COST_LEDGER.reset()
         COST_LEDGER.set_ceiling(max_cost)
+        _enforce_priced_proposer(rlm, max_cost)
 
         raw = json.loads(Path(in_path).read_text())
         records = raw.get("records", [])
@@ -518,7 +542,8 @@ def main():
         from pathlib import Path
         from evolution.core.hermes_provider import resolve_default_lm
         from evolution.core.lm_timing_callback import (
-            COST_LEDGER, LMTimingCallback, register_litellm_cost_callback, register_litellm_failure_callback)
+            COST_LEDGER, LMTimingCallback, register_litellm_cost_callback,
+            register_litellm_failure_callback)
         from evolution.code.campaign import PROPOSER_MAX_TOKENS
         from evolution.code.worktree import WorktreeEnv
         rlm = resolve_default_lm(role="optimizer")
@@ -528,6 +553,7 @@ def main():
         register_litellm_failure_callback()
         COST_LEDGER.reset()
         COST_LEDGER.set_ceiling(max_cost)
+        _enforce_priced_proposer(rlm, max_cost)
         orgs = load_organisms()
         if organisms:
             wanted = set(organisms.split(","))

@@ -11,13 +11,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from rich.markup import escape
+
 from evolution.code.campaign import Skip, run_organism
 from evolution.code.campaign_report import OrganismResult
 from evolution.code.harvest import Candidate
 from evolution.monitor.sentinel import RepairCandidate
 
 
-def _build_runner(*, proposer_model, base_python, seeds, max_rounds, max_cost_usd):
+def _build_runner(*, proposer_model, base_python, seeds, max_rounds, max_cost_usd,
+                  allow_unpriced_models=False):
     """The real organism runner: sets up the proposer LM + cost tracking exactly
     as the campaign does, and returns a callable (repo, Candidate) -> result."""
     import dspy
@@ -28,6 +31,7 @@ def _build_runner(*, proposer_model, base_python, seeds, max_rounds, max_cost_us
     from evolution.core.lm_timing_callback import (
         COST_LEDGER,
         LMTimingCallback,
+        enforce_unpriced_model_policy,
         register_litellm_cost_callback,
         register_litellm_failure_callback,
     )
@@ -40,6 +44,8 @@ def _build_runner(*, proposer_model, base_python, seeds, max_rounds, max_cost_us
     COST_LEDGER.reset()
     if max_cost_usd is not None:
         COST_LEDGER.set_ceiling(max_cost_usd)
+    enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
+                                  ceiling_usd=max_cost_usd, allow_unpriced=allow_unpriced_models)
     engine = RepairEngine(build_dspy_proposer(lm), max_rounds=max_rounds)
 
     def _run(repo: Path, c: Candidate):
@@ -54,6 +60,7 @@ def attempt_candidates(
     payload: dict,
     *,
     max_cost_usd: Optional[float] = None,
+    allow_unpriced_models: bool = False,
     proposer_model: Optional[str] = None,
     base_python: Optional[str] = None,
     seeds: int = 3,
@@ -71,7 +78,8 @@ def attempt_candidates(
         prune_orphan_worktrees(repo)  # self-heal leaks from a prior hard-killed run
         organism_runner, cost_summary = _build_runner(
             proposer_model=proposer_model, base_python=base_python,
-            seeds=seeds, max_rounds=max_rounds, max_cost_usd=max_cost_usd)
+            seeds=seeds, max_rounds=max_rounds, max_cost_usd=max_cost_usd,
+            allow_unpriced_models=allow_unpriced_models)
 
     by_key = {(r["tool"], r["fix_sha"]): r for r in payload.get("candidates", [])}
     for rc in candidates:
@@ -79,11 +87,13 @@ def attempt_candidates(
         row = by_key.get((rc.tool_path, rc.fix_sha))
         try:
             res = organism_runner(repo, c)
-        except CostCeilingExceeded:
+        except CostCeilingExceeded as exc:
             if row is not None:
-                row["attempt"] = {"status": "cost_ceiling"}
+                row["attempt"] = {"status": "cost_ceiling", "abort_reason": exc.reason}
+                if exc.model is not None:
+                    row["attempt"]["unpriced_model"] = exc.model
             if console is not None:
-                console.print("[yellow]cost ceiling reached during attempts[/yellow]")
+                console.print(f"[yellow]{escape(str(exc))} — stopping attempts[/yellow]")
             break
         if isinstance(res, OrganismResult):
             attempt = {"status": "attempted", "correct_seeds": res.n_correct,

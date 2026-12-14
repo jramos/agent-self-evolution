@@ -80,6 +80,7 @@ def _stubs(section: str, evolved: str, reports: list, floor_text: Optional[str] 
         for name in (
             "register_litellm_failure_callback", "register_litellm_cost_callback",
             "instantiate_lm", "resolve_default_lm", "SaveCallJudge",
+            "enforce_unpriced_model_policy",
         ):
             stack.enter_context(patch(f"{_MOD}.{name}"))
         stack.enter_context(patch(f"{_MOD}.dspy.configure"))

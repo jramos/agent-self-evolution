@@ -69,6 +69,8 @@ from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
     LMTimingCallback,
+    UnpricedModelRefused,
+    enforce_unpriced_model_policy,
     register_litellm_cost_callback,
     register_litellm_failure_callback,
 )
@@ -482,6 +484,7 @@ def evolve(
     reflection_model: Optional[str] = None,
     eval_model: Optional[str] = None,
     max_total_cost_usd: Optional[float] = None,
+    allow_unpriced_models: bool = False,
     benchmark_cmd: Optional[str] = None,
     benchmark_timeout_seconds: int = 600,
     closed_loop_suite_path: Optional[Path] = None,
@@ -604,6 +607,15 @@ def evolve(
             if not dry_run:
                 _preflight_optimizer = resolve_default_lm(role="optimizer", explicit_model=optimizer_model)
                 _preflight_eval = resolve_default_lm(role="eval", explicit_model=eval_model)
+                _preflight_reflection = resolve_default_lm(
+                    role="reflection", explicit_model=reflection_model or optimizer_model
+                )
+                enforce_unpriced_model_policy(
+                    [(r.model, r.effective_api_base)
+                     for r in (_preflight_optimizer, _preflight_eval, _preflight_reflection)],
+                    ceiling_usd=max_total_cost_usd,
+                    allow_unpriced=allow_unpriced_models,
+                )
                 if not skip_preflight:
                     _preflight_lm_credentials([_preflight_optimizer, _preflight_eval])
                 # Cost advisor: only fire when the user inherited the eval
@@ -1824,7 +1836,7 @@ def evolve(
                 )
 
             return metrics
-        except (HermesHomeError, HermesProviderError) as exc:
+        except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
             logger.error("Run stopped: %s", exc)
             raise
         except CostCeilingExceeded as exc:
@@ -1853,7 +1865,7 @@ def evolve(
                 },
                 schema_version="5",
             )
-            return {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+            return {"decision": "aborted", "reason": exc.reason}
     finally:
         root_logger.removeHandler(file_handler)
         file_handler.close()
@@ -1957,6 +1969,13 @@ def evolve(
          "per runner. 0 is accepted (aborts on the first call after any spend "
          "is recorded; useful for testing). Negative values rejected. Off by "
          "default.",
+)
+@click.option(
+    "--allow-unpriced-models",
+    is_flag=True,
+    default=False,
+    help="Run models litellm cannot price even under a cost ceiling; their calls "
+         "count as uncaptured and are not metered. Local endpoints never need this.",
 )
 @click.option(
     "--benchmark-cmd",
@@ -2220,6 +2239,7 @@ def main(
     dry_run: bool,
     output_dir: Optional[Path],
     max_total_cost_usd: Optional[float],
+    allow_unpriced_models: bool,
     benchmark_cmd: Optional[str],
     benchmark_timeout_seconds: int,
     skip_preflight: bool,
@@ -2279,6 +2299,7 @@ def main(
             dry_run=dry_run,
             output_dir=output_dir,
             max_total_cost_usd=max_total_cost_usd,
+            allow_unpriced_models=allow_unpriced_models,
             benchmark_cmd=benchmark_cmd,
             benchmark_timeout_seconds=benchmark_timeout_seconds,
             closed_loop_suite_path=closed_loop_suite_path,
@@ -2313,6 +2334,9 @@ def main(
         sys.exit(2)
     except HermesHomeError as exc:
         console.print(Panel(escape(str(exc)), title="[bold]Hermes home[/bold]", border_style="red"))
+        sys.exit(2)
+    except UnpricedModelRefused as exc:
+        console.print(Panel(escape(str(exc)), title="[bold]Unpriced model[/bold]", border_style="red"))
         sys.exit(2)
 
 
