@@ -29,6 +29,7 @@ from functools import lru_cache
 import random
 import sqlite3
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -583,6 +584,48 @@ def _read_hermes_state_db(
     finally:
         conn.close()
     return ("ok" if out else "empty"), out, None
+
+
+def resolve_lineage_roots(parents: Mapping[str, Optional[str]]) -> dict[str, str]:
+    """Map every session id in ``parents`` to its topmost ancestor id.
+
+    ``parents`` maps a session id to its ``parent_session_id``. A parent that is
+    ``None``, empty or whitespace-only means "no parent", so the id is its own root. A
+    parent id that is not itself a key of ``parents`` (pruned or never recorded) is the
+    root. A cycle, including a session that is its own parent, maps every member and
+    every id leading into it to the lexicographically smallest cycle member, so the
+    result does not depend on iteration order.
+
+    The walk is iterative and memoised with no depth cap: a cap would cut a long
+    continuation chain in two and let one conversation straddle train and holdout.
+    """
+    roots: dict[str, str] = {}
+    for start in parents:
+        if start in roots:
+            continue
+        path: list[str] = []
+        seen: set[str] = set()
+        cur = start
+        while True:
+            if cur in roots:
+                root = roots[cur]
+                break
+            if cur in seen:
+                root = min(path[path.index(cur):])
+                break
+            seen.add(cur)
+            path.append(cur)
+            parent = parents[cur]
+            if parent is None or not parent.strip():
+                root = cur
+                break
+            if parent not in parents:
+                root = parent
+                break
+            cur = parent
+        for node in path:
+            roots[node] = root
+    return roots
 
 
 def _is_busy_error(exc: BaseException) -> bool:

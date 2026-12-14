@@ -38,6 +38,7 @@ from evolution.core.external_importers import (
     build_dataset_from_external,
     dedupe_mined_messages,
     iter_hermes_sessions,
+    resolve_lineage_roots,
     main,
     ClaudeCodeImporter,
     CopilotImporter,
@@ -2369,3 +2370,49 @@ class TestRelevanceFlag:
         from evolution.core.external_importers import _relevance_flag
 
         assert _relevance_flag(value) is expected
+
+
+class TestResolveLineageRoots:
+    def test_chain_resolves_to_the_top(self):
+        assert resolve_lineage_roots({"a": None, "b": "a", "c": "b"}) == {"a": "a", "b": "a", "c": "a"}
+
+    def test_fork_members_share_the_root(self):
+        assert resolve_lineage_roots({"a": None, "b": "a", "c": "a"}) == {"a": "a", "b": "a", "c": "a"}
+
+    def test_cycle_collapses_to_smallest_member_including_tail(self):
+        got = call_with_deadline(
+            5, lambda: resolve_lineage_roots({"x": "y", "y": "z", "z": "x", "w": "x"})
+        )
+        assert set(got.values()) == {"x"} and set(got) == {"x", "y", "z", "w"}
+
+    def test_self_parent_is_its_own_root(self):
+        assert call_with_deadline(5, lambda: resolve_lineage_roots({"s": "s"})) == {"s": "s"}
+
+    def test_dangling_parent_is_the_key(self):
+        assert resolve_lineage_roots({"b": "gone", "c": "gone"}) == {"b": "gone", "c": "gone"}
+
+    def test_blank_parent_is_a_root(self):
+        assert resolve_lineage_roots({"a": "", "b": "  ", "c": None}) == {"a": "a", "b": "b", "c": "c"}
+
+    def test_deep_chain_is_iterative(self):
+        parents = {f"n{i}": (f"n{i - 1}" if i else None) for i in range(50_000)}
+        assert set(resolve_lineage_roots(parents).values()) == {"n0"}
+
+    def test_result_is_independent_of_insertion_order(self):
+        parents = {"x": "y", "y": "z", "z": "x", "w": "x", "b": "a", "a": None}
+        reordered = dict(reversed(list(parents.items())))
+        assert resolve_lineage_roots(parents) == resolve_lineage_roots(reordered)
+
+    def test_nulled_links_after_a_prune_make_each_orphan_its_own_root(self):
+        assert resolve_lineage_roots({"child1": None, "child2": None}) == {"child1": "child1", "child2": "child2"}
+
+    def test_cycle_entered_at_a_larger_member_roots_at_the_smallest(self):
+        assert resolve_lineage_roots({"y": "z", "z": "x", "x": "y"}) == {"x": "x", "y": "x", "z": "x"}
+
+    def test_tail_entering_a_cycle_at_a_larger_member_roots_at_the_smallest(self):
+        got = resolve_lineage_roots({"w": "z", "y": "z", "z": "x", "x": "y"})
+        assert got == {"w": "x", "x": "x", "y": "x", "z": "x"}
+
+    def test_deep_chain_walked_from_the_tip_is_iterative(self):
+        parents = {f"n{i}": (f"n{i - 1}" if i else None) for i in reversed(range(50_000))}
+        assert set(resolve_lineage_roots(parents).values()) == {"n0"}
