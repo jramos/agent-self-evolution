@@ -44,6 +44,12 @@ from evolution.core.hermes_provider import (
     instantiate_lm,
     resolve_default_lm,
 )
+from evolution.core.holdout_looks import (
+    holdout_digest,
+    prior_looks_warnings,
+    record_holdout_looks,
+    task_holdout_rows,
+)
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
@@ -1157,6 +1163,18 @@ def evolve_prompt_section(
         **({"routing": routing} if routing is not None else {}),
         **section_payload,
     }
+    if not aborted:
+        decision_payload["holdout_looks"] = record_holdout_looks(
+            output_dir,
+            surfaces={
+                "closed_loop": (holdout_digest(task_holdout_rows(holdout_tasks)), len(holdout_tasks)),
+            },
+            artifact=section_name,
+            artifact_type="prompt_section",
+            decision=decision_payload["decision"],
+        )
+        for warning in prior_looks_warnings(decision_payload["holdout_looks"]):
+            console.print(f"[yellow]⚠ {warning}[/yellow]")
     gate_path = write_gate_decision(output_dir, decision_payload)
     console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
 

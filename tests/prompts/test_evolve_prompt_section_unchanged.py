@@ -100,10 +100,11 @@ def _gate(out: Path) -> dict:
     return json.loads((out / "gate_decision.json").read_text())
 
 
-def _run_hermes(tmp_path: Path, evolved: str, reports: list, **kwargs):
+def _run_hermes(tmp_path: Path, evolved: str, reports: list, *,
+                out: Optional[Path] = None, **kwargs):
     repo = _fake_repo(tmp_path)
     suite = _suite(tmp_path)
-    out = tmp_path / "out"
+    out = out if out is not None else tmp_path / "out"
     builder = repo / "agent" / "prompt_builder.py"
     before = builder.read_bytes()
     floor_text = kwargs.pop("floor_text", None)
@@ -176,13 +177,14 @@ class _OkRunner:
 
 
 def _run_claude_routing(tmp_path: Path, reports: Optional[list] = None, *,
-                        evolved: Optional[str] = None, gepa=None, runner=None, **kwargs):
+                        evolved: Optional[str] = None, gepa=None, runner=None,
+                        out: Optional[Path] = None, **kwargs):
     import dataclasses
 
     import evolution.prompts.evolve_prompt_section as eps
 
     catalog, suite, policy = write_routing_fixture(tmp_path)
-    out = tmp_path / "out"
+    out = out if out is not None else tmp_path / "out"
     real_build = eps.build_backend
     stub = runner if runner is not None else _OkRunner()
 
@@ -783,3 +785,72 @@ class TestPreflightValidityAndValset:
         assert ri["valset"] == "train"
         assert ri["skills_src_tree_sha256"] is None
         assert ri["row_skills_src_tree_sha256"] == {"catalog": skills_tree_sha256(catalog)}
+
+
+class TestPromptHoldoutLooks:
+    def test_prompt_verdict_records_closed_loop_look(self, tmp_path):
+        _, gate = _run_claude_routing(tmp_path)
+        looks = gate["holdout_looks"]
+        assert looks["ledger_scope"] == "run_local"
+        assert looks["surfaces"]["closed_loop"]["n"] == gate["run_inputs"]["n_holdout"]
+
+    def test_second_prompt_verdict_counts_one(self, tmp_path):
+        gates = []
+        for i in range(2):
+            fixture_dir = tmp_path / f"fx{i}"
+            fixture_dir.mkdir()
+            _, gate = _run_claude_routing(
+                fixture_dir, out=tmp_path / "output" / "prompts" / "POLICY" / f"r{i}",
+            )
+            gates.append(gate)
+        first, second = (g["holdout_looks"]["surfaces"]["closed_loop"] for g in gates)
+        assert first["prior_looks"] == 0
+        assert second["prior_looks"] == 1
+        assert first["sha256"] == second["sha256"]
+
+    def test_early_unchanged_reject_records_no_look(self, tmp_path):
+        out = tmp_path / "output" / "prompts" / _SECTION / "r1"
+        _, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [], out=out)
+        assert "holdout_looks" not in gate
+        assert not (tmp_path / "output" / "holdout_looks.jsonl").exists()
+
+
+class TestUnwritableLedgerKeepsPromptVerdicts:
+    @staticmethod
+    def _block_ledger(tmp_path):
+        (tmp_path / "output").mkdir(exist_ok=True)
+        (tmp_path / "output" / "holdout_looks.jsonl").mkdir()
+
+    def test_floor_path(self, tmp_path):
+        self._block_ledger(tmp_path)
+        result, gate, _, _ = _run_hermes(
+            tmp_path, _BASELINE, [_report("pass", wins=1), _report("pass")],
+            floor_text="FLOOR", apply=True,
+            out=tmp_path / "output" / "prompts" / _SECTION / "r1",
+        )
+        assert (gate["decision"], gate["reason"]) == ("deploy", "floor_fallback")
+        assert gate["deployed_artifact"] == "compiled_floor"
+        assert gate["holdout_looks"]["ledger_error"] == "IsADirectoryError"
+
+    def test_unchanged_after_gate_path(self, tmp_path):
+        self._block_ledger(tmp_path)
+        _, gate, _, _ = _run_hermes(
+            tmp_path, _BASELINE, [_report("regression", losses=1), _report("pass", wins=1)],
+            floor_text="FLOOR", apply=True,
+            out=tmp_path / "output" / "prompts" / _SECTION / "r1",
+        )
+        assert (gate["decision"], gate["reason"]) == ("reject", "unchanged_candidate")
+        assert gate["holdout_looks"]["ledger_error"] == "IsADirectoryError"
+
+    def test_routing_pass_path(self, tmp_path):
+        control = tmp_path / "control"
+        control.mkdir()
+        _, free = _run_claude_routing(control)
+        blocked_dir = tmp_path / "blocked"
+        blocked_dir.mkdir()
+        self._block_ledger(blocked_dir)
+        _, blocked = _run_claude_routing(
+            blocked_dir, out=blocked_dir / "output" / "prompts" / "POLICY" / "r1",
+        )
+        assert blocked["holdout_looks"]["ledger_error"] == "IsADirectoryError"
+        assert (blocked["decision"], blocked["reason"]) == (free["decision"], free["reason"])
