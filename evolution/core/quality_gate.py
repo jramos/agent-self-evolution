@@ -71,6 +71,40 @@ def _cl_required_gain(growth_pct: float, *, noise_floor_passes: float = 0.0) -> 
     return max(1, growth_required, noise_required)
 
 
+# The per-task pass rate that maximizes cl_null_false_pass, and the rate above
+# which a CL-primary verdict warns that the rule is a weak filter at this size.
+CL_NULL_WORST_CASE_P = 0.5
+CL_NULL_FALSE_PASS_WARN_RATE = 0.10
+
+
+def cl_null_false_pass(
+    n_tasks: int, required_gain: int, p: float = CL_NULL_WORST_CASE_P
+) -> float:
+    """Chance the reps=1 pass-count rule passes a candidate no better than baseline.
+
+    Each of ``n_tasks`` gate tasks is one independent baseline draw and one
+    evolved draw with the same per-task pass rate ``p``, so a task is a win with
+    probability ``p(1-p)``, a loss with the same probability, and a tie
+    otherwise. The result is the exact trinomial tail P(wins - losses >=
+    ``required_gain``); ``p = 0.5`` maximizes it.
+    """
+    if n_tasks < 1:
+        raise ValueError(f"n_tasks must be >= 1 (got {n_tasks})")
+    if required_gain < 1:
+        raise ValueError(f"required_gain must be >= 1 (got {required_gain})")
+    if not 0.0 <= p <= 1.0:
+        raise ValueError(f"p must be in [0, 1] (got {p})")
+    n, g = n_tasks, required_gain
+    q = p * (1 - p)
+    return sum(
+        math.comb(n, wins) * math.comb(n - wins, losses)
+        * q ** (wins + losses) * (1 - 2 * q) ** (n - wins - losses)
+        for wins in range(n + 1)
+        for losses in range(n - wins + 1)
+        if wins - losses >= g
+    )
+
+
 def _check_cl_primary_gate(
     *,
     baseline_cl_passes: int,
@@ -221,6 +255,7 @@ def append_cl_decision_fields(
     evolved_cl_draw_provenance: str = "unknown",
     baseline_cl_pairing: str = "preflight_unpaired",
     preflight_baseline_cl_per_example: Optional[list[float]] = None,
+    n_gate_tasks: Optional[int] = None,
 ) -> None:
     """Append the closed-loop deploy-gate decision fields to ``decision_payload``.
 
@@ -238,11 +273,23 @@ def append_cl_decision_fields(
 
     ``preflight_baseline_cl_per_example``, when given, records the pre-flight's
     baseline vector beside a paired one, for contrast only.
+
+    ``n_gate_tasks``, when given, records ``cl_gate_null_false_pass``: the
+    worst-case chance (``cl_null_false_pass``) that the required gain passes a
+    candidate no better than baseline on that many single-rep gate tasks.
     """
     if baseline_cl_pairing not in CL_BASELINE_PAIRINGS:
         raise ValueError(
             f"baseline_cl_pairing must be one of {CL_BASELINE_PAIRINGS} "
             f"(got {baseline_cl_pairing!r})"
+        )
+    if n_gate_tasks is not None and not (
+        n_gate_tasks == len(baseline_cl_per_example) == len(evolved_cl_per_example)
+    ):
+        raise ValueError(
+            f"n_gate_tasks ({n_gate_tasks}) must match the baseline "
+            f"({len(baseline_cl_per_example)}) and evolved "
+            f"({len(evolved_cl_per_example)}) closed-loop vectors"
         )
     decision_payload["baseline_closed_loop_per_example"] = baseline_cl_per_example
     decision_payload["evolved_closed_loop_per_example"] = evolved_cl_per_example
@@ -273,6 +320,15 @@ def append_cl_decision_fields(
         decision_payload["preflight_baseline_closed_loop_per_example"] = (
             preflight_baseline_cl_per_example
         )
+    if n_gate_tasks is not None:
+        required_gain = decision_payload["cl_required_gain"]
+        decision_payload["cl_gate_null_false_pass"] = {
+            "n_gate_tasks": n_gate_tasks,
+            "reps": 1,
+            "required_gain": required_gain,
+            "worst_case_p": CL_NULL_WORST_CASE_P,
+            "rate": cl_null_false_pass(n_gate_tasks, required_gain),
+        }
 
 
 # `default` is calibrated against the obsidian deploy (+24.2% growth,

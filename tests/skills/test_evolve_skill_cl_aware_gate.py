@@ -46,7 +46,8 @@ from evolution.validation.report import (
 
 _REAL_SATURATION_PREFLIGHT = saturation_check.saturation_preflight
 
-SUITE_FIXTURE = Path(__file__).parent.parent / "fixtures" / "closed_loop_suites" / "two_tasks.jsonl"
+# Seven tasks, ids task_0..task_6, matching _fake_validation_report.
+SUITE_FIXTURE = Path(__file__).parent.parent / "fixtures" / "closed_loop_suites" / "seven_tasks.jsonl"
 
 # Demo SKILL.md used as the baseline. Kept tiny + stable so the
 # growth-pct math in every test is predictable. Lengths:

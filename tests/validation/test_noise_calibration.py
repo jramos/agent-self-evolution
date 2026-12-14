@@ -41,6 +41,15 @@ def test_noise_floor_pass_count_sums_per_task_flip():
     assert noise_floor_pass_count(sidecar, multiplier=2.0) == pytest.approx(1.75)
 
 
+def test_noise_floor_scoped_to_task_ids():
+    from evolution.validation.noise_calibration import noise_floor_pass_count
+    sidecar = {"per_task_flip": {"a": 0.375, "b": 0.0, "c": 0.5}, "mean_per_task_flip": 0.29}
+    first_id = next(iter(sidecar["per_task_flip"]))
+    assert noise_floor_pass_count(sidecar, task_ids=[first_id]) == pytest.approx(
+        sidecar["per_task_flip"][first_id]
+    )
+
+
 def test_noise_floor_pass_count_degenerate_is_zero():
     from evolution.validation.noise_calibration import noise_floor_pass_count
     sidecar = {"per_task_flip": {"a": 0.5, "b": 0.5}, "mean_per_task_flip": 0.5, "is_degenerate": True}

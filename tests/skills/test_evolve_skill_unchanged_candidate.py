@@ -13,7 +13,6 @@ import contextlib
 import dataclasses
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -121,13 +120,20 @@ def _floor_report(floor_per_example: list[float], **overrides):
 @contextlib.contextmanager
 def _compiled_floor():
     """Stub the suite-compiler seams so ``--compile-floor`` yields a known
-    floor without reading a real suite file."""
-    suite = SimpleNamespace(path="fake_suite.jsonl", sha256="0" * 64, tasks=("t1", "t2"))
+    floor without reading a real suite file. The gate holdout is the seven
+    tasks ``_fake_validation_report`` scores."""
+    from evolution.validation.task import Task, TaskSuite
+
+    train = [Task(task_id="train_0", user_message="m")]
+    holdout = [Task(task_id=f"task_{i}", user_message="m") for i in range(7)]
+    suite = TaskSuite(
+        path=Path("fake_suite.jsonl"), sha256="0" * 64, tasks=tuple(train + holdout)
+    )
     with patch(
         "evolution.validation.task.TaskSuite.from_jsonl", return_value=suite,
     ), patch(
         "evolution.validation.task.split_train_holdout",
-        return_value=(["t1"], ["t2"]),
+        return_value=(train, holdout),
     ), patch(
         "evolution.validation.suite_compiler.compile_suite_floor",
         return_value=_FLOOR_TEXT,

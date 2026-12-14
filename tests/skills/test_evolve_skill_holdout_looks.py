@@ -84,7 +84,7 @@ def test_cl_primary_records_closed_loop_surface(
     assert payload["decision"] == "deploy"
     surfaces = payload["holdout_looks"]["surfaces"]
     assert set(surfaces) == {"synthetic", "closed_loop"}
-    assert surfaces["closed_loop"]["n"] == 2
+    assert surfaces["closed_loop"]["n"] == 7
 
 
 def test_aborts_record_no_look(

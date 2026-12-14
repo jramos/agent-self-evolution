@@ -473,20 +473,21 @@ class TestArtifactFormatProvenance:
         assert "closed_loop_artifact_format" not in payload["run_inputs"]
 
 
+def _recorder(cache):
+    calls: list[dict] = []
+
+    def build(**kwargs):
+        calls.append(kwargs)
+        return cache if kwargs.get("suite_path") is not None else None
+
+    return calls, build
+
+
 class TestEvolveWiresTheRunFrontmatter:
     """The harness fakes the cache builder, so assert what evolve() passes it:
     a wrong frontmatter here would install the wrong file on every arm."""
 
     _FRONTMATTER = "name: demo-skill\ndescription: a test skill"
-
-    def _recorder(self, cache):
-        calls: list[dict] = []
-
-        def build(**kwargs):
-            calls.append(kwargs)
-            return cache if kwargs.get("suite_path") is not None else None
-
-        return calls, build
 
     def test_the_cache_gets_the_run_frontmatter(self, tmp_path, monkeypatch):
         from unittest.mock import MagicMock
@@ -503,7 +504,7 @@ class TestEvolveWiresTheRunFrontmatter:
             f"---\n{self._FRONTMATTER}\n---\n\nDo X.\n"
         )
         monkeypatch.chdir(tmp_path)
-        calls, build = self._recorder(MagicMock())
+        calls, build = _recorder(MagicMock())
         with _patch_stack(
             sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body="Do X well.",
             holdout_evolved_mean=0.5,
@@ -541,7 +542,7 @@ class TestEvolveWiresTheRunFrontmatter:
             baseline_pass=[True] * 5 + [False] * 2,
             evolved_pass=[True] * 5 + [False] * 2,
         )
-        calls, build = self._recorder(cache)
+        calls, build = _recorder(cache)
         with _patch_stack(
             sat_report=_floor_report([1.0] * 7), fake_cache=cache, evolved_body="Do X well.",
         ), _compiled_floor(), patch(
@@ -557,7 +558,6 @@ class TestEvolveWiresTheRunFrontmatter:
         from unittest.mock import MagicMock
 
         from tests.skills.test_evolve_skill_cl_aware_gate import (
-            _fake_validation_report,
             _patch_stack,
             _run_evolve,
         )
@@ -577,10 +577,10 @@ class TestEvolveWiresTheRunFrontmatter:
         ))
         monkeypatch.chdir(tmp_path)
         cache = MagicMock()
-        cache.force_run.return_value = _fake_validation_report(
-            baseline_pass=[True] * 2, evolved_pass=[True] * 2,
+        cache.force_run.return_value = _report_over(
+            ["t1", "t3"], baseline_pass=[True] * 2, evolved_pass=[True] * 2,
         )
-        _, build = self._recorder(cache)
+        _, build = _recorder(cache)
         floor_inputs = []
 
         def record_floor(train_tasks):
@@ -599,6 +599,539 @@ class TestEvolveWiresTheRunFrontmatter:
             })
 
         assert floor_inputs == [["t0", "t2", "t4"]]
+
+
+_DEMO_SKILL = "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
+
+
+def _demo_skill_root(tmp_path: Path) -> Path:
+    skills_root = tmp_path / "skills"
+    (skills_root / "demo-skill").mkdir(parents=True)
+    (skills_root / "demo-skill" / "SKILL.md").write_text(_DEMO_SKILL)
+    return skills_root
+
+
+def _write_suite(path: Path, n: int, sides: "list[str] | None" = None) -> Path:
+    import json
+
+    rows = []
+    for i in range(n):
+        row = {"task_id": f"t{i}", "user_message": "m", "expected_tools": ["Read"]}
+        if sides is not None:
+            row["split"] = sides[i]
+        rows.append(json.dumps(row) + "\n")
+    path.write_text("".join(rows))
+    return path
+
+
+def _expected_split(suite: Path):
+    from evolution.validation.task import split_train_holdout
+
+    return split_train_holdout(TaskSuite.from_jsonl(suite).tasks, holdout_ratio=0.2, seed=42)
+
+
+def _report_over(task_ids: list[str], *, baseline_pass: list[bool], evolved_pass: list[bool]):
+    """A gate report whose two arms list ``task_ids``."""
+    import dataclasses
+
+    from tests.skills.test_evolve_skill_cl_aware_gate import _fake_validation_report
+
+    rpt = _fake_validation_report(baseline_pass=baseline_pass, evolved_pass=evolved_pass)
+
+    def _rename(phase):
+        return dataclasses.replace(phase, tasks=[
+            dataclasses.replace(t, task_id=tid) for t, tid in zip(phase.tasks, task_ids)
+        ])
+
+    return dataclasses.replace(rpt, baseline=_rename(rpt.baseline), evolved=_rename(rpt.evolved))
+
+
+def _gate_primary_sat_report(n_gate: int, **overrides):
+    import dataclasses
+
+    from tests.skills.test_evolve_skill_cl_aware_gate import _weak_signal_report
+
+    return dataclasses.replace(
+        _weak_signal_report(),
+        closed_loop_per_example=[1.0] * n_gate, closed_loop_n=n_gate, **overrides,
+    )
+
+
+class TestGatePrimarySplit:
+    """--closed-loop-gate-primary splits the suite as --compile-floor does: the
+    gate scores a holdout cache GEPA never searched against."""
+
+    def _run(self, tmp_path, *, cache, sat_report, extra_kwargs, extra_patches=()):
+        import contextlib
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import _patch_stack, _run_evolve
+
+        calls, build = _recorder(cache)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_patch_stack(
+                sat_report=sat_report, fake_cache=cache, evolved_body="Do X well.",
+            ))
+            stack.enter_context(patch(
+                "evolution.skills.evolve_skill._maybe_build_closed_loop_cache_skill",
+                side_effect=build,
+            ))
+            for p in extra_patches:
+                stack.enter_context(p)
+            _run_evolve(skill_dir=_demo_skill_root(tmp_path), extra_kwargs=extra_kwargs)
+        return calls
+
+    def _cache(self, ho, *, baseline_pass, evolved_pass, is_cached=False):
+        from unittest.mock import MagicMock
+
+        cache = MagicMock()
+        cache.is_cached.return_value = is_cached
+        cache.force_run.return_value = _report_over(
+            [t.task_id for t in ho], baseline_pass=baseline_pass, evolved_pass=evolved_pass,
+        )
+        return cache
+
+    def test_gate_primary_builds_holdout_and_train_caches(self, tmp_path, monkeypatch):
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        tr, ho = _expected_split(suite)
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(ho, baseline_pass=[False] * len(ho), evolved_pass=[False] * len(ho))
+
+        calls = self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(len(ho)),
+            extra_kwargs={"closed_loop_gate_primary": True, "closed_loop_suite_path": suite},
+        )
+
+        assert len(calls) == 2
+        assert [t.task_id for t in calls[0]["suite_override"].tasks] == [t.task_id for t in ho]
+        assert [t.task_id for t in calls[1]["suite_override"].tasks] == [t.task_id for t in tr]
+
+    def test_gate_primary_behavioral_examples_are_train_only(self, tmp_path, monkeypatch):
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        tr, ho = _expected_split(suite)
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(ho, baseline_pass=[False] * len(ho), evolved_pass=[False] * len(ho))
+        overrides = []
+
+        def load(path, *, suite_override=None):
+            overrides.append(suite_override)
+            return []
+
+        self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(len(ho)),
+            extra_kwargs={
+                "closed_loop_gate_primary": True, "closed_loop_suite_path": suite,
+                "closed_loop_mode": "trainset",
+            },
+            extra_patches=[patch(
+                "evolution.skills.evolve_skill._load_behavioral_examples_from_suite",
+                side_effect=load,
+            )],
+        )
+
+        assert len(overrides) == 1
+        assert [t.task_id for t in overrides[0].tasks] == [t.task_id for t in tr]
+
+    def test_gate_primary_payload_scope_and_disclosure(self, tmp_path, monkeypatch, capsys):
+        from evolution.core.quality_gate import cl_null_false_pass
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        tr, ho = _expected_split(suite)
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(ho, baseline_pass=[False] * len(ho), evolved_pass=[True] * len(ho))
+
+        self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(len(ho)),
+            extra_kwargs={"closed_loop_gate_primary": True, "closed_loop_suite_path": suite},
+        )
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision"] == "deploy"
+        assert payload["closed_loop_gate_scope"] == {
+            "split": "holdout", "n_gate_tasks": len(ho), "n_train_tasks": len(tr),
+            "holdout_ratio": 0.2,
+        }
+        assert payload["evolved_cl_draw_provenance"] == "fresh_gate_draw"
+        assert payload["cl_gate_null_false_pass"]["rate"] == cl_null_false_pass(
+            len(ho), payload["cl_required_gain"]
+        )
+        assert payload["holdout_looks"]["surfaces"]["closed_loop"]["n"] == len(ho)
+        assert "CL-primary gate null false-pass" in capsys.readouterr().out
+
+    def test_gate_report_over_other_tasks_raises(self, tmp_path, monkeypatch):
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        tr, ho = _expected_split(suite)
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(tr, baseline_pass=[False] * len(tr), evolved_pass=[True] * len(tr))
+
+        with pytest.raises(ValueError, match="gate report tasks differ"):
+            self._run(
+                tmp_path, cache=cache, sat_report=_gate_primary_sat_report(len(ho)),
+                extra_kwargs={"closed_loop_gate_primary": True, "closed_loop_suite_path": suite},
+            )
+
+    def test_pinned_suite_records_no_holdout_ratio(self, tmp_path, monkeypatch):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        suite = _write_suite(
+            tmp_path / "pinned.jsonl", 5, sides=["train", "holdout", "train", "holdout", "train"],
+        )
+        monkeypatch.chdir(tmp_path)
+        ho = TaskSuite.from_jsonl(suite).tasks[1::2]
+        cache = self._cache(ho, baseline_pass=[False] * 2, evolved_pass=[False] * 2)
+
+        self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(2),
+            extra_kwargs={"closed_loop_gate_primary": True, "closed_loop_suite_path": suite},
+        )
+
+        assert _latest_gate_decision(tmp_path)["closed_loop_gate_scope"] == {
+            "split": "holdout", "n_gate_tasks": 2, "n_train_tasks": 3, "holdout_ratio": None,
+        }
+
+    def test_gate_primary_without_preflight_is_refused(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import _fake_skill_dataset
+
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        monkeypatch.chdir(tmp_path)
+        builder = MagicMock()
+        builder.return_value.generate.return_value = _fake_skill_dataset()
+
+        with pytest.raises(ValueError, match="--no-saturation-check"):
+            self._run(
+                tmp_path, cache=MagicMock(), sat_report=_gate_primary_sat_report(1),
+                extra_kwargs={
+                    "closed_loop_gate_primary": True, "closed_loop_suite_path": suite,
+                    "skip_saturation_check": True,
+                },
+                extra_patches=[patch(
+                    "evolution.skills.evolve_skill.SyntheticDatasetBuilder", builder,
+                )],
+            )
+
+        builder.assert_not_called()
+
+    def test_band_path_without_gate_primary_keeps_one_cache(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _fake_validation_report,
+            _latest_gate_decision,
+            _weak_signal_report,
+        )
+
+        monkeypatch.chdir(tmp_path)
+        cache = MagicMock()
+        cache.is_cached.return_value = False
+        cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True] + [False] * 6, evolved_pass=[True] + [False] * 6,
+        )
+
+        calls = self._run(tmp_path, cache=cache, sat_report=_weak_signal_report(), extra_kwargs={})
+
+        assert len(calls) == 1
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision_signal"] == "closed_loop"
+        assert payload["closed_loop_gate_scope"]["split"] == "whole_suite"
+
+    def test_gate_primary_preflight_cache_hit_label(self, tmp_path, monkeypatch):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        _, ho = _expected_split(suite)
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(
+            ho, baseline_pass=[False] * len(ho), evolved_pass=[False] * len(ho), is_cached=True,
+        )
+
+        self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(len(ho)),
+            extra_kwargs={"closed_loop_gate_primary": True, "closed_loop_suite_path": suite},
+        )
+
+        assert _latest_gate_decision(tmp_path)["evolved_cl_draw_provenance"] == (
+            "cache_hit_of_preflight_draw"
+        )
+
+    def test_gate_primary_needs_two_tasks(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from tests.skills.test_evolve_skill_cl_aware_gate import _fake_skill_dataset
+
+        suite = _write_suite(tmp_path / "one.jsonl", 1)
+        monkeypatch.chdir(tmp_path)
+        builder = MagicMock()
+        builder.return_value.generate.return_value = _fake_skill_dataset()
+
+        with pytest.raises(ValueError, match="at least 2 closed-loop tasks"):
+            self._run(
+                tmp_path, cache=MagicMock(), sat_report=_gate_primary_sat_report(1),
+                extra_kwargs={"closed_loop_gate_primary": True, "closed_loop_suite_path": suite},
+                extra_patches=[patch(
+                    "evolution.skills.evolve_skill.SyntheticDatasetBuilder", builder,
+                )],
+            )
+
+        builder.assert_not_called()
+
+    def test_gate_primary_with_compile_floor_splits_once(self, tmp_path, monkeypatch):
+        from tests.skills.test_evolve_skill_unchanged_candidate import _floor_report
+
+        suite = _write_suite(
+            tmp_path / "pinned.jsonl", 5, sides=["train", "holdout", "train", "holdout", "train"],
+        )
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(
+            TaskSuite.from_jsonl(suite).tasks[1::2],
+            baseline_pass=[True] * 2, evolved_pass=[True] * 2,
+        )
+        floor_inputs = []
+
+        def record_floor(train_tasks):
+            floor_inputs.append([t.task_id for t in train_tasks])
+            return ""
+
+        calls = self._run(
+            tmp_path, cache=cache, sat_report=_floor_report([1.0] * 2),
+            extra_kwargs={
+                "closed_loop_gate_primary": True, "compile_floor": True,
+                "closed_loop_suite_path": suite,
+            },
+            extra_patches=[patch(
+                "evolution.validation.suite_compiler.compile_suite_floor", side_effect=record_floor,
+            )],
+        )
+
+        assert len(calls) == 2
+        assert [t.task_id for t in calls[0]["suite_override"].tasks] == ["t1", "t3"]
+        assert [t.task_id for t in calls[1]["suite_override"].tasks] == ["t0", "t2", "t4"]
+        assert floor_inputs == [["t0", "t2", "t4"]]
+
+
+@pytest.mark.parametrize("band", ["healthy", "no_headroom", "uniform_failure", "weak_signal"])
+class TestGatePrimaryDataFlow:
+    """Under gate-primary every band routes to the CL-primary gate; GEPA's
+    search sees only the train split and the gate only the holdout."""
+
+    def _run(
+        self, tmp_path, monkeypatch, band, *,
+        gate_baseline_pass=None, gate_evolved_pass=None,
+        sat_overrides=None, extra_kwargs=None, extra_patches=(),
+    ):
+        import contextlib
+        import dataclasses
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        import evolution.skills.evolve_skill as evolve_skill_mod
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _make_fake_gepa,
+            _patch_stack,
+            _run_evolve,
+            _weak_signal_report,
+        )
+
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        tr, ho = _expected_split(suite)
+        monkeypatch.chdir(tmp_path)
+        n = len(ho)
+
+        gate_cache, metric_cache = MagicMock(name="gate_cache"), MagicMock(name="metric_cache")
+        for c in (gate_cache, metric_cache):
+            c.is_cached.return_value = False
+        gate_cache.force_run.return_value = _report_over(
+            [t.task_id for t in ho],
+            baseline_pass=gate_baseline_pass or [False] * n,
+            evolved_pass=gate_evolved_pass or [False] * n,
+        )
+        built = iter([gate_cache, metric_cache])
+        calls: list[dict] = []
+
+        def build(**kwargs):
+            calls.append(kwargs)
+            return next(built)
+
+        sat_report = dataclasses.replace(
+            _weak_signal_report(), band=band,
+            closed_loop_per_example=[1.0] * n, closed_loop_n=n, **(sat_overrides or {}),
+        )
+        preflight_kwargs: dict = {}
+
+        def preflight(**kwargs):
+            preflight_kwargs.update(kwargs)
+            return sat_report
+
+        gepa: dict = {}
+        _BaseGEPA = _make_fake_gepa("Do X well.")
+
+        class _CapturingGEPA(_BaseGEPA):
+            def compile(self, baseline_module, *, trainset, valset):
+                gepa["trainset"], gepa["valset"] = list(trainset), list(valset)
+                return super().compile(baseline_module, trainset=trainset, valset=valset)
+
+        kwargs = {
+            "closed_loop_gate_primary": True, "closed_loop_suite_path": suite,
+            "closed_loop_mode": "trainset", "closed_loop_in_valset": True,
+        }
+        kwargs.update(extra_kwargs or {})
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_patch_stack(
+                sat_report=sat_report, fake_cache=gate_cache, evolved_body="Do X well.",
+            ))
+            stack.enter_context(patch(
+                "evolution.skills.evolve_skill._maybe_build_closed_loop_cache_skill",
+                side_effect=build,
+            ))
+            stack.enter_context(patch(
+                "evolution.skills.evolve_skill.saturation_preflight", side_effect=preflight,
+            ))
+            stack.enter_context(patch(
+                "evolution.skills.evolve_skill.dspy.GEPA", new=_CapturingGEPA,
+            ))
+            metric_mock = stack.enter_context(patch(
+                "evolution.skills.evolve_skill.make_skill_fitness_metric",
+                wraps=evolve_skill_mod.make_skill_fitness_metric,
+            ))
+            for p in extra_patches:
+                stack.enter_context(p)
+            _run_evolve(skill_dir=_demo_skill_root(tmp_path), extra_kwargs=kwargs)
+
+        return SimpleNamespace(
+            tr=tr, ho=ho, calls=calls, gate_cache=gate_cache, metric_cache=metric_cache,
+            metric_kwargs=metric_mock.call_args.kwargs, preflight_kwargs=preflight_kwargs,
+            gepa=gepa, suite=suite,
+        )
+
+    def test_train_only_into_search_holdout_only_into_gate(self, tmp_path, monkeypatch, band):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        r = self._run(tmp_path, monkeypatch, band)
+        tr, ho = r.tr, r.ho
+
+        def ids(s):
+            return [t.task_id for t in s.tasks]
+
+        def cl_ids(xs):
+            return sorted(
+                x.closed_loop_task_id for x in xs if getattr(x, "closed_loop_task_id", None)
+            )
+
+        assert ids(r.calls[0]["suite_override"]) == [t.task_id for t in ho]
+        assert ids(r.calls[1]["suite_override"]) == [t.task_id for t in tr]
+        assert r.metric_kwargs["closed_loop_cache"] is r.metric_cache
+        assert r.preflight_kwargs["closed_loop_cache"] is r.gate_cache
+        assert cl_ids(r.gepa["trainset"]) == sorted(t.task_id for t in tr)
+        assert cl_ids(r.gepa["valset"]) == sorted(t.task_id for t in tr)
+        r.gate_cache.force_run.assert_called_once()
+        r.metric_cache.force_run.assert_not_called()
+        assert set(cl_ids(r.gepa["trainset"]) + cl_ids(r.gepa["valset"])).isdisjoint(
+            t.task_id for t in ho
+        )
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision_signal"] == "closed_loop"
+        assert (payload["evolved_cl_draw_provenance"], payload["baseline_cl_pairing"]) == (
+            "fresh_gate_draw", "gate_paired",
+        )
+        # The pre-flight passed every gate task; the paired gate draw passed none.
+        assert payload["baseline_closed_loop_per_example"] == [0.0] * len(ho)
+        assert payload["cl_tasks_gained"] == 0
+
+    def test_floor_compares_against_its_own_draw(self, tmp_path, monkeypatch, band):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        floor_inputs: list = []
+
+        def compile_floor(train_tasks):
+            floor_inputs.append([t.task_id for t in train_tasks])
+            return "FLOOR"
+
+        suite_tasks = _expected_split(_write_suite(tmp_path / "suite.jsonl", 5))
+        n = len(suite_tasks[1])
+        r = self._run(
+            tmp_path, monkeypatch, band,
+            sat_overrides={
+                "floor_per_example": [1.0] * n, "floor_baseline_per_example": [0.0] * n,
+            },
+            extra_kwargs={"compile_floor": True},
+            extra_patches=[
+                patch(
+                    "evolution.validation.suite_compiler.compile_suite_floor",
+                    side_effect=compile_floor,
+                ),
+                patch("evolution.validation.suite_compiler.assert_no_holdout_leakage"),
+            ],
+        )
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["cl_tasks_gained"] == 0
+        assert payload["deployed_artifact"] == "compiled_floor"
+        assert payload["floor_fallback"]["baseline_cl_passes"] == 0
+        assert floor_inputs == [[t.task_id for t in r.tr]]
+
+    def test_noise_floor_counts_gate_tasks_only(self, tmp_path, monkeypatch, band):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        sidecar = {
+            "per_task_flip": {f"t{i}": 0.5 for i in range(5)},
+            "mean_per_task_flip": 0.5,
+            "is_degenerate": False,
+        }
+        r = self._run(
+            tmp_path, monkeypatch, band,
+            extra_kwargs={"noise_aware_gate": True},
+            extra_patches=[patch(
+                "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+            )],
+        )
+
+        assert _latest_gate_decision(tmp_path)["cl_noise_floor_passes"] == 0.5 * len(r.ho)
+
+    def test_gate_tasks_missing_from_the_sidecar_are_recorded(
+        self, tmp_path, monkeypatch, band, capsys,
+    ):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        _, ho = _expected_split(suite)
+        missing = ho[0].task_id
+        sidecar = {
+            "per_task_flip": {f"t{i}": 0.5 for i in range(5) if f"t{i}" != missing},
+            "mean_per_task_flip": 0.5,
+            "is_degenerate": False,
+        }
+        self._run(
+            tmp_path, monkeypatch, band,
+            extra_kwargs={"noise_aware_gate": True},
+            extra_patches=[patch(
+                "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+            )],
+        )
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["noise_floor_missing_task_ids"] == [missing]
+        assert "missing from the noise sidecar" in " ".join(capsys.readouterr().out.split())
+
+    def test_no_missing_ids_key_when_the_sidecar_covers_the_gate(
+        self, tmp_path, monkeypatch, band,
+    ):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        sidecar = {
+            "per_task_flip": {f"t{i}": 0.5 for i in range(5)},
+            "mean_per_task_flip": 0.5,
+            "is_degenerate": False,
+        }
+        self._run(
+            tmp_path, monkeypatch, band,
+            extra_kwargs={"noise_aware_gate": True},
+            extra_patches=[patch(
+                "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+            )],
+        )
+
+        assert "noise_floor_missing_task_ids" not in _latest_gate_decision(tmp_path)
 
 
 class TestSaturationLedgerFormat:
@@ -715,3 +1248,35 @@ class TestWholeFileDelivery:
         plugin = ClaudeCodeAgentRunner(require_sandbox=False)._stage_skill_plugin(home, installer.skills_src)
         staged = (plugin / "skills" / "systematic_debugging" / "SKILL.md").read_text()
         assert staged.startswith(f"---\n{_FM}\n---\n")
+
+
+class TestGatePrimaryCliBoundary:
+    def _invoke(self, tmp_path, n_tasks, *extra):
+        from click.testing import CliRunner
+
+        from evolution.skills.evolve_skill import main
+
+        suite = _write_suite(tmp_path / "suite.jsonl", n_tasks)
+        with patch("evolution.skills.evolve_skill.evolve") as ev:
+            result = CliRunner().invoke(main, [
+                "--skill", "x", "--closed-loop-during-evolution", str(suite),
+                "--closed-loop-gate-primary", *extra,
+            ])
+        return result, ev
+
+    def test_one_task_suite_is_a_usage_error(self, tmp_path):
+        result, ev = self._invoke(tmp_path, 1)
+        assert result.exit_code == 2, result.output
+        assert "needs at least 2 closed-loop tasks (got 1)" in " ".join(result.output.split())
+        ev.assert_not_called()
+
+    def test_skipped_preflight_is_a_usage_error(self, tmp_path):
+        result, ev = self._invoke(tmp_path, 5, "--no-saturation-check")
+        assert result.exit_code == 2, result.output
+        assert "--no-saturation-check" in result.output
+        ev.assert_not_called()
+
+    def test_valid_gate_primary_reaches_evolve(self, tmp_path):
+        result, ev = self._invoke(tmp_path, 5)
+        assert result.exit_code == 0, result.output
+        assert ev.call_args.kwargs["closed_loop_gate_primary"] is True

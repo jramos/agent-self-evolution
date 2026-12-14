@@ -20,6 +20,7 @@ from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.quality_gate import (
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
+    cl_null_false_pass,
     resolve_floor_fallback,
     resolve_proposer_mode,
     write_artifact,
@@ -356,3 +357,20 @@ class TestWriteArtifact:
         digest = write_artifact(p, "café — x")
         assert p.read_bytes() == "café — x".encode("utf-8")
         assert digest == hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+class TestClNullFalsePass:
+    @pytest.mark.parametrize("n,g,expected", [
+        (1, 1, 1 / 4), (2, 1, 5 / 16), (3, 1, 11 / 32), (4, 1, 93 / 256),
+        (6, 1, 793 / 2048), (2, 2, 1 / 16), (4, 2, 37 / 256), (2, 3, 0.0),
+    ])
+    def test_exact_tail(self, n, g, expected):
+        assert cl_null_false_pass(n, g) == pytest.approx(expected, abs=1e-15)
+
+    def test_p_half_is_the_worst_case(self):
+        assert max(cl_null_false_pass(4, 1, k / 20) for k in range(1, 20)) == cl_null_false_pass(4, 1)
+
+    @pytest.mark.parametrize("args", [(0, 1), (2, 0), (2, 1, 1.5)])
+    def test_rejects_bad_inputs(self, args):
+        with pytest.raises(ValueError):
+            cl_null_false_pass(*args)

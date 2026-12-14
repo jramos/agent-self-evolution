@@ -7,10 +7,12 @@ import math
 import pytest
 
 from evolution.core.quality_gate import (
+    CL_NULL_WORST_CASE_P,
     CL_PRIMARY_GROWTH_FREE_THRESHOLD,
     CL_PRIMARY_GROWTH_SLOPE,
     CL_PRIMARY_SYNTH_TOLERANCE,
     append_cl_decision_fields,
+    cl_null_false_pass,
 )
 
 
@@ -130,3 +132,37 @@ class TestAppendClDecisionFields:
             avg_evolved=0.50 - CL_PRIMARY_SYNTH_TOLERANCE - 0.001,
         )
         assert over_payload["synthetic_sanity_check"]["passed"] is False
+
+    def test_null_false_pass_recorded(self):
+        payload: dict = {}
+        _call(
+            payload, n_gate_tasks=4, growth_pct=0.25,
+            baseline_cl_per_example=[1.0, 0.0, 1.0, 0.0],
+            evolved_cl_per_example=[1.0, 1.0, 1.0, 0.0],
+        )
+        assert payload["cl_gate_null_false_pass"] == {
+            "n_gate_tasks": 4,
+            "reps": 1,
+            "required_gain": payload["cl_required_gain"],
+            "worst_case_p": CL_NULL_WORST_CASE_P,
+            "rate": cl_null_false_pass(4, payload["cl_required_gain"]),
+        }
+
+    def test_worst_case_p_is_the_helper_default(self):
+        assert CL_NULL_WORST_CASE_P == 0.5
+        assert cl_null_false_pass(3, 1) == cl_null_false_pass(3, 1, p=CL_NULL_WORST_CASE_P)
+
+    @pytest.mark.parametrize("vectors", [
+        {"evolved_cl_per_example": [1.0, 1.0]},
+        {"baseline_cl_per_example": [1.0, 0.0]},
+    ])
+    def test_gate_task_count_must_match_the_vectors(self, vectors):
+        payload: dict = {}
+        with pytest.raises(ValueError, match="n_gate_tasks"):
+            _call(payload, n_gate_tasks=3, **vectors)
+        assert payload == {}
+
+    def test_null_false_pass_absent_without_gate_task_count(self):
+        payload: dict = {}
+        _call(payload)
+        assert "cl_gate_null_false_pass" not in payload
