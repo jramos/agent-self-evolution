@@ -35,6 +35,7 @@ import dspy
 from rich.console import Console
 from rich.markup import escape
 
+from evolution.core.abstention import abstained_reps, abstained_task_reps
 from evolution.core.config import EvolutionConfig
 from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import (
@@ -202,6 +203,16 @@ def _prompt_pr_block(create_pr_flag: bool) -> dict[str, Any]:
                   "with the local override-hook commit); use --apply + manual PR",
         "url": None,
     }
+
+
+def _warn_uncaptured_cost() -> None:
+    cost_summary = COST_LEDGER.summary()
+    n_uncaptured = cost_summary["n_cost_uncaptured"]
+    if n_uncaptured > 0:
+        console.print(
+            f"[yellow]{n_uncaptured} of {cost_summary['n_agent_runs']} agent runs "
+            f"had uncaptured cost; the recorded total is a lower bound.[/yellow]"
+        )
 
 
 def _section_text_from_candidate(candidate: Any, section_name: str) -> str:
@@ -1057,8 +1068,11 @@ def evolve_prompt_section(
         reason = "passed"
     elif candidate_unchanged:
         reason = "unchanged_candidate"
+    elif report.decision == "incomplete":
+        reason = "cl_eval_incomplete"
     else:
         reason = "closed_loop_gate"
+    aborted = reason == "cl_eval_incomplete"
     floor_fallback_block = None
     if floor_deployed:
         floor_fallback_block = {
@@ -1077,9 +1091,10 @@ def evolve_prompt_section(
     routing = routing_summary(holdout_tasks, report)
     decision_payload = {
         "schema_version": _GATE_SCHEMA_VERSION,
-        "decision": "deploy" if deploy else "reject",
+        "decision": "deploy" if deploy else ("aborted" if aborted else "reject"),
         "reason": reason,
         "decision_signal": "closed_loop",
+        **({"stage": "gate"} if aborted else {}),
         "baseline_chars": baseline_chars,
         "evolved_chars": len(evolved_text),
         "growth_pct": (len(evolved_text) - baseline_chars) / max(1, baseline_chars),
@@ -1091,6 +1106,14 @@ def evolve_prompt_section(
             "n_wins": report.delta.n_wins,
             "n_losses": report.delta.n_losses,
             "n_ties": report.delta.n_ties,
+            "abstained_reps": {
+                "baseline": sum(abstained_reps(t) for t in report.baseline.tasks),
+                "evolved": sum(abstained_reps(t) for t in report.evolved.tasks),
+            },
+            "abstained_tasks": {
+                "baseline": list(abstained_task_reps(report.baseline.tasks)),
+                "evolved": list(abstained_task_reps(report.evolved.tasks)),
+            },
             # Whether the noise-aware tolerance was requested; the applied
             # tolerance + within-noise neutralization land in decision_reasons.
             "noise_aware": noise_aware_gate,
@@ -1115,6 +1138,23 @@ def evolve_prompt_section(
     }
     gate_path = write_gate_decision(output_dir, decision_payload)
     console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
+
+    if aborted:
+        abstained = decision_payload["closed_loop"]["abstained_tasks"]
+        logger.error(
+            "Run aborted: %s (gate): abstained reps leave the closed-loop verdict open; "
+            "abstained tasks: baseline %s; evolved %s",
+            reason,
+            ", ".join(abstained["baseline"]) or "none",
+            ", ".join(abstained["evolved"]) or "none",
+        )
+        console.print(
+            f"[red]✗ Closed-loop gate could not decide ({report.decision}): "
+            f"abstained reps leave the verdict open — not deploying[/red]"
+        )
+        _warn_uncaptured_cost()
+        print_skipped_output_notices(reason, apply_in_place=apply, decision="aborted")
+        return {"decision": "aborted", "reason": "cl_eval_incomplete"}
 
     if val_aggregate_scores is not None:
         append_search_telemetry(
@@ -1148,13 +1188,7 @@ def evolve_prompt_section(
                 decision=decision_payload["decision"],
             )
 
-    cost_summary = COST_LEDGER.summary()
-    n_uncaptured = cost_summary["n_cost_uncaptured"]
-    if n_uncaptured > 0:
-        console.print(
-            f"[yellow]{n_uncaptured} of {cost_summary['n_agent_runs']} agent runs "
-            f"had uncaptured cost; the recorded total is a lower bound.[/yellow]"
-        )
+    _warn_uncaptured_cost()
 
     if not deploy:
         if candidate_unchanged:

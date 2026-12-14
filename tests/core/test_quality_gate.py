@@ -268,6 +268,17 @@ class TestPrintSkippedOutputNotices:
             "--patch skipped: gate rejected (decision: reject, reason: x)\n"
         )
 
+    def test_aborted_says_no_gate_verdict(self, capsys):
+        from evolution.core.quality_gate import print_skipped_output_notices
+
+        print_skipped_output_notices(
+            "x", apply_in_place=True, emit_patch=True, decision="aborted",
+        )
+        assert capsys.readouterr().err == (
+            "--apply skipped: no gate verdict (decision: aborted, reason: x)\n"
+            "--patch skipped: no gate verdict (decision: aborted, reason: x)\n"
+        )
+
     def test_apply_only(self, capsys):
         from evolution.core.quality_gate import print_skipped_output_notices
 

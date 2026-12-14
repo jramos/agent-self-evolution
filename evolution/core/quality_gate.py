@@ -146,17 +146,24 @@ def text_unchanged(baseline: str, evolved: str) -> bool:
 
 def print_skipped_output_notices(
     reason: str, *, apply_in_place: bool, emit_patch: bool = False,
+    decision: str = "reject",
 ) -> None:
     """Tell ``--apply`` / ``--patch`` callers on stderr why nothing was written,
-    so a script reading the patch from stdout isn't left with silent emptiness."""
+    so a script reading the patch from stdout isn't left with silent emptiness.
+
+    ``decision="reject"`` reports a gate reject ("gate rejected"); any other
+    decision, such as ``"aborted"``, reports a run that stopped with no gate
+    verdict ("no gate verdict").
+    """
+    label = "gate rejected" if decision == "reject" else "no gate verdict"
     if apply_in_place:
         print(
-            f"--apply skipped: gate rejected (decision: reject, reason: {reason})",
+            f"--apply skipped: {label} (decision: {decision}, reason: {reason})",
             file=sys.stderr,
         )
     if emit_patch:
         print(
-            f"--patch skipped: gate rejected (decision: reject, reason: {reason})",
+            f"--patch skipped: {label} (decision: {decision}, reason: {reason})",
             file=sys.stderr,
         )
 
