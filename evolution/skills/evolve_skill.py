@@ -2324,7 +2324,7 @@ def evolve(
     default=None,
     help="LiteLLM model string for the optimizer LM (e.g. anthropic/claude-opus-4-5, "
     "openai/gpt-4.1, openrouter/anthropic/claude-opus-4-5). When unset, defaults "
-    "to the model resolved from ~/.hermes/config.yaml + auth.json + provider env "
+    "to the model resolved from the Hermes home's config.yaml + auth.json + provider env "
     "vars; if neither is configured, exits with an actionable error. "
     "Reflection LM is controlled separately by --reflection-model.",
 )
@@ -2730,7 +2730,7 @@ def evolve(
     type=str,
     help="Override the agent model the closed-loop validator runs `hermes -z` "
          "with (passed as `hermes -m MODEL -z ...`). When unset, the validator "
-         "uses whatever's in your ~/.hermes/config.yaml. Useful when your "
+         "uses whatever's in your Hermes home's config.yaml. Useful when your "
          "daily-driver Hermes model is so capable it saturates the planted-bug "
          "suite at 100%, hiding the behavioral signal closed-loop is supposed "
          "to surface — run validation against a weaker model without touching "

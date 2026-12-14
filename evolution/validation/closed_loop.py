@@ -99,7 +99,7 @@ def main(
 ) -> None:
     """Closed-loop validation: run baseline + evolved through real hermes
     sessions on a task suite, report whether evolved measurably shifted
-    behavior. Exit 0 on pass, 1 on regression.
+    behavior. Exit 0 on pass, 1 on regression, 2 if the Hermes home is refused.
     """
     if output_dir is None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")

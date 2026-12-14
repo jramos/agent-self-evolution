@@ -1766,8 +1766,8 @@ def evolve(
     help=(
         "Where the eval dataset comes from. 'synthetic' (default) generates "
         "tasks via the three-bucket synthetic generator. 'sessiondb' mines "
-        "real Hermes session history from ~/.hermes/state.db (legacy "
-        "~/.hermes/sessions/*.json only when state.db is absent) for "
+        "real Hermes session history from the Hermes home's state.db (legacy "
+        "sessions/*.json only when state.db is absent) for "
         "(task, invoked_tool) pairs and re-judges each pair against the "
         "current manifest. Claude Code and Copilot logs don't carry tool-call "
         "data and aren't mined."
@@ -2003,7 +2003,7 @@ def evolve(
     type=str,
     help="Override the agent model the closed-loop validator runs `hermes -z` "
          "with (passed as `hermes -m MODEL -z ...`). When unset, the validator "
-         "uses whatever's in your ~/.hermes/config.yaml. Useful when your "
+         "uses whatever's in your Hermes home's config.yaml. Useful when your "
          "daily-driver Hermes model saturates the planted-bug suite at 100%, "
          "hiding the behavioral signal — run validation against a weaker model "
          "without touching your config.",

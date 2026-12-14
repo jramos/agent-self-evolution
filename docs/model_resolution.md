@@ -2,15 +2,31 @@
 
 How `agent-self-evolution` decides which model to call for each LM role.
 
-Last verified against `evolution/core/hermes_provider.py`, `evolution/core/codex_lm.py`, and `evolution/core/nous_lm.py` on 2026-05-25. Unchanged behavior since the OpenAI Codex Responses API + Nous Portal OAuth + AWS Bedrock provider work landed.
+Covers `evolution/core/hermes_home.py`, `evolution/core/hermes_provider.py`, `evolution/core/codex_lm.py`, and `evolution/core/nous_lm.py`.
 
 ## TL;DR
 
-If you have Hermes Agent configured (`~/.hermes/config.yaml` exists), the framework uses your Hermes-configured model and provider automatically — for the optimizer, reflection, eval, and judge roles. No env vars to set.
+If you have Hermes Agent configured (the Hermes home has a `config.yaml`), the framework uses your Hermes-configured model and provider automatically — for the optimizer, reflection, eval, and judge roles. No env vars to set.
 
 If you don't have Hermes, set any standard provider env var (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, etc.) and it works.
 
 If neither, the framework exits with a message listing what was tried and how to fix it.
+
+## Which Hermes home
+
+The framework resolves the Hermes home the way a separate `hermes` process does:
+
+1. `HERMES_HOME`, used literally (no `~` expansion, surrounding whitespace stripped), when it names a profile directory (`.../profiles/<name>`). It is used as is.
+2. Otherwise the sticky profile in `<root>/active_profile`, written by `hermes profile use`. The root is the platform default when `HERMES_HOME` is unset or lies inside it (so `~/.hermes/sub` still follows `~/.hermes/active_profile`), else `HERMES_HOME`.
+3. Otherwise `HERMES_HOME`, else `~/.hermes` (`%LOCALAPPDATA%\hermes` on Windows).
+
+A whitespace-only `HERMES_HOME` makes Hermes ignore the profile; if a non-default `active_profile` exists, a warning says so. An empty value counts as unset. An `active_profile` that cannot be read is ignored, as Hermes ignores it, with a warning naming the file. Profile names are lowercased before they are checked.
+
+An `active_profile` naming a missing, invalid or reserved profile stops the run with Hermes's own fix command, as `hermes` does, whether session mining, the closed-loop runner or model resolution (when no explicit model is given) hits it first. Every CLI that reaches it exits 2. `evolve_skill` and `evolve_tool` show it in a panel titled "Hermes home"; `evolve_prompt_section`, `code.evolve_code`, `code.campaign` and `monitor --attempt-top` print one red line starting "Hermes home:"; `validation.closed_loop` and `core.external_importers` print the message on one red line. Skill and tool runs also record it in `run.log`.
+
+The chosen home is logged once at INFO; if a later resolution in the same run picks a different home, a warning names the change. It is the home for model resolution, session mining (`state.db`, `sessions/`), the importer CLI's `skills/`, and the `config.yaml` copied into the closed-loop agent's sandbox (not its `auth.json` or `.env`). Hermes's in-process home override is not consulted.
+
+Below, `~/.hermes/...` stands for the resolved home.
 
 ## Resolution order
 
@@ -30,7 +46,7 @@ For a chosen provider, credentials resolve in this order:
 
 1. `model.api_key` from `~/.hermes/config.yaml` (when the provider matches)
 2. The provider's standard env var (e.g. `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`)
-3. The highest-priority entry in `~/.hermes/auth.json` `credential_pool[<provider>]` (lowest `priority` integer wins, mirroring Hermes's own convention)
+3. The highest-priority entry in the Hermes home's `auth.json` `credential_pool[<provider>]` (lowest `priority` integer wins, mirroring Hermes's own convention)
 
 Reflection role specifically: when `--reflection-model` is unset, falls back to the resolved optimizer model. Reasoning models (gpt-5-class, Claude with extended thinking) work best for the reflection LM; if your provider doesn't have one, the optimizer model is a reasonable fallback.
 
@@ -124,7 +140,7 @@ When boto3 can't find any credentials, the call surfaces as `litellm.Authenticat
 
 ## OpenAI Codex Responses API
 
-For users with a ChatGPT subscription, Hermes can route through OpenAI's Codex Responses API. Run `hermes auth add openai-codex` (Hermes-side) to populate `~/.hermes/auth.json` with an OAuth access + refresh token, then point your `config.yaml` at it:
+For users with a ChatGPT subscription, Hermes can route through OpenAI's Codex Responses API. Run `hermes auth add openai-codex` (Hermes-side) to populate the Hermes home's `auth.json` with an OAuth access + refresh token, then point your `config.yaml` at it:
 
 ```yaml
 # ~/.hermes/config.yaml
@@ -138,7 +154,7 @@ The framework reads OAuth credentials from `auth.json credential_pool["openai-co
 1. **Cloudflare-mitigation headers**: `originator: codex_cli_rs`, a `codex_cli_rs`-prefixed `User-Agent`, and `ChatGPT-Account-ID` extracted from the OAuth JWT. Without these, every call from a non-residential IP (CI runners, VPS, cloud-hosted agents) gets a 403 from Cloudflare regardless of OAuth correctness.
 2. **In-memory OAuth refresh**: the access token expires every ~30 minutes; before each call the LM checks `expires_at` against a 120s skew window and refreshes via the OAuth `refresh_token` grant if needed. Multiple LM roles (optimizer, reflection, eval, judge) share one process-wide refresh state so a four-thread evolution doesn't trigger four parallel refreshes (which would `refresh_token_reused` three of them).
 
-Refresh is **in-memory only** — the framework does not write back to `~/.hermes/auth.json`. Long evolutions (>30 minutes on a fresh token) need to re-run `hermes auth add openai-codex` if the on-disk store also needs to be refreshed, but each evolve invocation refreshes its own runtime state independently.
+Refresh is **in-memory only** — the framework does not write back to the Hermes home's `auth.json`. Long evolutions (>30 minutes on a fresh token) need to re-run `hermes auth add openai-codex` if the on-disk store also needs to be refreshed, but each evolve invocation refreshes its own runtime state independently.
 
 **What's not supported:** streaming via the Responses endpoint (evolution doesn't stream), Codex-specific reasoning-effort overrides (DSPy's defaults work for gpt-5-class), and tool-call message conversion beyond what DSPy's `_convert_chat_request_to_responses_request` already handles. If a Codex 401 surfaces during a run, the standard auth-error panel renders with the `hermes auth add openai-codex` recovery hint.
 
@@ -149,7 +165,7 @@ Nous Portal uses a two-stage credential model that's different from every other 
 1. **OAuth access_token** (long-lived, days). Refreshable via the standard `refresh_token` grant.
 2. **agent_key** (short-lived, ~30 minutes). Minted from the access_token via a Nous-specific `POST /api/oauth/agent-key`. The inference endpoint requires the **agent_key** as Bearer — not the access_token.
 
-Run `hermes model` and select Nous Portal to populate `~/.hermes/auth.json` with both. Then point `config.yaml` at Nous:
+Run `hermes model` and select Nous Portal to populate the Hermes home's `auth.json` with both. Then point `config.yaml` at Nous:
 
 ```yaml
 # ~/.hermes/config.yaml
@@ -166,7 +182,7 @@ When the resolver detects a Nous credential pool entry with a `refresh_token` (s
 
 The portal URL is overridable via `HERMES_PORTAL_BASE_URL` (Hermes's own env var name; sharing keeps configs portable for stage / mock setups).
 
-Refresh + mint state is **in-memory only** — the framework never writes back to `~/.hermes/auth.json`. For evolution sessions running longer than the on-disk agent_key TTL (~30 minutes since the last `hermes model`), the in-process refresh handles it. For multi-day sessions, periodic `hermes model` keeps the on-disk store fresh.
+Refresh + mint state is **in-memory only** — the framework never writes back to the Hermes home's `auth.json`. For evolution sessions running longer than the on-disk agent_key TTL (~30 minutes since the last `hermes model`), the in-process refresh handles it. For multi-day sessions, periodic `hermes model` keeps the on-disk store fresh.
 
 **What's not supported:** auxiliary endpoints (vision / web-extract / session-search models from `auxiliary.*` config), streaming, and `auth.json` writeback. Pool entries without `refresh_token` (env-var-style `NOUS_API_KEY` setups) fall through to the existing direct-pass-through path — note that path probably doesn't actually work for Nous inference (the access_token isn't a valid Bearer), but we don't try to "upgrade" those users silently.
 

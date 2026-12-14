@@ -9,7 +9,7 @@ already use.
 Supported sources:
   - Claude Code (~/.claude/history.jsonl) — user inputs only
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
-  - Hermes Agent (~/.hermes/state.db, or legacy sessions/*.json when absent) — user + assistant turns
+  - Hermes Agent (<Hermes home>/state.db, or legacy sessions/*.json when absent) — user + assistant turns
 
 Usage as standalone CLI:
     python -m evolution.core.external_importers \\
@@ -404,10 +404,12 @@ def _parse_copilot_events(
 class HermesSessionImporter:
     """Import conversations from Hermes Agent sessions.
 
-    Hermes persists sessions in the SQLite ``~/.hermes/state.db``; older installs
-    wrote OpenAI-format JSON files to ``~/.hermes/sessions/``, read only when
-    ``state.db`` is absent. Sessions carry user and assistant turns, with assistant
-    ``tool_calls`` preserved for the tool-path miner.
+    Hermes persists sessions in the SQLite ``state.db`` of the Hermes home; older
+    installs wrote OpenAI-format JSON files to its ``sessions/``, read only when
+    ``state.db`` is absent. The Hermes home is resolved by
+    ``evolution.core.hermes_home.get_hermes_home``. Sessions carry user and
+    assistant turns, with assistant ``tool_calls`` preserved for the tool-path
+    miner.
 
     This mines user messages paired with the assistant's first non-empty reply,
     giving the LLM judge both the task and how it was actually handled.
@@ -607,7 +609,7 @@ def _unusable_db_suffix(status: HermesDbStatus, exc: Optional[BaseException]) ->
 def iter_hermes_sessions():
     """Yield ``(session_id, messages)`` for each Hermes session.
 
-    Reads the canonical SQLite ``state.db``. Legacy ``~/.hermes/sessions/*.json`` files
+    Reads the canonical SQLite ``state.db``. The Hermes home's legacy ``sessions/*.json`` files
     (newest-first by mtime) are read only when ``state.db`` is absent. A present but
     unreadable or empty ``state.db`` yields nothing and logs one warning per call, naming
     the cause, since stale legacy files would silently stand in for the real history.

@@ -34,7 +34,7 @@ cd agent-self-evolution
 uv sync
 ```
 
-**Evolve a skill with Hermes Agent.** Running Hermes? No env vars — it auto-detects `~/.hermes/config.yaml` for provider, model, and credentials.
+**Evolve a skill with Hermes Agent.** Running Hermes? No env vars — it auto-detects the Hermes home's `config.yaml` (`$HERMES_HOME`, else the profile chosen with `hermes profile use`, else `~/.hermes`) for provider, model, and credentials.
 
 ```bash
 uv run python -m evolution.skills.evolve_skill --skill github-code-review --iterations 10
