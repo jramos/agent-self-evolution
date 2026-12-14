@@ -347,6 +347,43 @@ class TestPRBodyRegressionGuard:
         ) == plain
 
 
+class TestNeighborRoutingInPrBody:
+    _BLOCK = {
+        "available": True, "enforced": False, "target_tool": "search_files",
+        "label_source": "synthetic", "n_baseline_correct_neighbors": 10,
+        "lost": 1, "lost_to_target": 1, "recovered": 0, "captured": 1,
+    }
+
+    def test_pr_body_line_when_lost(self):
+        body = _format_pr_body({**_BASE_DECISION, "neighbor_routing": self._BLOCK}, _METRICS)
+        assert "### Neighbor routing (report only)" in body
+        assert (
+            "- lost 1 of 10 baseline-correct neighbor rows (1 to `search_files`), "
+            "captured 1, recovered 0; labels: `synthetic`"
+        ) in body
+
+    def test_pr_body_line_when_only_captured(self):
+        block = {**self._BLOCK, "lost": 0, "lost_to_target": 0, "captured": 2}
+        body = _format_pr_body({**_BASE_DECISION, "neighbor_routing": block}, _METRICS)
+        assert "### Neighbor routing (report only)" in body
+        assert "captured 2, recovered 0" in body
+
+    def test_pr_body_silent_when_clean(self):
+        block = {**self._BLOCK, "lost": 0, "captured": 0, "lost_to_target": 0}
+        body = _format_pr_body({**_BASE_DECISION, "neighbor_routing": block}, _METRICS)
+        assert "Neighbor routing" not in body
+
+    def test_pr_body_silent_when_unavailable(self):
+        block = {"available": False, "enforced": False, "reason": "no neighbors",
+                 "target_tool": "search_files"}
+        body = _format_pr_body({**_BASE_DECISION, "neighbor_routing": block}, _METRICS)
+        assert "Neighbor routing" not in body
+
+    def test_pr_body_without_block_unchanged(self):
+        plain = _format_pr_body(_BASE_DECISION, _METRICS)
+        assert _format_pr_body({**_BASE_DECISION, "neighbor_routing": None}, _METRICS) == plain
+
+
 _PLAIN_DECISION = {"decision": "deploy", "decision_signal": "synthetic", "reason": "passed",
                    "baseline_chars": 100, "evolved_chars": 90, "cost_summary": {"total_usd": 0.5}}
 _PLAIN_METRICS = {"baseline_mean": 0.5, "evolved_mean": 0.55}
