@@ -17,7 +17,7 @@ record dispositions so we don't re-litigate the same clusters every cycle.
 Yield falls as the fork diverges — the first cycle mined ~7 actionable items from 70 PRs,
 a later one 1 defect plus 2 liftable ideas from 26 new PRs. As of 2026-12-13 upstream is active again
 and lands community work as consolidated batches. We rebuild ideas and never merge: the fork has
-diverged, and upstream's `dspy>=3.5` floor is ahead of our `dspy<3.3` pin until the DSPy migration row
+diverged, and upstream's `dspy>=3.5,<4` floor is ahead of our `dspy<3.3` pin until the DSPy migration row
 below lands.
 
 1. **Pull the open PRs** with metadata:
@@ -1164,6 +1164,31 @@ below lands.
   `SUDO_USER` (deliberate non-parity), and the session-data consent flag (still parked). A `HERMES_HOME` nested
   under the default follows the default root's active profile, exactly as Hermes does.
 
+- **2026-12-14** — upstream's integration batch (#221–#239, merged as #240) **triaged**. Upstream's raised dspy
+  requirement (`dspy>=3.5,<4`) stays SKIP under the DSPy migration row. #40 was closed unmerged in the same sweep;
+  its Claude-transcript idea lives on in #228. #240 is the wrapper and carries no disposition. Each PR gets one
+  primary disposition (bold); parked items and #230's monitor are sub-ideas under it.
+  REBUILD (10): **#226** → the abstention row (the sidecar probes are not built). **#228** → the lineage row (rank-before-cap and
+  secret coverage are already covered; opt-in Claude project transcripts are a parked sub-idea). **#233** → the
+  cost-ceiling row, idea only (the module needs `dspy>=3.5`; endpoint scoping and forced chat mode are not taken).
+  **#223**, **#229**, **#221**, **#238** and **#230** → the hardening row: #223's structure pre-check is covered; #229's
+  diversity sampling and packaged rows are not taken; #221's pip dependabot entry and pre-commit are covered; #238's
+  permutation test and order randomization are covered or irrelevant; of #230 only the artifact-hash idea is taken,
+  and its `evolution/monitor/` library inspector is skipped for layering (a sub-idea). **#231** → the neighbour-loss row
+  (the lexical proxy and label-contract prompt sections are not taken; exact-match chosen-tool scoring is a parked
+  sub-idea). **#225** → the holdout row (the performance `pair_gate` CLI is not taken).
+  SKIP covered (2): **#224** (the skill-source walk already follows links and is cycle-safe), **#236** (our
+  inline-code scanner has no length threshold).
+  SKIP research (5): **#222** (the launcher is superseded by our CLI), **#227** (no trusted second party for a sealed
+  hidden set; the look-accounting point lands in the holdout row), **#232** (offline BM25 proxy; selection was
+  near-ceiling in our real-agent probe, 92.5–100% right when Sonnet invoked a skill, with the gap in triggering, per
+  the dated entry for upstream #207 and jramos#176; the per-skill confusion table is a parked sub-idea), **#234**
+  (population search is already settled negatively here), **#237** (a research instrument with no consumer).
+  SKIP conflicts (1): **#235** (a Lean toolchain dependency and the wrong Tier 4 workflow).
+  Parked probe (1): **#239** (judge rubric-echo calibration; owner approval needed before any spend).
+  Split: 10 R + 8 S + 1 parked probe = 19 primary dispositions, sub-ideas not counted. The 8 S are #222, #224,
+  #227, #232, #234, #235, #236, #237.
+
 ## Action items (open)
 
 Disposition lens: against our diverged tree, these are "rebuild the idea/mechanism
@@ -1207,6 +1232,12 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
 | — (#218) | **Fail-closed holdout scoring** — a holdout that could not be scored must not read as a pass or a zero-delta | A skipped or failed holdout evaluation can otherwise reach the gate as an empty or neutral result and certify a deploy on no evidence. | `evolution/core/holdout_eval.py` (new), `evolve_skill.py` / `evolve_tool.py` holdout helpers, `saturation_check.py` | **DONE** — holdout rows that could not be scored now abort skill and tool runs with reason holdout_incomplete (any unscored row, including unparseable replies and a short executor result); band re-evaluation records failures per candidate; the prompt-section pre-flight is unchanged — see review log, 2026-12-13 | ✅ |
 | — (#216, #220) | **Session-importer hygiene (state.db boundary, secret coverage, test isolation)** | Importers and their tests must not read the real `~/.hermes`; `state.db` access needs a clear boundary; the secret patterns used on mined sessions need coverage; CI should run the suite against an isolated home. | `evolution/core/external_importers.py` (`iter_hermes_sessions`, `SECRET_PATTERNS`), test fixtures, `.github/workflows/tests.yml` | **DONE** — a present but unusable `state.db` (unreadable, locked, malformed or empty) yields no sessions and one warning naming the cause instead of stale legacy files; the read-only URI uses `as_uri()`; `SECRET_PATTERNS` covers `gh[pousr]_`, `github_pat_`, Slack `xox?` tokens, any `PRIVATE KEY` header and `(Proxy-)Authorization: Bearer|Basic|Token|Digest`, with left boundaries on token prefixes; tests pin `HOME`/`SESSION_DIR`/`STATE_DB` and CI runs pytest under a runner-temp `HOME` — see review log, 2026-12-13 | ✅ |
 | — (#220) | **Hermes home resolution shared by session mining and the LM provider** | Session mining and the provider each decide where the Hermes home is, and they disagree: the provider takes a `hermes_home` parameter defaulting to `~/.hermes`, the importer hardcodes `~/.hermes`, and neither follows `HERMES_HOME` or Hermes's active profile. One resolver keeps them from drifting (and keeps tests isolatable). | `evolution/core/hermes_home.py` (new), `evolution/core/external_importers.py` (`HermesSessionImporter.SESSION_DIR` / `STATE_DB`, `_load_skill_text` default `skills_dir`), `evolution/core/hermes_provider.py` (`resolve_default_lm`, `hermes_home` default), `evolution/validation/hermes_runner.py` | **DONE** — one resolver is shared by the LM provider, both session miners and the closed-loop agent's config copy; `HERMES_HOME` (a root still follows its `active_profile`) comes first, then `active_profile`, then the platform default; a refused profile exits 2; the test suite blocks live LM calls and runs under a decoy home — see review log, 2026-12-13 | ✅ |
+| — (#226) | **Closed-loop abstentions fail closed** — a candidate's abstention must not read as a pass | `ClosedLoopValidator` scores a task over its non-abstained reps only (`pass_rate = n_pass / n_scored`) and marks it abstained only when every rep abstained, so a candidate with 1 pass and 4 timeouts scores 1.0 and `decide()` reads `pass`; `compute_win_loss` ties fully abstained tasks, and `evaluate_regression_guard` marks a task `inconclusive` when any candidate rep abstained. A candidate abstention on a task the baseline fully scored should block the deploy with its own reason or re-run once; baseline-side abstention stays inconclusive. | `evolution/validation/validator.py` (`ClosedLoopValidator`, its rep aggregation into `TaskResult.pass_rate`), `evolution/core/regression_guard.py` (`evaluate_regression_guard`), `evolution/validation/report.py` (`compute_win_loss`, `decide`), `evolution/prompts/evolve_prompt_section.py` (deploy decision), the guard blocks in `evolve_skill.py` / `evolve_tool.py` | **REBUILD** — risk: infra flakes become rejects, and `decide()` is shared with the standalone closed-loop CLI and the A/A probe | open |
+| — (#228) | **Hermes session lineage grouping in the split** — a compressed or forked conversation is one group | A compressed conversation or `/branch` fork is N physical sessions and so N split groups, scattering one conversation across train and holdout on both mining paths. Resolve `parent_session_id` to the root (column-existence check, cycle guard, depth bound, missing parent = root) and key the split group by it. Read, not run; frequency on real `state.db` files is unmeasured. | `evolution/core/external_importers.py` (`_read_hermes_state_db`, `iter_hermes_sessions`, `HermesSessionImporter.extract_messages`), `evolution/core/dataset_builder.py` (`mined_split_group`), `evolution/tools/session_mining.py` | **REBUILD** | open |
+| — (idea from #233) | **Cost ceiling covers every LM path** — an unpriced model must not run unbounded | The USD ceiling records $0 when litellm cannot price a model (`_log_litellm_cost` swallows `completion_cost` failures), so a local or unpriced endpoint is never stopped, and `evolve_code` when run directly (the monitor's `evolution/monitor/attempt.py` already arms one around it) and the standalone closed-loop CLI arm no ceiling. Slice: extend the existing uncaptured counter (`CostLedger._n_cost_uncaptured`, today agent runs only) to the litellm callback path, with a loud warning, a call-count and wall-clock cap on `CostLedger` reusing the existing abort path, and arming the ledger in both. Upstream's endpoint scoping and forced chat mode are 3.5 workarounds and are not taken; revisit with the DSPy migration row. | `evolution/core/lm_timing_callback.py` (`CostLedger`, `_log_litellm_cost`), `evolution/code/evolve_code.py`, `evolution/validation/closed_loop.py` | **REBUILD (idea only)** | open |
+| — (#223, #229, #221, #238, #230) | **Small hardening batch (large-skill shrink, golden loader, CI pins, finite bootstrap input, artifact hashes)** — five independent small items | (a) A candidate that shrinks an over-limit baseline but stays above `max_skill_size` (15,000 chars at the time of writing) can never deploy, so make the skill size limit baseline-aware. (b) Structured golden rows raise a raw `TypeError` / `JSONDecodeError` with no file or line, and hand-written golden sets get no related-case linking before the split; report the file and line and link related cases (near-duplicate and diversity sampling not taken). (c) `.github/workflows/tests.yml` runs Node-20 action majors with credentials persisted; pin Node-24 versions and set `persist-credentials: false` (upstream's pip dependabot entry is not taken, ours is uv). (d) `paired_bootstrap` returns NaN on non-finite input and fails closed only by accident; raise `ValueError`. (e) Stamp `baseline_sha256` / `evolved_sha256` into `metrics.json` and `gate_decision.json` so a hand-edited `evolved_skill.md` is detectable before `--apply` (only the prompt-section path stamps one today). Each is its own commit, or split if the owner prefers. | `evolution/core/constraints.py` (`_check_size`, `validate_candidate_static`), `evolution/core/dataset_builder.py` (`GoldenDatasetLoader.load`), `.github/workflows/tests.yml`, `evolution/core/stats.py` (`paired_bootstrap`), `evolution/skills/evolve_skill.py`, `evolution/prompts/evolve_prompt_section.py` | **REBUILD** | open |
+| — (#231) | **Tool neighbour-loss gate** — a candidate that captures neighbours' rows must not deploy on a pooled mean | The tool deploy gate is a pooled mean, so a candidate that pulls k neighbour rows onto the target tool and wins k target rows deploys; per-row `win_loss` is recorded but never gated, and the judge composite gives partial credit for a wrong tool. Slice: record the parsed `chosen_tool` per holdout row in both arms and report victims and captured rows per neighbour in `gate_decision.json`, report-only first, then calibrate a tolerance with an A/A run before any veto (a stochastic selector would false-veto at upstream's zero tolerance). Read end to end, not run; latent on name-inferable tools, real on novel MCP tools. | `evolution/core/holdout_eval.py` (`score_holdout`), `evolution/tools/tool_judge.py` (`_parse_chosen_tool`), the holdout block in `evolution/tools/evolve_tool.py`, `TestGrowthGateDecisionSchema` | **REBUILD** | open |
+| — (#225) | **Gate never selects on its own holdout** — three independent leaks | (a) The holdout replays across reruns (dspy disk cache plus a fixed split seed, or golden files) and nothing counts the looks; record `holdout_sha256` and a prior-looks count in `gate_decision.json` and the search ledger, advisory and $0. (b) On unpinned prompt-section suites GEPA's valset is the gate's own holdout. (c) `--closed-loop-gate-primary` without `--compile-floor` gates in-sample on the draw that selected the winner. (b) and (c) need an owner decision. Upstream's standalone performance `pair_gate` CLI is not taken, since we have no such surface. | `evolution/skills/evolve_skill.py` (`_dataset_payload`, the gate-cache wiring), `evolution/core/search_telemetry.py`, `evolution/prompts/evolve_prompt_section.py` (the valset line) | **REBUILD** | open |
 
 ## Optional / low-value (parked)
 
@@ -1243,6 +1274,22 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
   OpenAI-compatible endpoints.
 - **#196** — evolving a skill file not named `SKILL.md` (the one case `--skill-source-dir` does not
   cover).
+
+- **Judge keyword-stuffing calibration probe** (#239) — whether the LLM judge rewards rubric-echo output is
+  unmeasured. Plan: about 30 holdout rows, three outputs each (real, rubric-echo, real plus appended rubric
+  phrases); kill criterion: echo scores well below real and appended is not above real. Costs a few cents and
+  **needs owner approval before any spend**. Anchors: `evolution/core/fitness.py`,
+  `evolution/core/saturation_check.py`.
+- **Opt-in Claude project transcripts** (#228, and the closed #40) — prompt-and-reply pairs from
+  `~/.claude/projects`, where `history.jsonl` has prompts only. Far more sensitive content, so it needs a consent
+  flag and scrub-before-judge. Only if there is demand, and after the lineage row; joins the parked session-data
+  consent flag.
+- **Per-skill confusion table in the routing summary** (#232) — a `top_confusions` table from
+  `TaskResult.skill_calls_per_rep` in `_arm_stats` (`evolution/validation/routing.py`), to show an evolved policy
+  sentence over-routing to one catch-all skill. $0, low value, no defect exposed.
+- **Exact-match chosen-tool scoring** (#231) — score holdout correctness as exact match against the gold tool name
+  instead of the judge's lenient "defensibly equivalent" (`_parse_chosen_tool` in `evolution/tools/tool_judge.py`).
+  It changes fitness, so a calibration run comes first; follows the neighbour-loss row.
 
 ## Already covered — do not re-review (unless our code in that area changes)
 
@@ -1296,6 +1343,12 @@ ourselves," never "merge the PR" — we do not apply upstream diffs. Our-code an
   #76 (live smoke) duplicates our manual smoke; #20/#21 (MAD) subsumed by
   `stats.paired_bootstrap` + the A/A noise floor; #45 (SSoT) weak fit; #77–#80 (bot cases)
   have no harness here.
+- **Research harnesses** (#222, #227, #232, #234, #237): a launcher our CLI supersedes, a sealed hidden-set
+  protocol with no trusted second party, an offline BM25 routing proxy, population search (settled negatively
+  here), and a research instrument with no consumer. None exposes a defect in a path we own.
+- **Lexical-proxy routing and selection measurement** (#232, #231's offline mode): our real-agent probe already
+  measured selection near ceiling, with the headroom in triggering, so a lexical stand-in adds no signal and its
+  scoring would be a weaker proxy for the behavioral suite.
 
 ## Do not merge — sensitive data
 
@@ -1398,3 +1451,20 @@ Queries (list API, not search, since search lagged the index): `gh pr list --rep
 --state open --limit 400 --json number` split at #211 (#212–#213 are issues, not PRs);
 `--state closed --limit 400 --json number,closedAt,mergedAt` filtered to `closedAt >= 2026-11-29`, split by
 `mergedAt` and by number (tracked ≤ #211, new > #211).
+
+### Delta — 39 open PRs through #240 (2026-12-14)
+
+As of 2026-12-14T15:16:48Z. Twenty-seven PRs opened since the 2026-11-29 delta (#214–#240; #238–#240 since the last one), all 27 merged and none still open. Ledger: 27
+opened, 27 merged, total merged 28 (1 + 27: #166 and the new 27), 68 closed unmerged of the tracked 108. Closed since
+the last delta (2026-12-13): **21 closed rows: 20 merged (#221–#240) + #40 unmerged**. Reconciliation: 57 − 17 (#221–#237, now merged) − 1 (#40) = 39 open, and
+tracked 108 = 1 merged + 68 closed unmerged + 39 open. #240 is the integration wrapper and carries no disposition;
+the 19 PRs #221–#239 split by primary disposition into 10 R, 8 S and 1 parked probe, with sub-ideas not counted.
+#212–#213 are issues, not PRs. Upstream kept merging after the batch: 29 PRs numbered #241 and above (live
+output: open [#262, #269], closed 27) are outside this triage and untriaged.
+
+Queries (list API, not search):
+`gh pr list --repo NousResearch/hermes-agent-self-evolution --state open --limit 400 --json number,title,createdAt`
+and
+`gh pr list --repo NousResearch/hermes-agent-self-evolution --state closed --limit 400 --json number,closedAt,mergedAt,title`
+with closed rows filtered to `closedAt >= 2026-12-13T23:49:50Z` for the window and to `>= 2026-11-29` for the full
+ledger, split by `mergedAt` and by number (tracked ≤ #211), all restricted to numbers ≤ #240.
