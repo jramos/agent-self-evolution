@@ -20,13 +20,15 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from evolution.code.gate import DEFAULT_FLOOR_PATHS, run_code_gate
 from evolution.code.repair import RepairEngine, build_dspy_proposer
 from evolution.code.trace import build_repair_trace, containment_of, write_repair_trace
 from evolution.core.sandbox import require_sandbox_or_fail
 from evolution.code.worktree import WorktreeEnv, WorktreeError
-from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.hermes_home import HermesHomeError
+from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
 from evolution.core.pr_automation import create_pr
 from evolution.core.quality_gate import run_benchmark_hook, write_gate_decision
 
@@ -235,7 +237,12 @@ def main(
             console.print(f"  [dim]{baseline.output[-800:]}[/dim]")
             raise SystemExit(2)
 
-        proposer = _resolve_proposer(proposer_model)
+        try:
+            proposer = _resolve_proposer(proposer_model)
+        except HermesProviderError as exc:
+            title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+            console.print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
+            raise SystemExit(2)
         engine = RepairEngine(proposer, max_rounds=repair_rounds,
                               min_retain_ratio=min_retain_ratio)
         console.print(f"  repairing (up to {repair_rounds} rounds)…")

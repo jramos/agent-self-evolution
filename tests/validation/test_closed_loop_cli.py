@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -152,3 +153,25 @@ class TestCli:
         assert inputs.tool_name == "patch"
         assert inputs.baseline_artifact == cli_fixtures["baseline"]
         assert inputs.evolved_artifact == cli_fixtures["evolved"]
+
+
+def test_closed_loop_cli_refused_profile_exits_two(cli_fixtures, tmp_path):
+    root = Path.home() / ".hermes"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "active_profile").write_text("Bad Name!")
+    (cli_fixtures["hermes_repo"] / "tools" / "file_tools.py").write_text(
+        'PATCH_SCHEMA = {"name": "patch", "description": "d", "parameters": {}}\n'
+    )
+    with patch("evolution.validation.closed_loop.ClosedLoopValidator") as tripwire:
+        result = CliRunner().invoke(main, [
+            "--tool", "patch",
+            "--hermes-repo", str(cli_fixtures["hermes_repo"]),
+            "--tasks", str(cli_fixtures["tasks_path"]),
+            "--baseline", str(cli_fixtures["baseline"]),
+            "--evolved", str(cli_fixtures["evolved"]),
+            "--output-dir", str(tmp_path / "out"),
+        ], env={"COLUMNS": "200"})
+    tripwire.assert_not_called()
+    assert result.exit_code == 2, result.output
+    assert "[a-z0-9][a-z0-9_-]{0,63}" in result.output
+    assert isinstance(result.exception, SystemExit)

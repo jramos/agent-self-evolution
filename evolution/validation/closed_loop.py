@@ -9,7 +9,9 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
+from evolution.core.hermes_home import HermesHomeError
 from evolution.validation.artifact_installer import HermesToolDescriptionInstaller
 from evolution.validation.hermes_runner import (
     DEFAULT_TASK_TIMEOUT_SECONDS,
@@ -108,7 +110,11 @@ def main(
         hermes_repo=hermes_repo,
         tool_name=tool_name,
     )
-    runner = HermesAgentRunner(timeout_seconds=task_timeout_seconds)
+    try:
+        runner = HermesAgentRunner(timeout_seconds=task_timeout_seconds)
+    except HermesHomeError as exc:
+        console.print(f"[red]✗ {escape(str(exc))}[/red]")
+        sys.exit(2)
     validator = ClosedLoopValidator(
         installer=installer, runner=runner, noise_aware=noise_aware_gate,
     )

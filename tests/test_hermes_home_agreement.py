@@ -13,6 +13,7 @@ from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
 from evolution.tools.session_mining import HermesToolImporter
 from evolution.tools.tool_source import ToolManifest
+from evolution.validation.hermes_runner import HermesAgentRunner
 from tests.hermes_state_db import (
     MINEABLE_TURNS,
     expected_unusable_warning,
@@ -145,6 +146,16 @@ def test_provider_and_miners_agree(case, tmp_path, monkeypatch, manifest):
     assert len(HermesToolImporter.extract_candidates(manifest)[0]) == 1
     assert HermesSessionImporter.state_db() == expected / "state.db"
     assert HermesSessionImporter.session_dir() == expected / "sessions"
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_runner_config_source_agrees(case, tmp_path, monkeypatch):
+    expected = arrange(case, tmp_path, monkeypatch)
+    if expected is None:
+        with pytest.raises(HermesHomeError):
+            HermesAgentRunner()
+        return
+    assert HermesAgentRunner().user_config_path == expected / "config.yaml"
 
 
 def test_unpinned_importer_paths_follow_hermes_home(tmp_path, monkeypatch):

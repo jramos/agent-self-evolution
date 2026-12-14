@@ -6,6 +6,7 @@ import pytest
 from evolution.core import hermes_home
 from evolution.core.external_importers import HermesSessionImporter
 from evolution.core.hermes_home import get_hermes_home
+from evolution.validation.hermes_runner import HermesAgentRunner
 
 pwd = pytest.importorskip("pwd")
 
@@ -24,6 +25,7 @@ class TestHermesPathsUnderDecoy:
         assert get_hermes_home() == Path.home() / ".hermes"
         assert HermesSessionImporter.state_db() == Path.home() / ".hermes" / "state.db"
         assert HermesSessionImporter.session_dir() == Path.home() / ".hermes" / "sessions"
+        assert HermesAgentRunner().user_config_path == Path.home() / ".hermes" / "config.yaml"
 
     def test_root_isolation_fixture_is_defined_once(self):
         tests_root = Path(__file__).parent
@@ -40,7 +42,6 @@ class TestHermesPathsUnderDecoy:
 HOME_BASED_HERMES_READS = {
     "evolution/core/hermes_home.py": "the platform default",
     "evolution/core/skill_sources.py": "`~/.hermes/hermes-agent` is a checkout, not the Hermes home",
-    "evolution/validation/hermes_runner.py": "config-source default; moves in the next commit",
 }
 
 

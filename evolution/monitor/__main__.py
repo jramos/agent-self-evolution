@@ -15,7 +15,10 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
+from evolution.core.hermes_home import HermesHomeError
+from evolution.core.hermes_provider import HermesProviderError
 from evolution.monitor.queue import build_queue, render_report, write_queue
 from evolution.monitor.sentinel import scan
 
@@ -63,9 +66,14 @@ def main(repo_root, since_days, max_per_tool, top, attempt_top, max_cost_usd,
 
     if attempt_top:
         from evolution.monitor.attempt import attempt_candidates  # noqa: PLC0415
-        attempt_candidates(repo_root, candidates[:attempt_top], payload,
-                           max_cost_usd=max_cost_usd, proposer_model=proposer_model,
-                           base_python=base_python, console=console)
+        try:
+            attempt_candidates(repo_root, candidates[:attempt_top], payload,
+                               max_cost_usd=max_cost_usd, proposer_model=proposer_model,
+                               base_python=base_python, console=console)
+        except HermesProviderError as exc:
+            title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+            console.print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
+            raise SystemExit(2)
 
     qpath = write_queue(output_dir, payload)
     (output_dir / "triage_report.md").write_text(render_report(payload, top=top))

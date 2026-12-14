@@ -21,6 +21,7 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from evolution.code.campaign_report import OrganismResult, build_report, wilson_lower
 from evolution.code.gate import run_code_oracle_gate
@@ -39,7 +40,8 @@ from evolution.code.worktree import (
     WorktreeError,
     prune_orphan_worktrees,
 )
-from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.hermes_home import HermesHomeError
+from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
 
 console = Console()
 
@@ -305,11 +307,16 @@ def main(repo_root, max_organisms, seeds, repair_rounds, max_per_tool, max_tool_
     if output_dir is None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_dir = Path("output") / "code_campaign" / ts
-    run_campaign(repo_root, output_dir=Path(output_dir), max_organisms=max_organisms,
-                 seeds=seeds, max_rounds=repair_rounds, max_per_tool=max_per_tool,
-                 max_tool_chars=max_tool_chars, max_cost_usd=max_cost_usd,
-                 proposer_model=proposer_model, base_python=base_python,
-                 require_sandbox=require_sandbox)
+    try:
+        run_campaign(repo_root, output_dir=Path(output_dir), max_organisms=max_organisms,
+                     seeds=seeds, max_rounds=repair_rounds, max_per_tool=max_per_tool,
+                     max_tool_chars=max_tool_chars, max_cost_usd=max_cost_usd,
+                     proposer_model=proposer_model, base_python=base_python,
+                     require_sandbox=require_sandbox)
+    except HermesProviderError as exc:
+        title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+        console.print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
