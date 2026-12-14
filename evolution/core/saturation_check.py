@@ -18,6 +18,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from evolution.core.abstention import abstained_task_reps
 from evolution.core.holdout_eval import OnUnscored, score_holdout, score_holdout_rows
 
 SaturationBand: TypeAlias = Literal[
@@ -53,6 +54,11 @@ class SaturationReport:
     floor_n: Optional[int] = None
     floor_per_example: Optional[list[float]] = None
     holdout_details: Optional[list[Any]] = None
+    # Baseline closed-loop tasks with at least one abstained rep. A fully
+    # abstained task scores 0.0 in closed_loop_per_example and a partly
+    # abstained one is scored on its remaining reps, so this list is the only
+    # record of the missing verdicts.
+    closed_loop_abstained: Optional[list[str]] = None
 
 
 def _classify_band(
@@ -180,6 +186,7 @@ def saturation_preflight(
     closed_loop_mean: Optional[float] = None
     closed_loop_n: Optional[int] = None
     closed_loop_per_example: Optional[list[float]] = None
+    closed_loop_abstained: Optional[list[str]] = None
     if closed_loop_cache is not None:
         if baseline_artifact_text is None:
             raise ValueError(
@@ -188,6 +195,7 @@ def saturation_preflight(
         report = closed_loop_cache.force_run(baseline_artifact_text)
         per_example = [1.0 if t.passed else 0.0 for t in report.evolved.tasks]
         closed_loop_per_example = per_example
+        closed_loop_abstained = list(abstained_task_reps(report.evolved.tasks))
         closed_loop_n = len(per_example)
         closed_loop_mean = sum(per_example) / len(per_example) if per_example else 0.0
 
@@ -237,6 +245,7 @@ def saturation_preflight(
         floor_n=floor_n,
         floor_per_example=floor_per_example,
         holdout_details=holdout_details,
+        closed_loop_abstained=closed_loop_abstained,
     )
 
 

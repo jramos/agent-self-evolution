@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -23,6 +24,7 @@ from evolution.core.quality_gate import (
     resolve_proposer_mode,
     write_artifact,
     write_gate_decision,
+    write_cl_baseline_incomplete_abort,
     write_holdout_incomplete_abort,
 )
 
@@ -225,6 +227,44 @@ class TestWriteHoldoutIncompleteAbort:
 
         assert failure["arm"] == "evolved"
         assert list(failure)[0] == "arm"
+
+
+class TestWriteClBaselineIncompleteAbort:
+    def test_payload(self, tmp_path: Path, capsys):
+        sat = SimpleNamespace(
+            band="weak_signal", holdout_score=0.96,
+            closed_loop_score=6 / 7, closed_loop_abstained=["t3"],
+        )
+
+        ledger = MagicMock()
+        ledger.summary.return_value = {"total_usd": 0.25}
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            path = write_cl_baseline_incomplete_abort(
+                sat, output_dir=tmp_path, run_inputs={"seed": 42},
+                extra_fields={"dataset": {"size_holdout": 10}},
+            )
+
+        expected = {
+            "schema_version": "5",
+            "decision": "aborted",
+            "reason": "cl_eval_incomplete",
+            "decision_signal": "closed_loop",
+            "stage": "preflight",
+            "baseline_closed_loop_errored_tasks": ["t3"],
+            "saturation_band": "weak_signal",
+            "band_trigger_score": {"holdout": 0.96, "closed_loop": 6 / 7},
+            "run_inputs": {"seed": 42},
+            "cost_summary": {"total_usd": 0.25},
+            "dataset": {"size_holdout": 10},
+        }
+        loaded = json.loads(path.read_text())
+        assert path == tmp_path / "gate_decision.json"
+        assert loaded == expected
+        assert list(loaded) == list(expected)
+        assert (
+            "Aborting without a verdict: 1 baseline closed-loop task(s) abstained "
+            "in the pre-flight (t3)"
+        ) in " ".join(capsys.readouterr().out.split())
 
 
 class TestBackCompatAliases:

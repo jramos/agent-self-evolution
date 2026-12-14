@@ -49,7 +49,7 @@ __all__ = [
 LEDGER_NAME = "saturation_ledger.jsonl"
 
 ArtifactType = Literal["skill", "tool", "prompt_section"]
-AbortReason = Literal["non_interactive_deny", "user_decline"]
+AbortReason = Literal["non_interactive_deny", "user_decline", "cl_eval_incomplete"]
 
 
 @dataclass(frozen=True)

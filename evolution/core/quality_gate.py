@@ -378,6 +378,47 @@ def write_holdout_incomplete_abort(
     })
 
 
+def write_cl_baseline_incomplete_abort(
+    sat_report: Any,
+    *,
+    output_dir: Path,
+    run_inputs: dict[str, Any],
+    extra_fields: dict[str, Any] | None = None,
+) -> Path:
+    """Write a ``decision="aborted"`` gate_decision when baseline closed-loop tasks abstained.
+
+    The pre-flight band is computed without the abstained reps' verdicts (a
+    fully abstained task counts as a failure, a partly abstained one is scored
+    on its remaining reps), so it cannot be trusted and the run stops before
+    spending any search budget.
+    """
+    ids = list(sat_report.closed_loop_abstained)
+    logger.error(
+        "Run aborted: cl_eval_incomplete (preflight): %d baseline closed-loop task(s) abstained: %s",
+        len(ids), ", ".join(ids),
+    )
+    _console.print(
+        f"\n[bold red]✗ Aborting without a verdict: {len(ids)} baseline closed-loop "
+        f"task(s) abstained in the pre-flight ({', '.join(ids)})[/bold red]"
+    )
+    return write_gate_decision(output_dir, {
+        "schema_version": "5",
+        "decision": "aborted",
+        "reason": "cl_eval_incomplete",
+        "decision_signal": "closed_loop",
+        "stage": "preflight",
+        "baseline_closed_loop_errored_tasks": ids,
+        "saturation_band": sat_report.band,
+        "band_trigger_score": {
+            "holdout": sat_report.holdout_score,
+            "closed_loop": sat_report.closed_loop_score,
+        },
+        "run_inputs": run_inputs,
+        "cost_summary": COST_LEDGER.summary(),
+        **(extra_fields or {}),
+    })
+
+
 def run_benchmark_hook(
     cmd: str,
     *,
