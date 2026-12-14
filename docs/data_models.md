@@ -308,7 +308,7 @@ class ValidationReport:
     baseline: PhaseResult
     evolved: PhaseResult
     delta: WinLoss
-    decision: str              # "pass" | "regression" | "no_evidence"
+    decision: str              # "pass" | "regression" | "no_evidence" | "incomplete"
     decision_reasons: list[str]
 ```
 
@@ -316,7 +316,7 @@ Two-condition decision rule (`decide()`):
 1. `evolved.pass_rate >= baseline.pass_rate` (aggregate no-regression).
 2. `n_losses == 0` OR `n_wins >= 2 * n_losses` (per-task: wins need to overwhelm losses 2:1).
 
-Both must hold to return `"pass"`; else `"regression"`. Before either is checked, a phase with no scored task (every task abstained) returns `"no_evidence"`: 0 vs 0 would otherwise tie and pass a candidate nothing measured. The 2:1 win-loss ratio is the threshold for "robustly better" given LM non-determinism — observed at ~15-20% per-task flip rate on borderline tasks, so a single flip should not dominate.
+Both must hold to return `"pass"`; else `"regression"`. Before either is checked, a phase with no scored task (every task abstained) returns `"no_evidence"`: 0 vs 0 would otherwise tie and pass a candidate nothing measured. Otherwise, when any rep abstained, the rule is rerun on two completions of the run: every abstained rep scored against the evolved arm (baseline reps pass, evolved reps fail) and every one scored in its favour. A verdict is returned only when both completions agree, so it holds for every outcome of the missing reps; when they disagree the decision is `"incomplete"`. `delta` stays the observed win/loss (an abstained task counts as a tie), and `decision_reasons` keep the observed reasons, then name the bound and the abstained reps per arm. The 2:1 win-loss ratio is the threshold for "robustly better" given LM non-determinism — observed at ~15-20% per-task flip rate on borderline tasks, so a single flip should not dominate.
 
 `ValidationReport.to_dict()` round-trips to `validation_report.json` written under `output/validation/<tool>/<timestamp>/`.
 
@@ -408,7 +408,7 @@ The tool-description and prompt-section evolvers apply the same rule with `quali
 - **Tools** — checked after the static constraints, so a baseline that itself violates one still reports `static_constraint_failure`, and before the holdout evaluation, any closed-loop run, the benchmark hook, PR automation, `--patch` and `--apply`. The payload carries `decision_signal: "synthetic"`, `baseline_chars`, `evolved_chars`, `val_aggregate_scores`, `knee_point`, the tool `dataset` block, `run_inputs`, `pr_created`, and the tool fields (`artifact_type`, `target_tool`, `manifest_neighbor_count`, `sentinel_failures`). No `evolved_FAILED.json` is written. The tool path has no compiled floor, so this always returns early.
 - **Prompt sections** — when no compiled floor exists (`--compile-floor` off, or the floor compiled empty), the run rejects before the deploy gate, so no closed-loop run is spent on the section. The payload keeps the prompt path's `decision_signal: "closed_loop"` and adds `reason: "unchanged_candidate"`, `baseline_chars`, `evolved_chars`, `elapsed_seconds`, `cost`, `val_aggregate_scores`, `run_inputs` and the section fields; `pr_created` is `disabled`, or `skipped` with the deferred-automation reason when `--create-pr` was requested. With a usable floor the deploy gate runs as usual but the unchanged section is barred from shipping, so the outcome is `floor_fallback` (baseline + floor is what deploys) or a full-shape reject carrying this reason. With `--baseline-override-file`, "unchanged" is measured against the override, so a run that only reproduces the weakened seed is rejected rather than writing it over the live section.
 
-The unchanged-candidate reject and the gate rejects print the `--apply skipped: gate rejected (decision: reject, reason: …)` notice on stderr when `--apply` was passed — on the prompt path that is both of its rejects (`unchanged_candidate` and `closed_loop_gate`), `--apply` only; the tool path also prints the `--patch` one. The tool path's `static_constraint_failure` reject prints neither.
+The unchanged-candidate reject and the gate rejects print the `--apply skipped: gate rejected (decision: reject, reason: …)` notice on stderr when `--apply` was passed — on the prompt path that is both of its rejects (`unchanged_candidate` and `closed_loop_gate`), `--apply` only; the tool path also prints the `--patch` one. The tool path's `static_constraint_failure` reject prints neither. A run that aborts without a gate verdict prints `--apply skipped: no gate verdict (decision: aborted, reason: …)` instead: a prompt-section `cl_eval_incomplete` abort (`--apply` only), and the skill and tool `cl_eval_incomplete` (pre-flight or gate) and `regression_guard_incomplete` aborts, which also print the `--patch skipped` line when `--patch` was passed.
 
 ### Benchmark-hook block (opt-in, present when `--benchmark-cmd` was set)
 
@@ -613,6 +613,7 @@ Present whenever the guard is on — by default on every skill or tool run with 
   "guards": ["t1", "t2"],
   "vetoing": ["t1"],
   "partial_drops": [],
+  "undecided": [],
   "inconclusive": ["t3"],
   "per_task": {"t1": {"baseline": [3, 3], "candidate": [0, 3]}},
   "suite_sha256": "…",
@@ -629,7 +630,8 @@ Present whenever the guard is on — by default on every skill or tool run with 
 - If the guard itself fails (a runner or sandbox error, or a result without rep counts), the run is written as `decision: "aborted"`, `reason: "regression_guard_failed"` with `regression_guard_exception`. The candidate is saved as `evolved_FAILED.md` (`evolved_FAILED.json` on the tool path), so a candidate never deploys without a verdict. A cost-ceiling abort inside the guard uses the cost-ceiling variant instead and carries no `regression_guard` block.
 - The console warns when no task passed every baseline rep, because then the guard tested nothing.
 - **Partial drops** are guards the candidate passed on some reps. They are reported, not vetoed.
-- **Inconclusive** tasks had an abstained rep in either arm. They are never guards and never veto.
+- **Undecided** tasks had an abstained rep, the baseline passed every rep it scored, and the candidate passed none of the reps it scored (or has no result), so filling the missing reps could still make the task a veto. When no task is vetoing and any is undecided, the run is written as `decision: "aborted"`, `reason: "regression_guard_incomplete"` and the candidate is saved as `evolved_FAILED.md` (`evolved_FAILED.json` on the tool path). A veto takes precedence: the run rejects with `regression_guard` first.
+- **Inconclusive** tasks had an abstained rep in either arm but could not become a veto, whatever the missing reps scored. They are never guards and never veto.
 - The suite is the whole file named by `--closed-loop-during-evolution`, even under `--compile-floor`.
 - On the skill path the candidate is what would ship, so it is the compiled floor when the floor deploys.
 - `run_inputs.regression_guard` is `true` (with `regression_guard_reps`) on every outcome while the guard is on, `false` on every outcome of a suite run that opted out, and absent on a run without a suite.
@@ -658,7 +660,7 @@ What the live baseline contains that the artifact this run wrote does not. On th
 - **Prose** units are paragraphs, each list item, each table row, and blockquotes. A unit is listed when no single candidate unit keeps at least half of its content words, i.e. ASCII words of three or more characters that aren't common function words. A unit with fewer than three content words is matched on normalised text (case and whitespace) instead, as is non-Latin prose, which has no content words. This is a lexical test: a reworded unit can be listed, and a deleted near-duplicate of a surviving unit is not.
 - A comment block (`<!-- … -->` starting a line and closed later) is skipped. A mid-line or never-closed `<!--` is ordinary text. Fences may be indented, e.g. under a list item.
 - **Not recognised:** indented (non-fenced) code blocks, tables without leading pipes, and setext headings over multi-line paragraphs. These are read as prose.
-- The block is present on every growth-quality-gate outcome on both paths, including closed-loop-primary rejects and benchmark failures on the main path. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, the `cl_eval_failed`, `cl_eval_incomplete` and `holdout_incomplete` aborts, and the cost-ceiling abort.
+- The block is present on every growth-quality-gate outcome on both paths, including closed-loop-primary rejects and benchmark failures on the main path. It is absent from the early-return decisions: `unchanged_candidate`, `static_constraint_failure`, the `cl_eval_failed`, `cl_eval_incomplete`, `holdout_incomplete` and `regression_guard_incomplete` aborts, and the cost-ceiling abort.
 - It is `null` if the report could not be built. That failure is logged and never affects the decision.
 - It's an additive key, so `schema_version` stays `"5"`.
 
@@ -788,13 +790,15 @@ v5 adds always-present `decision_signal` and `pr_created` fields, plus a closed-
 
 #### Closed-loop-primary fields (`decision_signal == "closed_loop"`)
 
-Written by `evolution/core/quality_gate.py::append_cl_decision_fields` when the gate decision is taken on closed-loop signal.
+Written by `evolution/core/quality_gate.py::append_cl_decision_fields` when the gate decision is taken on closed-loop signal. The `cl_eval_incomplete` aborts carry a subset: the skill and tool evolvers write the gate-stage one inline, and `write_cl_baseline_incomplete_abort` writes the pre-flight one (`stage: "preflight"`) with `decision_signal`, `stage`, `baseline_closed_loop_errored_tasks`, `saturation_band`, `band_trigger_score`, `run_inputs`, `cost_summary` (`COST_LEDGER.summary()` at the abort, same shape as the cost-ceiling variant) and the tier's `dataset` block (plus `artifact_type` and `target_tool` on the tool path).
 
 | Field | Type | Notes |
 |---|---|---|
 | `baseline_closed_loop_per_example` | `list[float]` | Cached per-task closed-loop scores for the baseline artifact (0.0/1.0 per task). |
 | `evolved_closed_loop_per_example` | `list[float]` | Per-task closed-loop scores for the evolved artifact (0.0/1.0 per task). Same length and task order as `baseline_closed_loop_per_example`. |
-| `evolved_closed_loop_errored_tasks` | `list` | Task identifiers (or empty) for closed-loop evaluations that errored rather than scored. Empty list is the common case. |
+| `evolved_closed_loop_errored_tasks` | `list` | Task identifiers (or empty) of evolved closed-loop tasks with at least one abstained rep. Empty list is the common case; a non-empty list aborts the run (`reason: "cl_eval_incomplete"`, `stage: "gate"`). |
+| `baseline_closed_loop_errored_tasks` | `list` | Baseline tasks with at least one abstained rep in the pre-flight closed-loop run. Non-empty only on the pre-flight abort (`reason: "cl_eval_incomplete"`, `stage: "preflight"`), which is written before the band is acted on and before any GEPA or optimization spend (the pre-flight's own spend has already happened). `[]` on the gate-stage `cl_eval_incomplete` payload; deploy and reject CL-primary payloads do not carry it. |
+| `stage` | `"preflight" \| "gate"` | On every `cl_eval_incomplete` payload: where the abstention was found. |
 | `cl_tasks_gained` | `int` | `int(sum(evolved)) - int(sum(baseline))` — the net delta of tasks passing closed-loop. The CL-primary gate requires this to meet `cl_required_gain`. |
 | `cl_required_gain` | `int` | The CL-primary threshold the run had to clear, computed from `growth_pct` via the CL-primary slope/free-threshold constants. At least `1` for any non-zero growth. |
 | `synthetic_sanity_check` | `dict` | The non-inferiority guard that runs alongside CL-primary. Keys: `tolerance` (float), `baseline_mean` (float), `evolved_mean` (float), `passed` (bool — `(evolved - baseline) >= -tolerance`). |
@@ -817,13 +821,16 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
   "evolved_chars": 2104,
   "growth_pct": 0.143,                           // (evolved_chars - baseline_chars) / baseline_chars
   "closed_loop": {
-    "decision": "pass",                          // "pass" | "regression" | "no_evidence" (ValidationReport.decision)
+    "decision": "pass",                          // "pass" | "regression" | "no_evidence" | "incomplete" (ValidationReport.decision)
     "decision_reasons": ["pass_rate 0.92 >= baseline 0.75", "n_wins 4 >= 2*n_losses 0"],
     "baseline_pass_rate": 0.75,
     "evolved_pass_rate": 0.92,
     "n_wins": 4,
     "n_losses": 0,
-    "n_ties": 8
+    "n_ties": 8,
+    "abstained_reps": {"baseline": 0, "evolved": 0},       // abstained reps per arm, on every outcome
+    "abstained_tasks": {"baseline": [], "evolved": []},    // tasks with at least one abstained rep
+    "noise_aware": false                                   // whether --noise-aware-gate was requested
   },
   "sentinel_failures": 1,                         // reflection-LM outputs the proposer rejected for breaking sentinel preservation
   "elapsed_seconds": 412.6,
@@ -843,10 +850,10 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
 |---|---|---|
 | `artifact_type` | `"prompt_section"` | Disjoint from `"skill"` / `"tool_description"`. |
 | `target_section` | `str` | The `prompt_builder.py` constant whose text was evolved (e.g. `MEMORY_GUIDANCE`). |
-| `decision` | `"deploy" \| "reject" \| "denied" \| "dry_run" \| "aborted"` | `"denied"` lands on a saturation pre-flight default-deny; `"dry_run"` when the run was asked to evaluate without splicing; `"aborted"` on cost-ceiling / interrupt. |
+| `decision` | `"deploy" \| "reject" \| "denied" \| "dry_run" \| "aborted"` | `"denied"` lands on a saturation pre-flight default-deny; `"dry_run"` when the run was asked to evaluate without splicing; `"aborted"` on cost-ceiling / interrupt, and when the closed-loop gate is `incomplete` (`reason: "cl_eval_incomplete"`, `stage: "gate"`; see below). |
 | `decision_signal` | `"closed_loop"` | Always `"closed_loop"` here — the synthetic value never appears on this path. |
 | `baseline_chars` / `evolved_chars` / `growth_pct` | int / int / float | Size telemetry; growth informs the closed-loop required-gain threshold but is not gated on a bootstrap. |
-| `closed_loop` | `dict` | `{decision, decision_reasons, baseline_pass_rate, evolved_pass_rate, n_wins, n_losses, n_ties}` — the deploy gate's primary evidence (sourced from `ValidationReport` over the behavioral suite). |
+| `closed_loop` | `dict` | `{decision, decision_reasons, baseline_pass_rate, evolved_pass_rate, n_wins, n_losses, n_ties, abstained_reps, abstained_tasks, noise_aware}` — the deploy gate's primary evidence (sourced from `ValidationReport` over the behavioral suite). `abstained_reps` is the abstained-rep total per arm and `abstained_tasks` the tasks with at least one abstained rep, so a run that finished with abstentions is visible on every outcome. |
 | `sentinel_failures` | `int` | Count of reflection-LM proposals rejected for failing sentinel preservation (same meaning as the tool path). |
 | `elapsed_seconds` / `cost` | float / dict | Wall-clock + per-model cost ledger. |
 | `run_inputs` | `dict` | Reproduction inputs. Besides the shared keys (seed, iterations, models, `eval_source: "closed_loop"`) it carries `split` (`"pinned"` when every suite row sets `split`, else `"ratio"`), `holdout_ratio` (the effective ratio, `null` when pinned), `n_train` / `n_holdout`, `fitness_reps`, `gate_reps`, `max_growth`, `saturation_ceiling`, `suite_sha256`, `baseline_sha256` (of the starting text: the override file's contents when given, else the live section), `skills_src_tree_sha256` (`skills_tree_sha256` of the run-wide catalog, `null` without one), `row_skills_src_tree_sha256` (suite-relative path → tree hash of every distinct row-level `skills_src`), `valset` (`"train"` for a pinned suite, whose holdout is reserved for the gate; else `"holdout"`), `agent_tools` and `agent_model`. Written identically on every outcome. |
@@ -860,6 +867,10 @@ Runs of `evolution.prompts.evolve_prompt_section` (Phase 3) write the same `sche
 - `avg_baseline` / `avg_evolved` — no synthetic holdout mean. The analogous numbers live inside `closed_loop` as `baseline_pass_rate` / `evolved_pass_rate`.
 - `dataset` — there is no synthetic eval dataset and no `dataset` block with per-source/per-category counts; the behavioral suite is the JSONL passed via `--tasks`. `run_inputs` records the run config and the suite sha (`suite_sha256`), not a dataset block.
 - `knee_point` — Pareto knee-point selection over a synthetic valset doesn't apply; candidates are chosen on behavioral score.
+
+#### Incomplete-gate variant (prompt section)
+
+When `closed_loop.decision` is `"incomplete"` (abstained reps could still change the verdict), the run writes `decision: "aborted"`, `reason: "cl_eval_incomplete"` and `stage: "gate"`; on the prompt path only this `cl_eval_incomplete` payload carries `stage` (the cost-ceiling and rate-limit aborts do not). The payload is the usual full shape, with `closed_loop.abstained_reps` and `closed_loop.abstained_tasks` naming what was left open. Nothing deploys and `--apply` is skipped. The run writes `gate_decision.json` and nothing else: no `lineage.json`, `dossier.md` or search-ledger row. The function returns `{"decision": "aborted", "reason": "cl_eval_incomplete"}`. The abort is logged at ERROR in `run.log` with the abstaining tasks per arm, and the uncaptured-cost warning prints when any agent run's cost was uncaptured.
 
 #### Saturation-denied variant (prompt section)
 
