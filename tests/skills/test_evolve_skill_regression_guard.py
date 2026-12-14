@@ -7,6 +7,7 @@ replaced with a fake that returns chosen per-task rep counts.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -88,7 +89,8 @@ def _guard(fake: _FakeGuardValidator):
 
 
 def _run_healthy(skills_root: Path, suite: Path, fake: _FakeGuardValidator, *,
-                 evolved_mean: float = 0.5, flag: Optional[bool] = True, body: str = _EVOLVED) -> None:
+                 evolved_mean: float = 0.5, flag: Optional[bool] = True, body: str = _EVOLVED,
+                 **extra_kwargs) -> None:
     with _patch_stack(
         sat_report=_healthy_report(), fake_cache=MagicMock(), evolved_body=body,
         holdout_evolved_mean=evolved_mean,
@@ -97,7 +99,7 @@ def _run_healthy(skills_root: Path, suite: Path, fake: _FakeGuardValidator, *,
         return_value=(evolved_mean, [evolved_mean] * 10),
     ), _guard(fake):
         _run_evolve(skill_dir=skills_root, extra_kwargs={
-            "closed_loop_suite_path": suite, "regression_guard": flag,
+            "closed_loop_suite_path": suite, "regression_guard": flag, **extra_kwargs,
         })
 
 
@@ -144,7 +146,9 @@ class TestHealthyBand:
 
     def test_a_guard_that_tested_nothing_warns_instead_of_passing(self, skill_dir, suite_file, tmp_path, monkeypatch, capsys):  # noqa: F811
         monkeypatch.chdir(tmp_path)
-        _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, {"t1": (0, 0), "t2": (0, 0)}))
+        _run_healthy(skill_dir, suite_file, _FakeGuardValidator(
+            {"t1": (2, 3), "t2": (2, 3)}, {"t1": (0, 0), "t2": (0, 0)},
+        ))
 
         payload = _latest_gate_decision(tmp_path)
         assert payload["decision"] == "deploy"
@@ -194,14 +198,63 @@ class TestHealthyBand:
         assert payload["decision"] == "deploy"
         assert payload["regression_guard"]["partial_drops"] == ["t1"]
 
-    def test_undecided_guard_is_recorded(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+    def test_undecided_guard_aborts(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
         monkeypatch.chdir(tmp_path)
         _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, {"t1": (0, 2), "t2": (3, 3)}))
 
         payload = _latest_gate_decision(tmp_path)
-        assert payload["decision"] == "deploy"
+        assert (payload["decision"], payload["reason"], payload["decision_signal"]) == (
+            "aborted", "regression_guard_incomplete", "synthetic",
+        )
         assert payload["regression_guard"]["undecided"] == ["t1"]
-        assert payload["regression_guard"]["inconclusive"] == []
+        assert payload["regression_guard"]["artifact"] == "evolved"
+        assert "run_inputs" in payload
+        run_dir = _latest_run_dir(tmp_path)
+        assert (run_dir / "evolved_FAILED.md").exists()
+        assert not (run_dir / "evolved_skill.md").exists()
+        assert not (run_dir / "metrics.json").exists()
+
+    def test_fully_abstained_candidate_aborts(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, {"t1": (0, 0), "t2": (0, 0)}))
+
+        payload = _latest_gate_decision(tmp_path)
+        assert (payload["decision"], payload["reason"]) == ("aborted", "regression_guard_incomplete")
+        assert payload["regression_guard"]["undecided"] == ["t1", "t2"]
+
+    def test_undecided_guard_abort_tells_apply_why_and_logs_it(self, skill_dir, suite_file, tmp_path, monkeypatch, capsys, caplog):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        with caplog.at_level(logging.ERROR, logger="evolution.skills.evolve_skill"):
+            _run_healthy(
+                skill_dir, suite_file, _FakeGuardValidator(_HELD, {"t1": (0, 2), "t2": (3, 3)}),
+                apply_in_place=True,
+            )
+
+        assert (
+            "--apply skipped: no gate verdict (decision: aborted, "
+            "reason: regression_guard_incomplete)"
+        ) in capsys.readouterr().err
+        assert (
+            "Run aborted: regression_guard_incomplete: abstained reps leave a veto open "
+            "on 1 task(s): t1"
+        ) in [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+
+    def test_veto_outranks_undecided(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, {"t1": (0, 3), "t2": (0, 2)}))
+
+        payload = _latest_gate_decision(tmp_path)
+        assert (payload["decision"], payload["reason"]) == ("reject", "regression_guard")
+        assert payload["regression_guard"]["vetoing"] == ["t1"]
+        assert payload["regression_guard"]["undecided"] == ["t2"]
+
+    def test_scored_pass_with_abstention_still_deploys(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
+        monkeypatch.chdir(tmp_path)
+        _run_healthy(skill_dir, suite_file, _FakeGuardValidator(_HELD, {"t1": (2, 2), "t2": (3, 3)}))
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision"] == "deploy"
+        assert payload["regression_guard"]["inconclusive"] == ["t1"]
 
     def test_a_rejected_candidate_spends_nothing_on_guards(self, skill_dir, suite_file, tmp_path, monkeypatch):  # noqa: F811
         monkeypatch.chdir(tmp_path)

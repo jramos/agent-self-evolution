@@ -37,6 +37,7 @@ from evolution.skills.evolve_skill import (
 from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDatasetBuilder
 from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.deletion_report import build_deletion_report
+from evolution.core.quality_gate import write_cl_baseline_incomplete_abort
 from evolution.core.regression_guard import evaluate_regression_guard
 from evolution.skills.knee_point import CandidatePick
 from tests.core.test_holdout_eval import RaiseOnRow, examples as holdout_rows
@@ -294,6 +295,23 @@ class TestGrowthGateDecisionSchema:
         }
         assert loaded["regression_guard"]["per_task"]["t1"] == {
             "baseline": [3, 3], "candidate": [0, 3],
+        }
+
+    def test_cl_eval_incomplete_stage_keys(self, tmp_path: Path):
+        sat_report = SimpleNamespace(
+            band="weak_signal", holdout_score=0.95, closed_loop_score=5 / 7,
+            closed_loop_abstained=["task_3"],
+        )
+        path = write_cl_baseline_incomplete_abort(
+            sat_report, output_dir=tmp_path, run_inputs={"seed": 42},
+            extra_fields={"dataset": {"size_total": 50}},
+        )
+        loaded = json.loads(path.read_text())
+        assert loaded["schema_version"] == "5"
+        assert set(loaded) >= {
+            "schema_version", "decision", "reason", "decision_signal", "stage",
+            "baseline_closed_loop_errored_tasks", "saturation_band",
+            "band_trigger_score", "run_inputs", "cost_summary", "dataset",
         }
 
 

@@ -24,6 +24,7 @@ invariants:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from evolution.core import saturation_check
 from evolution.core.dataset_builder import EvalDataset, EvalExample
 from evolution.core.saturation_check import SaturationReport
 from evolution.skills.evolve_skill import evolve
@@ -41,6 +43,8 @@ from evolution.validation.report import (
     ValidationReport,
     WinLoss,
 )
+
+_REAL_SATURATION_PREFLIGHT = saturation_check.saturation_preflight
 
 SUITE_FIXTURE = Path(__file__).parent.parent / "fixtures" / "closed_loop_suites" / "two_tasks.jsonl"
 
@@ -320,6 +324,15 @@ def _weak_signal_report() -> SaturationReport:
         closed_loop_per_example=[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
         suggestions=[],
         thresholds={},
+    )
+
+
+def _abstaining_baseline_report(
+    band: str = "weak_signal", ids: tuple[str, ...] = ("task_3",),
+) -> SaturationReport:
+    """A pre-flight report whose baseline closed-loop run abstained on ``ids``."""
+    return dataclasses.replace(
+        _weak_signal_report(), band=band, closed_loop_abstained=list(ids),
     )
 
 
@@ -666,10 +679,163 @@ def test_evolved_task_error_writes_cl_eval_incomplete_decision(
     payload = _latest_gate_decision(tmp_path)
     assert payload["decision"] == "aborted"
     assert payload["reason"] == "cl_eval_incomplete"
+    assert payload["stage"] == "gate"
     assert payload["evolved_closed_loop_errored_tasks"] == ["task_2"]
 
     run_dir = _latest_run_dir(tmp_path)
     assert (run_dir / "evolved_FAILED.md").exists()
+
+
+def test_evolved_partial_rep_abstention_is_incomplete_at_gate(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A task that passed its scored reps but abstained on one is still
+    incomplete: the missing rep could have failed."""
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+    report = _fake_validation_report(
+        baseline_pass=[True, True, True, True, True, False, False],
+        evolved_pass=[True, True, True, True, True, True, True],
+    )
+    report.evolved.tasks[2] = dataclasses.replace(
+        report.evolved.tasks[2],
+        passed=True, abstained=False, n_passed=4, n_scored=4, n_abstained=1,
+    )
+    fake_cache.force_run.return_value = report
+
+    with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache):
+        _run_evolve(skill_dir=skill_dir)
+
+    payload = _latest_gate_decision(tmp_path)
+    assert (payload["decision"], payload["reason"], payload["stage"]) == (
+        "aborted", "cl_eval_incomplete", "gate",
+    )
+    assert payload["evolved_closed_loop_errored_tasks"] == ["task_2"]
+    assert payload["baseline_closed_loop_errored_tasks"] == []
+
+
+def _run_preflight_abort(
+    skill_dir: Path, sat_report: SaturationReport, fake_cache: MagicMock,
+    *, extra_kwargs: Optional[dict] = None,
+) -> SimpleNamespace:
+    """Run evolve() with the GEPA, panel and confirm seams mocked so a test
+    can assert none of them were reached."""
+    gepa = MagicMock()
+    panel = MagicMock()
+    confirm = MagicMock()
+    with _patch_stack(sat_report=sat_report, fake_cache=fake_cache), patch(
+        "evolution.skills.evolve_skill.dspy.GEPA", gepa,
+    ), patch(
+        "evolution.skills.evolve_skill.render_saturation_panel", panel,
+    ), patch(
+        "evolution.skills.evolve_skill.interactive_confirm", confirm,
+    ):
+        result = _run_evolve(skill_dir=skill_dir, extra_kwargs=extra_kwargs)
+    return SimpleNamespace(result=result, gepa=gepa, panel=panel, confirm=confirm)
+
+
+def _assert_preflight_abort(
+    tmp_path: Path, run: SimpleNamespace, *, band: str, ids: list[str],
+) -> None:
+    payload = _latest_gate_decision(tmp_path)
+    assert payload == {
+        **payload,
+        "decision": "aborted",
+        "reason": "cl_eval_incomplete",
+        "stage": "preflight",
+        "baseline_closed_loop_errored_tasks": ids,
+        "saturation_band": band,
+    }
+    assert run.result is None
+    run.gepa.assert_not_called()
+    run.panel.assert_not_called()
+    run.confirm.assert_not_called()
+    run_dir = _latest_run_dir(tmp_path)
+    assert not (run_dir / "evolved_FAILED.md").exists()
+    assert not (run_dir / "metrics.json").exists()
+
+
+def test_preflight_baseline_abstention_aborts_before_gepa(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+
+    run = _run_preflight_abort(skill_dir, _abstaining_baseline_report(), fake_cache)
+
+    _assert_preflight_abort(tmp_path, run, band="weak_signal", ids=["task_3"])
+    fake_cache.force_run.assert_not_called()
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "output" / "saturation_ledger.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == 1
+    assert (rows[0]["proceeded"], rows[0]["abort_reason"]) == (False, "cl_eval_incomplete")
+    assert not (tmp_path / "output" / "search_ledger.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "band, extra_kwargs",
+    [
+        ("uniform_failure", None),
+        ("no_headroom", None),
+        ("healthy", None),
+        ("healthy", {"closed_loop_gate_primary": True}),
+    ],
+)
+def test_preflight_abort_parametrized_over_bands(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    band: str, extra_kwargs: Optional[dict],
+):
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+
+    run = _run_preflight_abort(
+        skill_dir, _abstaining_baseline_report(band=band), fake_cache,
+        extra_kwargs=extra_kwargs,
+    )
+
+    _assert_preflight_abort(tmp_path, run, band=band, ids=["task_3"])
+    fake_cache.force_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "task_6, band",
+    [
+        # Partial reps: passed on every scored rep, so the band reads saturated.
+        (dict(passed=True, abstained=False, n_passed=4, n_scored=4, n_abstained=1), "no_headroom"),
+        # Fully abstained: scored as a failure, so the band reads weak_signal.
+        (dict(passed=False, abstained=True, error="runner timeout"), "weak_signal"),
+    ],
+)
+def test_real_preflight_band_skew_is_caught(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    task_6: dict, band: str,
+):
+    """The real pre-flight's band is built from a baseline that scored the
+    abstained task; whichever way that skews it, the abort fires first."""
+    monkeypatch.chdir(tmp_path)
+    report = _fake_validation_report(baseline_pass=[True] * 7, evolved_pass=[True] * 7)
+    report.evolved.tasks[6] = dataclasses.replace(report.evolved.tasks[6], **task_6)
+    fake_cache = MagicMock()
+    fake_cache.force_run.return_value = report
+    gepa = MagicMock()
+
+    with _patch_stack(sat_report=_weak_signal_report(), fake_cache=fake_cache), patch(
+        "evolution.skills.evolve_skill.saturation_preflight", new=_REAL_SATURATION_PREFLIGHT,
+    ), patch.object(
+        saturation_check, "_score_baseline_on_holdout", return_value=(0.96, [0.96] * 10),
+    ), patch("evolution.skills.evolve_skill.dspy.GEPA", gepa):
+        _run_evolve(skill_dir=skill_dir)
+
+    payload = _latest_gate_decision(tmp_path)
+    assert (payload["decision"], payload["reason"], payload["stage"]) == (
+        "aborted", "cl_eval_incomplete", "preflight",
+    )
+    assert payload["saturation_band"] == band
+    assert payload["baseline_closed_loop_errored_tasks"] == ["task_6"]
+    fake_cache.force_run.assert_called_once_with(_BASELINE_BODY)
+    gepa.assert_not_called()
 
 
 def test_absolute_char_ceiling_still_enforced_in_cl_primary_path(
