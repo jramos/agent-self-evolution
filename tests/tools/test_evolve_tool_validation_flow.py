@@ -274,9 +274,10 @@ class TestGateDecisionSchemaOnDeploy:
             "schema_version", "decision", "decision_rule_used",
             "gate_mode", "growth_pct", "required_improvement",
             "baseline_chars", "evolved_chars", "bootstrap",
-            "knee_point", "dataset", "run_inputs",
+            "knee_point", "dataset", "run_inputs", "holdout_looks",
         ):
             assert required in payload, f"missing {required}"
+        assert payload["holdout_looks"]["ledger_scope"] == "run_local"
 
         # The run's bucket-mix policy is recorded so downstream analyses
         # can distinguish "flag off" from "no neighbor declared".
@@ -284,6 +285,69 @@ class TestGateDecisionSchemaOnDeploy:
 
         # The result dict echoes the deploy decision.
         assert result["baseline_score"] < result["evolved_score"]
+
+
+    def _run_deploy(self, manifest_path: Path, output_dir: Path) -> dict:
+        manifest = ToolManifest.from_json_file(manifest_path)
+        with (
+            patch.object(
+                SyntheticDatasetBuilder,
+                "_call_lm_for_bucket",
+                side_effect=_bucket_side_effect(15, 9, 6),
+            ),
+            patch(
+                "evolution.tools.evolve_tool.dspy.GEPA",
+                new=_make_fake_gepa(
+                    _build_evolved_module(manifest, EVOLVED_DESCRIPTION)
+                ),
+            ),
+            patch.object(
+                ToolJudge,
+                "score",
+                new=_scripted_judge_score(target_score=0.95, regression_score=0.0),
+            ),
+            patch.object(
+                ToolModule,
+                "forward",
+                new=_scripted_module_forward(expected_tool_for_evolved="search_files"),
+            ),
+        ):
+            evolve(
+                tool_name="search_files",
+                manifest_path=manifest_path,
+                iterations=1,
+                eval_dataset_size=30,
+                holdout_ratio=0.5,
+                quality_gate="non-inferiority",
+                enable_confusable_bucket=True,
+                output_dir=output_dir,
+            )
+        return json.loads((output_dir / "gate_decision.json").read_text())
+
+    def test_second_tool_verdict_counts_one(self, temp_manifest: Path, tmp_path: Path):
+        payloads = [
+            self._run_deploy(
+                temp_manifest, tmp_path / "output" / "tools" / "search_files" / f"r{i}"
+            )
+            for i in range(2)
+        ]
+        assert payloads[0]["holdout_looks"]["surfaces"]["synthetic"]["prior_looks"] == 0
+        assert payloads[1]["holdout_looks"]["surfaces"]["synthetic"]["prior_looks"] == 1
+
+    def test_unwritable_ledger_keeps_the_tool_verdict(
+        self, temp_manifest: Path, tmp_path: Path
+    ):
+        clean = self._run_deploy(
+            temp_manifest, tmp_path / "clean" / "output" / "tools" / "search_files" / "r1"
+        )
+        (tmp_path / "output").mkdir()
+        (tmp_path / "output" / "holdout_looks.jsonl").mkdir()
+        blocked = self._run_deploy(
+            temp_manifest, tmp_path / "output" / "tools" / "search_files" / "r1"
+        )
+        assert (clean["decision"], clean["reason"]) == ("deploy", "passed")
+        assert (blocked["decision"], blocked["reason"]) == ("deploy", "passed")
+        assert blocked["holdout_looks"]["ledger_error"] == "IsADirectoryError"
 
 
 class TestPRAutomationWiring:
@@ -363,6 +427,23 @@ class TestPRAutomationWiring:
         assert payload["pr_created"]["status"] == "skipped"
         assert "git-backed" in payload["pr_created"]["reason"]
         assert payload["run_inputs"]["create_pr"] is True
+
+
+    def test_pr_automation_receives_the_looks(self, temp_manifest: Path, tmp_path: Path):
+        from evolution.core.pr_automation import PRResult
+
+        sent: list[dict] = []
+
+        def snapshot(**kwargs):
+            sent.append(json.loads(json.dumps(kwargs["gate_decision"])))
+            return PRResult(status="skipped", reason="test")
+
+        with patch("evolution.tools.evolve_tool.create_pr", side_effect=snapshot):
+            self._run(
+                temp_manifest, tmp_path / "run", create_pr_flag=True,
+                find_git_root_return=tmp_path,
+            )
+        assert sent[0]["holdout_looks"]["ledger_scope"] == "run_local"
 
 
 class TestApplyOverwritesSourceManifest:

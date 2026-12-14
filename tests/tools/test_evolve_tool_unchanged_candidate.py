@@ -119,6 +119,15 @@ class TestUnchangedToolDescription:
         rows = [json.loads(line) for line in ledger.read_text().splitlines()]
         assert rows[-1]["decision"] == "reject"
 
+    def test_unwritable_ledger_unchanged_tool_reject(self, temp_manifest, tmp_path):  # noqa: F811
+        (tmp_path / "output").mkdir()
+        (tmp_path / "output" / "holdout_looks.jsonl").mkdir()
+        run_dir = tmp_path / "output" / "tools" / "search_files" / "r1"
+        _run_healthy(temp_manifest, run_dir, _BASELINE)
+        payload = _gate(run_dir)
+        assert (payload["decision"], payload["reason"]) == ("reject", "unchanged_candidate")
+        assert "holdout_looks" not in payload
+
     def test_static_failure_still_wins_over_unchanged(self, temp_manifest, tmp_path):  # noqa: F811
         run_dir = tmp_path / "run"
         failing = [ConstraintResult(passed=False, constraint_name="size_limit", message="too big")]

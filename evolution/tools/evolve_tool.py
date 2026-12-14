@@ -108,6 +108,13 @@ from evolution.core.power_report import (
     write_power_diagnostics,
 )
 from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete, HoldoutRows, score_holdout_rows
+from evolution.core.holdout_looks import (
+    holdout_digest,
+    prior_looks_warnings,
+    record_holdout_looks,
+    synthetic_holdout_rows,
+    task_holdout_rows,
+)
 from evolution.core.stats import paired_bootstrap
 from evolution.tools.neighbor_routing import (
     NeighborRowsMisaligned,
@@ -1603,6 +1610,27 @@ def evolve(
                 baseline_sha256 = write_artifact(
                     output_dir / "baseline_manifest.json", _manifest_text(manifest)
                 )
+
+            holdout_surfaces: dict[str, tuple[str, int]] = {}
+            if dataset.holdout:
+                holdout_surfaces["synthetic"] = (
+                    holdout_digest(synthetic_holdout_rows(dataset.holdout)),
+                    len(dataset.holdout),
+                )
+            if use_cl_primary and closed_loop_suite is not None and closed_loop_suite.tasks:
+                holdout_surfaces["closed_loop"] = (
+                    holdout_digest(task_holdout_rows(closed_loop_suite.tasks)),
+                    len(closed_loop_suite.tasks),
+                )
+            decision_payload["holdout_looks"] = record_holdout_looks(
+                output_dir,
+                surfaces=holdout_surfaces,
+                artifact=tool_name,
+                artifact_type="tool",
+                decision=decision_payload["decision"],
+            )
+            for warning in prior_looks_warnings(decision_payload["holdout_looks"]):
+                console.print(f"[yellow]⚠ {warning}[/yellow]")
 
             # Run PR automation BEFORE writing gate_decision.json so the PR
             # outcome lands in the same single-write block — calibration
