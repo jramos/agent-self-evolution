@@ -9,7 +9,7 @@ already use.
 Supported sources:
   - Claude Code (~/.claude/history.jsonl) — user inputs only
   - GitHub Copilot (~/.copilot/session-state/*/events.jsonl) — full conversations
-  - Hermes Agent (~/.hermes/sessions/*.json) — user + assistant + tool context
+  - Hermes Agent (~/.hermes/state.db, or legacy sessions/*.json when absent) — user + assistant turns
 
 Usage as standalone CLI:
     python -m evolution.core.external_importers \\
@@ -28,12 +28,14 @@ import re
 from functools import lru_cache
 import random
 import sqlite3
+import stat
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import click
 import dspy
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress
 
 from evolution.core.config import EvolutionConfig
@@ -50,31 +52,36 @@ from evolution.core.hermes_provider import resolve_default_lm
 console = Console()
 logger = logging.getLogger(__name__)
 
-# Patterns are anchored to known key formats so prose-mining doesn't drop
-# legitimate text containing the substring "password" or "token".
+# Anchored to known key formats so prose-mining doesn't drop text that merely
+# contains "password" or "token". Prefixed tokens must not follow a word character
+# or "-", so identifiers like `disk-usage-...` survive; Proxy-Authorization is
+# matched explicitly because "-" is in that exclusion. AWS key IDs and 20+-char
+# Bearer tokens match anywhere: their shape makes a false positive unlikely and a
+# miss costly.
 SECRET_PATTERNS = re.compile(
     r'('
-    r'sk-ant-api\S+'           # Anthropic API keys
-    r'|sk-or-v1-\S+'          # OpenRouter API keys
-    r'|sk-\S{20,}'            # Generic OpenAI-style keys (20+ chars after sk-)
-    r'|ghp_\S+'               # GitHub personal access tokens
-    r'|ghu_\S+'               # GitHub user tokens
-    r'|xoxb-\S+'              # Slack bot tokens
-    r'|xapp-\S+'              # Slack app tokens
-    r'|ntn_\S+'               # Notion integration tokens
-    r'|AKIA[0-9A-Z]{16}'      # AWS access key IDs
-    r'|Bearer\s+\S{20,}'      # Bearer auth headers (20+ char tokens)
-    r'|-----BEGIN\s+(RSA\s+)?PRIVATE\sKEY-----'  # PEM private keys
-    r'|ANTHROPIC_API_KEY'      # Known env var names (exact match)
+    r'(?<![\w-])sk-ant-api\S+'          # Anthropic API keys
+    r'|(?<![\w-])sk-or-v1-\S+'          # OpenRouter API keys
+    r'|(?<![\w-])sk-\S{20,}'            # Generic OpenAI-style keys (20+ chars after sk-)
+    r'|(?<![\w-])gh[pousr]_\S+'         # GitHub personal, OAuth, user, server and refresh tokens
+    r'|(?<![\w-])github_pat_\S+'        # GitHub fine-grained personal access tokens
+    r'|(?<![\w-])xox[abeprs][-.]\S+'    # Slack bot/user/legacy-app/config/refresh/session tokens (incl. xoxe.xoxp-)
+    r'|(?<![\w-])xapp-\S+'              # Slack app-level tokens
+    r'|(?<![\w-])ntn_\S+'               # Notion integration tokens
+    r'|AKIA[0-9A-Z]{16}'                # AWS access key IDs
+    r'|(?<![\w-])(?:proxy-)?authorization["\']?\s*:\s*["\']?(?:bearer|basic|token|digest)\s+\S+'  # (Proxy-)Authorization: Bearer|Basic|Token|Digest, any credential length
+    r'|Bearer\s+\S{20,}'                # Bearer tokens of 20+ chars, with or without a header
+    r'|-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----'  # PEM private keys (RSA, EC, DSA, OPENSSH, ENCRYPTED, bare)
+    r'|ANTHROPIC_API_KEY'               # Known env var names (case-insensitive substring)
     r'|OPENAI_API_KEY'
     r'|OPENROUTER_API_KEY'
     r'|SLACK_BOT_TOKEN'
     r'|GITHUB_TOKEN'
     r'|AWS_SECRET_ACCESS_KEY'
     r'|DATABASE_URL'
-    r'|\bpassword\s*[=:]\s*\S+' # password assignments (password=xxx, password: xxx)
-    r'|\bsecret\s*[=:]\s*\S+'   # secret assignments (secret=xxx, secret: xxx)
-    r'|\btoken\s*[=:]\s*\S{10,}' # token assignments with 10+ char values
+    r'|\bpassword\s*[=:]\s*\S+'         # password assignments (password=xxx, password: xxx)
+    r'|\bsecret\s*[=:]\s*\S+'           # secret assignments (secret=xxx, secret: xxx)
+    r'|\btoken\s*[=:]\s*\S{10,}'        # token assignments with 10+ char values
     r')',
     re.IGNORECASE,
 )
@@ -394,14 +401,14 @@ def _parse_copilot_events(
 
 
 class HermesSessionImporter:
-    """Import conversations from Hermes Agent session files.
+    """Import conversations from Hermes Agent sessions.
 
-    Hermes stores session transcripts as JSON files in ~/.hermes/sessions/.
-    Each file contains an OpenAI-format message list with user, assistant,
-    and tool messages — providing richer signal than Claude Code (user-only)
-    or Copilot (user+assistant without tool context).
+    Hermes persists sessions in the SQLite ``~/.hermes/state.db``; older installs
+    wrote OpenAI-format JSON files to ``~/.hermes/sessions/``, read only when
+    ``state.db`` is absent. Sessions carry user and assistant turns, with assistant
+    ``tool_calls`` preserved for the tool-path miner.
 
-    This mines user messages paired with the assistant's final response,
+    This mines user messages paired with the assistant's first non-empty reply,
     giving the LLM judge both the task and how it was actually handled.
     """
 
@@ -410,7 +417,7 @@ class HermesSessionImporter:
 
     @staticmethod
     def extract_messages(limit: int = 0) -> list[dict]:
-        """Read user/assistant pairs from Hermes session files.
+        """Read user/assistant pairs from Hermes sessions.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
@@ -467,24 +474,60 @@ def _strip_model_switch_note(content: str) -> str:
     return _MODEL_SWITCH_NOTE.sub("", content, count=1)
 
 
-def _iter_hermes_sessions_from_db(db_path: Path) -> list[tuple[str, list[dict]]]:
+HermesDbStatus = Literal["absent", "unreadable", "empty", "ok"]
+
+# Bounded so a db held by a running hermes fails as "unreadable" instead of hanging the miner.
+_STATE_DB_BUSY_TIMEOUT_S = 5.0
+
+
+def _read_hermes_state_db(
+    db_path: Path,
+) -> tuple[HermesDbStatus, list[tuple[str, list[dict]]], Optional[BaseException]]:
     """Read ``(session_id, messages)`` for every session in a Hermes ``state.db``.
 
-    ``state.db`` is the canonical store — modern ``hermes`` persists sessions here,
-    not to ``sessions/*.json``. Mines ALL sessions: it never reads or filters
-    ``sessions.source`` (that column records launch origin, not relevance; filtering
-    it would starve mining). Each message is ``{"role", "content", "tool_calls"}``
-    with ``tool_calls`` decoded to a list (``None`` if absent/malformed) — the same
-    shape the JSON path yields, so both the skill and tool consumers are unchanged.
-    Read-only; any SQLite error abstains (returns ``[]``) so a locked/corrupt db
-    falls back to the JSON path.
+    ``state.db`` is the canonical store; older installs wrote ``sessions/*.json``. Mines
+    ALL sessions: it never reads or filters ``sessions.source`` (that column records
+    launch origin, not relevance; filtering it would starve mining). Each message is
+    ``{"role", "content", "tool_calls"}`` with ``tool_calls`` decoded to a list (``None``
+    if absent, malformed or not a list), the same shape the JSON path yields. Rows whose
+    ``content`` is not text are skipped. Opened read-only. Dangling symlinks and
+    non-regular files count as ``unreadable``; only a missing path or parent is
+    ``absent``.
+
+    Returns:
+        ``(status, sessions, error)``. ``status`` is one of:
+
+        - ``absent``: no such path, or its parent is missing or not a directory.
+        - ``unreadable``: present, but not a regular file or any stat/open/SQLite error.
+        - ``empty``: every query succeeded but no session had a user/assistant turn.
+        - ``ok``: at least one session was read.
+
+        ``error`` is the exception behind ``unreadable`` (``None`` otherwise); a path that
+        exists but is not a regular file reports ``OSError("not a regular file")``.
     """
-    if not db_path.exists():
-        return []
+    # Classify the path before opening it: a FIFO would block sqlite3, and a dangling
+    # symlink is present-but-unusable, not absent.
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return []
+        db_path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", [], None
+    except OSError as exc:
+        return "unreadable", [], exc
+    try:
+        st = db_path.stat()
+    except OSError as exc:
+        return "unreadable", [], exc
+    if not stat.S_ISREG(st.st_mode):
+        return "unreadable", [], OSError("not a regular file")
+    try:
+        # as_uri() percent-encodes the path; an interpolated f-string would misparse "?" or "#".
+        conn = sqlite3.connect(
+            db_path.absolute().as_uri() + "?mode=ro",
+            uri=True,
+            timeout=_STATE_DB_BUSY_TIMEOUT_S,
+        )
+    except sqlite3.Error as exc:
+        return "unreadable", [], exc
     out: list[tuple[str, list[dict]]] = []
     try:
         conn.row_factory = sqlite3.Row
@@ -504,6 +547,8 @@ def _iter_hermes_sessions_from_db(db_path: Path) -> list[tuple[str, list[dict]]]
                 if role not in ("user", "assistant"):
                     continue
                 content = m["content"] or ""
+                if not isinstance(content, str):
+                    continue
                 if role == "user":
                     content = _strip_model_switch_note(content)
                 raw_tc = m["tool_calls"]
@@ -513,32 +558,65 @@ def _iter_hermes_sessions_from_db(db_path: Path) -> list[tuple[str, list[dict]]]
                         tool_calls = json.loads(raw_tc)
                     except (json.JSONDecodeError, ValueError, TypeError):
                         tool_calls = None
+                if not isinstance(tool_calls, list):
+                    tool_calls = None
                 msgs.append({"role": role, "content": content, "tool_calls": tool_calls})
             if msgs:
                 out.append((session_id, msgs))
-    except sqlite3.Error:
-        return []
+    except sqlite3.Error as exc:
+        return "unreadable", [], exc
     finally:
         conn.close()
-    return out
+    return ("ok" if out else "empty"), out, None
+
+
+def _is_busy_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _unusable_db_suffix(status: HermesDbStatus, exc: Optional[BaseException]) -> str:
+    """The cause and remedy appended to the unusable-``state.db`` warning."""
+    suffix = f": {type(exc).__name__}: {exc}" if exc is not None else ""
+    if status == "empty":
+        suffix += " (move state.db aside to mine legacy session files)"
+    elif exc is not None and _is_busy_error(exc):
+        suffix += " (the database is busy; retry when Hermes is idle)"
+    return suffix
 
 
 def iter_hermes_sessions():
     """Yield ``(session_id, messages)`` for each Hermes session.
 
-    Reads the canonical SQLite ``state.db`` first; if it yields no sessions
-    (absent, empty, or unreadable) falls back to the legacy
-    ``~/.hermes/sessions/*.json`` files (newest-first by mtime). The yielded
-    ``messages`` is a list of ``{"role", "content", "tool_calls"}`` dicts —
-    callers do their own pair / tool-call extraction. User turns have any
-    leading Hermes model-switch note removed on both paths.
+    Reads the canonical SQLite ``state.db``. Legacy ``~/.hermes/sessions/*.json`` files
+    (newest-first by mtime) are read only when ``state.db`` is absent. A present but
+    unreadable or empty ``state.db`` yields nothing and logs one warning per call, naming
+    the cause, since stale legacy files would silently stand in for the real history.
+    The yielded ``messages`` is a list of ``{"role", "content", "tool_calls"}`` dicts;
+    callers do their own pair / tool-call extraction. User turns have any leading Hermes
+    model-switch note removed on both paths.
 
     Shared by ``HermesSessionImporter`` (skill-path) and
     ``evolution.tools.session_mining`` (tool-path).
     """
-    db_sessions = _iter_hermes_sessions_from_db(HermesSessionImporter.STATE_DB)
-    if db_sessions:
+    status, db_sessions, exc = _read_hermes_state_db(HermesSessionImporter.STATE_DB)
+    if status == "ok":
         yield from db_sessions
+        return
+    if status != "absent":
+        logger.warning(
+            "Hermes state.db at %s is %s, so no Hermes sessions were mined; "
+            "legacy session files in %s were not read%s",
+            HermesSessionImporter.STATE_DB,
+            status,
+            HermesSessionImporter.SESSION_DIR,
+            _unusable_db_suffix(status, exc),
+        )
         return
 
     if not HermesSessionImporter.SESSION_DIR.exists():
@@ -826,6 +904,12 @@ def build_dataset_from_external(
         console.print(f"\n[bold]Importing from {label}...[/bold]")
         msgs = importer_cls.extract_messages()
         console.print(f"  Found {len(msgs)} messages")
+        if source == "hermes" and not msgs:
+            console.print(
+                f"  [yellow]No Hermes messages were mined from "
+                f"{escape(str(HermesSessionImporter.STATE_DB))}; "
+                f"if it is unusable, the warning above names the cause.[/yellow]"
+            )
         all_messages.extend(msgs)
 
     if not all_messages:

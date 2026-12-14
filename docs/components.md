@@ -111,12 +111,12 @@ Reference of the major modules in `evolution/`. Each entry: what it owns, the pu
 **Public surface:**
 - `ClaudeCodeImporter.extract_messages(limit)` — reads `~/.claude/history.jsonl` (user inputs only).
 - `CopilotImporter.extract_messages(limit)` — reads `~/.copilot/session-state/*/events.jsonl` (user + assistant pairs).
-- `HermesSessionImporter.extract_messages(limit)` — reads `~/.hermes/sessions/*.json` (OpenAI-format messages).
+- `HermesSessionImporter.extract_messages(limit)` — reads `~/.hermes/state.db`, the canonical store. Legacy `~/.hermes/sessions/*.json` is read only when `state.db` is absent; a present but unreadable (locked, corrupt, unexpected schema, permission-denied, not a regular file) or empty `state.db` yields no sessions and one logged warning naming the path and the cause. A locked database waits up to 5 s before it counts as unreadable.
 - `RelevanceFilter(model, seed).filter_and_score(messages, skill_name, skill_text, max_examples)` — collapses repeated prompts (`dedupe_mined_messages`), then a cheap heuristic ranking, then LLM relevance scoring.
 - `dedupe_mined_messages(messages) -> (survivors, n_dropped)` — one message per `prompt_dedup_key`, preferring a copy with a non-blank assistant response, at the prompt's first position.
 - `build_dataset_from_external(skill_name, skill_text, sources, output_path, model, max_examples, seed)` — orchestration entry point used by both the standalone CLI (`python -m evolution.core.external_importers`) and `evolve_skill.py`.
 
-**Secret detection** (`SECRET_PATTERNS` regex) runs on every imported message. Anchored to known key formats (Anthropic, OpenRouter, OpenAI, GitHub, Slack, Notion, AWS, PEM private keys, common env-var names, common assignment patterns) to minimize false positives on prose. Matched messages are dropped silently.
+**Secret detection** (`SECRET_PATTERNS` regex) runs on every imported message. It is anchored to known key formats to minimize false positives on prose: Anthropic, OpenRouter, OpenAI, GitHub, Slack, Notion and AWS keys, `Authorization`/`Proxy-Authorization` headers, Bearer tokens, PEM private keys, common env-var names and common assignment patterns; `SECRET_PATTERNS` is the authoritative list. Most token prefixes need a left boundary; AWS key IDs and 20+-char Bearer tokens match anywhere. Matched messages are dropped silently.
 
 **JSON parse hardening** (`_parse_scoring_json`): tries direct `json.loads`, falls back to balanced-brace extraction (not regex — `r'\{[^}]+\}'` breaks on nested braces).
 

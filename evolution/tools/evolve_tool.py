@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import click
 import dspy
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -44,6 +45,7 @@ from evolution.core.hermes_provider import (
     resolved_lms_dump,
 )
 from evolution.core.credentials import redact_new_credentials
+from evolution.core.external_importers import HermesSessionImporter
 from evolution.core.constraints import (
     ConstraintResult,
     ConstraintValidator,
@@ -588,7 +590,7 @@ def evolve(
                 )
                 console.print(
                     "  [dim]Claude Code and Copilot logs don't carry tool-call data — only Hermes "
-                    "session JSON is mined.[/dim]"
+                    "session history (state.db) is mined.[/dim]"
                 )
                 if dry_run:
                     # Importer is free (no LM calls); judge is the LM-spending stage.
@@ -631,10 +633,17 @@ def evolve(
                         f"not in this manifest.[/yellow]"
                     )
                 if not dataset.all_examples:
+                    breakdown = ", ".join(f"{k}={v}" for k, v in sessiondb_drops.items() if v)
+                    if breakdown:
+                        cause = f"Drop breakdown: {breakdown}."
+                    else:
+                        cause = (
+                            "No Hermes sessions were mined from "
+                            f"{escape(str(HermesSessionImporter.STATE_DB))}."
+                        )
                     console.print(
-                        "[red]✗ Session mining produced 0 usable examples. "
-                        "Drop breakdown: " + ", ".join(f"{k}={v}" for k, v in sessiondb_drops.items() if v) +
-                        ". Try --eval-source synthetic.[/red]"
+                        f"[red]✗ Session mining produced 0 usable examples. {cause} "
+                        "Try --eval-source synthetic.[/red]"
                     )
                     sys.exit(1)
             else:
@@ -1752,7 +1761,8 @@ def evolve(
     help=(
         "Where the eval dataset comes from. 'synthetic' (default) generates "
         "tasks via the three-bucket synthetic generator. 'sessiondb' mines "
-        "real Hermes session logs (~/.hermes/sessions/) for "
+        "real Hermes session history from ~/.hermes/state.db (legacy "
+        "~/.hermes/sessions/*.json only when state.db is absent) for "
         "(task, invoked_tool) pairs and re-judges each pair against the "
         "current manifest. Claude Code and Copilot logs don't carry tool-call "
         "data and aren't mined."
