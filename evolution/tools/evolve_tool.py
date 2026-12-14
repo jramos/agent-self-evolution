@@ -776,6 +776,7 @@ def evolve(
                     closed_loop_cache=closed_loop_cache,
                     baseline_artifact_text=baseline_description,
                     suite_path=closed_loop_suite_path,
+                    on_unscored="score_zero",
                 )
                 if sat_report.band != "healthy":
                     render_saturation_panel(sat_report, console=console)

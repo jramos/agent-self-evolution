@@ -18,7 +18,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from evolution.core.holdout_eval import score_holdout
+from evolution.core.holdout_eval import OnUnscored, score_holdout
 
 SaturationBand: TypeAlias = Literal[
     "healthy", "no_headroom", "weak_signal", "uniform_failure"
@@ -121,9 +121,13 @@ def _score_baseline_on_holdout(
     holdout_examples: list,
     metric,
     lm,
+    on_unscored: OnUnscored,
 ) -> tuple[float, list[float]]:
     """Score `baseline_module` on the holdout; returns (mean, per_example) for the bootstrap."""
-    return score_holdout(baseline_module, holdout_examples, metric, lm, on_unscored="score_zero")
+    return score_holdout(
+        baseline_module, holdout_examples, metric, lm,
+        on_unscored=on_unscored, label="preflight baseline",
+    )
 
 
 def saturation_preflight(
@@ -137,6 +141,7 @@ def saturation_preflight(
     thresholds: Optional[dict[str, float]] = None,
     suite_path: Optional[Path] = None,
     floor_text: Optional[str] = None,
+    on_unscored: OnUnscored = "raise",
 ) -> SaturationReport:
     """Score baseline on holdout (and closed-loop suite if cache provided),
     classify into a band, return a report.
@@ -145,6 +150,9 @@ def saturation_preflight(
     fire via ``force_run``, cache mutation, possibly a subprocess. The
     "purity" we care about is at a higher layer: this function doesn't
     render panels, prompt for confirmation, or exit. Call sites own those.
+
+    Raises HoldoutIncomplete when a holdout row could not be scored and
+    on_unscored is 'raise'.
     """
     if not holdout_examples:
         raise ValueError("holdout_examples is empty; nothing to score")
@@ -155,6 +163,7 @@ def saturation_preflight(
         holdout_examples=holdout_examples,
         metric=metric,
         lm=lm,
+        on_unscored=on_unscored,
     )
 
     closed_loop_mean: Optional[float] = None

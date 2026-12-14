@@ -6,18 +6,22 @@ still covered by tests/skills/test_evolve_skill_validation_flow.py.
 """
 
 import json
+import logging
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 
 from evolution.core.constraints import ConstraintResult
+from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.quality_gate import (
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
     resolve_floor_fallback,
     resolve_proposer_mode,
     write_gate_decision,
+    write_holdout_incomplete_abort,
 )
 
 
@@ -147,6 +151,78 @@ class TestWriteGateDecision:
         loaded = json.loads((tmp_path / "gate_decision.json").read_text())
         for key, value in payload.items():
             assert loaded[key] == value
+
+
+class TestWriteHoldoutIncompleteAbort:
+    @staticmethod
+    def _write(tmp_path: Path, exc: HoldoutIncomplete) -> Path:
+        ledger = MagicMock()
+        ledger.summary.return_value = {"total_usd": 0.25}
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            return write_holdout_incomplete_abort(
+                exc,
+                arm="evolved",
+                output_dir=tmp_path,
+                run_inputs={"seed": 42},
+                extra_fields={"knee_point": {"applied": False}},
+            )
+
+    def test_payload(self, tmp_path: Path, capsys):
+        exc = HoldoutIncomplete(
+            n_total=10,
+            failed_indices=[0, 7],
+            exception_types={"AdapterParseError": 1, "RuntimeError": 1},
+        )
+
+        path = self._write(tmp_path, exc)
+
+        expected = {
+            "schema_version": "5",
+            "decision": "aborted",
+            "reason": "holdout_incomplete",
+            "decision_signal": "synthetic",
+            "holdout_failure": {
+                "arm": "evolved",
+                "n_failed": 2,
+                "n_total": 10,
+                "failed_indices": [0, 7],
+                "exception_types": {"AdapterParseError": 1, "RuntimeError": 1},
+            },
+            "run_inputs": {"seed": 42},
+            "cost_summary": {"total_usd": 0.25},
+            "knee_point": {"applied": False},
+        }
+        loaded = json.loads(path.read_text())
+        assert path == tmp_path / "gate_decision.json"
+        assert loaded == expected
+        assert list(loaded) == list(expected)
+        assert list(loaded["holdout_failure"]) == list(expected["holdout_failure"])
+        out = capsys.readouterr().out
+        assert "Aborting without a verdict (evolved arm)" in out
+        assert "Per-row errors are in run.log; fix the cause and re-run." in out
+
+    def test_logs_the_abort(self, tmp_path: Path, caplog):
+        exc = HoldoutIncomplete(n_total=3, failed_indices=[1], exception_types={"RuntimeError": 1})
+
+        with caplog.at_level(logging.ERROR, logger="evolution.core.quality_gate"):
+            self._write(tmp_path, exc)
+
+        assert [r.getMessage() for r in caplog.records] == [
+            "Run aborted: holdout_incomplete (evolved arm): "
+            "1 of 3 holdout rows could not be scored: RuntimeError=1",
+        ]
+
+    def test_arm_cannot_be_overridden_by_the_record(self, tmp_path: Path):
+        class WithArm(HoldoutIncomplete):
+            def as_record(self):
+                return {"arm": "baseline", **super().as_record()}
+
+        exc = WithArm(n_total=3, failed_indices=[1], exception_types={"RuntimeError": 1})
+
+        failure = json.loads(self._write(tmp_path, exc).read_text())["holdout_failure"]
+
+        assert failure["arm"] == "evolved"
+        assert list(failure)[0] == "arm"
 
 
 class TestBackCompatAliases:

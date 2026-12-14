@@ -3,6 +3,7 @@ import logging
 import math
 import threading
 from types import SimpleNamespace
+from typing import Callable
 
 import dspy
 import pytest
@@ -60,6 +61,34 @@ class LastRowFirst(Echo):
         finally:
             if i == self.last:
                 self.last_done.set()
+
+
+def failing_scorer(
+    fails: Callable[[str], bool],
+    calls: list[str],
+    error: Callable[[], BaseException] = lambda: RuntimeError("judge outage"),
+):
+    """A stand-in for score_holdout whose row 0 raises `error()` for artifacts `fails` selects.
+
+    Records each scored artifact's text in `calls`, then runs the real
+    score_holdout so the on_unscored contract is the production one.
+    """
+
+    def fake(module, examples, metric, lm, *, on_unscored, num_threads=4, label=None):
+        text = getattr(module, "skill_text", None) or module.description_text
+        calls.append(text)
+
+        def scripted(example, prediction) -> float:
+            if example is examples[0] and fails(text):
+                raise error()
+            return 0.5
+
+        return score_holdout(
+            lambda **_: dspy.Prediction(), examples, scripted, None,
+            on_unscored=on_unscored, num_threads=num_threads, label=label,
+        )
+
+    return fake
 
 
 class TestMatchesEvaluate:
