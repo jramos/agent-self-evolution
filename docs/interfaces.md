@@ -380,7 +380,7 @@ Per-run directory: `output/<skill_name>/<YYYYMMDD_HHMMSS>/`. Contents vary by ou
   - reflection LM (`evolve_skill.py:_default_gepa_runner`): `request_timeout=300, num_retries=2` (lower retries to fast-fail and trigger MIPROv2 fallback)
 - **`dspy.GEPA(metric, auto, reflection_lm, seed, track_stats=True, instruction_proposer=...)`** — `track_stats=True` is required for knee-point selection; `instruction_proposer=BudgetAwareProposer(...)` is required for the char budget.
 - **`dspy.MIPROv2(metric, auto="light", init_temperature=0.5, seed)`** — fallback only. Requires the `[miprov2]` extra (lazy `optuna` import).
-- **`dspy.Evaluate(devset, metric, num_threads=4, provide_traceback=True, max_errors=...)`** — used for holdout evaluation. Returns `EvaluationResult(score=mean*100, results=[(ex, pred, score), ...])`.
+- **`dspy.utils.parallelizer.ParallelExecutor(num_threads=4, disable_progress_bar=True)`** — used for holdout evaluation through `evolution/core/holdout_eval.py::score_holdout`, which returns `(mean, per_example)` and raises `HoldoutIncomplete` (or scores 0.0 under `on_unscored="score_zero"`) for a row whose forward pass or metric raised. `dspy.Evaluate` is still what GEPA uses internally for its own minibatch and valset scoring.
 
 ## litellm integration points
 

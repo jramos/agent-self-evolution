@@ -102,6 +102,7 @@ The `evolution/<tier>/` directories form **a clean layering**: `evolution/core/`
 | Behavioral `dspy.Example` builder for closed-loop trainset | `evolution/core/behavioral_example.py` |
 | Closed-loop verdict cache + deterministic feedback rendering | `evolution/core/closed_loop_feedback.py` |
 | Saturation pre-flight (band classifier + Rich panel + interactive confirm) | `evolution/core/saturation_check.py` |
+| Fail-closed holdout scorer (unscored rows → `HoldoutIncomplete`) | `evolution/core/holdout_eval.py` |
 | Deploy gate (static + growth-quality) | `evolution/core/constraints.py` |
 | Preset table + gate-decision persistence (shared by skill/tool) | `evolution/core/quality_gate.py` |
 | Paired-bootstrap CI | `evolution/core/stats.py` |
@@ -179,7 +180,7 @@ Inferred from the existing source — follow these unless you have a specific re
 
 ### What not to test
 - Don't write tests that mock `dspy.GEPA.compile` end-to-end. Test the helpers around it (`_build_optimizer_and_compile` fallback chain, knee-point on a fake `detailed_results`).
-- Don't test by hitting real LMs. Use `MagicMock`/`SimpleNamespace` for `dspy.Predict`, `dspy.Evaluate`, etc. (see `test_evolve_skill_validation_flow.py:TestHoldoutEvaluate` for the pattern).
+- Don't test by hitting real LMs. Use `MagicMock`/`SimpleNamespace` for `dspy.Predict` etc. (see `test_evolve_skill_validation_flow.py:TestHoldoutEvaluate` for the pattern). Holdout scoring goes through `score_holdout`; drive it with a plain callable module and metric as `tests/core/test_holdout_eval.py` does.
 - Don't add per-PR "changelog test" cases. The schema test locks the keys; that's the contract.
 
 ### Test naming
@@ -234,7 +235,7 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 | `evolved_skill.md` | deploy only | New SKILL.md ready to ship |
 | `baseline_skill.md` | deploy only | Original (for diffing) |
 | `metrics.json` | deploy only | Top-level run summary |
-| `evolved_FAILED.md` | reject only | The proposed body that failed (for inspection) |
+| `evolved_FAILED.md` | reject, or `holdout_incomplete` abort after GEPA | The proposed body that failed (for inspection) |
 
 `output/<skill>/gepa_failure.log` is written *only* when GEPA exceptions trigger MIPROv2 fallback. Path is per-skill, not per-timestamp.
 
@@ -252,6 +253,7 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 - **`val_ratio + holdout_ratio + train_ratio = 1.40`** — looks like a bug; isn't. `split_examples()` normalizes the three ratios so they sum to 1; the synthetic, sessiondb, and golden paths all go through the same helper.
 - **`split_examples` assigns whole groups, not rows** — rows sharing an `EvalExample.split_group` (the session miners key it by conversation) always land in one split, so sessiondb sizes only approximate the ratios. Ungrouped rows are their own groups and split exactly as a plain row shuffle; an oracle test in `tests/core/test_dataset_builder.py` pins that equivalence, so don't "simplify" the group walk without it.
 - **Mined examples are deduplicated by prompt before the split** — `split_group` is per session, so the miners keep one copy per `prompt_dedup_key` (stored 2000-char prefix, whitespace collapsed, casefolded); otherwise a prompt typed in two sessions straddles train and holdout. The tool miner reads every session before applying its candidate cap, and drops a prompt mined with two different manifest tools. `dataset.cross_split_duplicate_prompts` in `gate_decision.json` audits any dataset, including ones loaded from disk.
+- **Holdout scoring drives `ParallelExecutor`, not `dspy.Evaluate`** — `evolution/core/holdout_eval.py::score_holdout` needs to know which row failed, which `Evaluate` hides by folding a raised row into 0.0. A row that raised (or returned a non-finite metric value) is *unscored*, not 0.0: skill and tool runs abort without a verdict with `reason: "holdout_incomplete"` (exit 0; `gate_decision.json`, plus `evolved_FAILED.*` when a candidate exists), and band re-evaluation records `holdout_failure` on that candidate's entry. The prompt-section pre-flight passes `on_unscored="score_zero"` and keeps scoring such rows 0.0.
 - **`max_tokens=16000` on dataset gen LM** — load-bearing. At `eval_dataset_size>=60` the JSON output truncates mid-string with anything lower; the current default `eval_dataset_size=150` makes this even more critical. Locked by `TestSyntheticGeneratorLMConfig`.
 - **`eval_dataset_size=150` is the current default**, sized for a ~53-example holdout that's tight enough on the bootstrap CI to detect ±2% effects. Per-skill calibration runs at smaller N are no longer authoritative.
 - **Reflection LM `request_timeout=300, num_retries=2`** (vs `=5` for judge) — deliberate fast-fail. A reflection-LM `TimeoutError` triggers MIPROv2 fallback rather than burning more time on a stuck call.

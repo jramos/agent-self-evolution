@@ -688,7 +688,7 @@ class TestPreflightValidityAndValset:
 
     @staticmethod
     def _swallowing_preflight(seen):
-        """Like dspy.Evaluate: an ordinary exception scores the example 0.0."""
+        """Like score_holdout's score_zero policy: an ordinary exception scores the example 0.0."""
         def fake(*, holdout_examples, metric, **kwargs):
             per = []
             for ex in holdout_examples:

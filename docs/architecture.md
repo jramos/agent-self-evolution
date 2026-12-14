@@ -23,7 +23,7 @@ flowchart LR
     F --> G[Static<br/>constraints]
     G --> H{pass?}
     H -- no --> I[Write evolved_FAILED.md<br/>+ gate_decision.json]
-    H -- yes --> J[Synthetic holdout<br/>dspy.Evaluate × 1 evolved<br/>baseline reused from SAT]
+    H -- yes --> J[Synthetic holdout<br/>score_holdout × 1 evolved<br/>baseline reused from SAT<br/>unscored row → holdout_incomplete abort]
     H -- yes --> CL[Closed-loop behavioral suite<br/>validator agent on JSONL tasks]
     J --> K[Paired bootstrap<br/>per-example deltas]
     K --> L[Dual-signal deploy gate<br/>synth + CL; decision_signal field<br/>CL-primary on synth-tie]
@@ -92,7 +92,7 @@ graph TB
     end
 
     subgraph external[External]
-        dspy[dspy.GEPA / dspy.MIPROv2 / dspy.LM / dspy.Evaluate]
+        dspy[dspy.GEPA / dspy.MIPROv2 / dspy.LM / dspy ParallelExecutor]
         litellm[litellm.failure_callback]
         hermes[hermes -z subprocess]
         claude[claude -p subprocess]
@@ -249,7 +249,7 @@ sequenceDiagram
     participant Refl as Reflection LM
     participant Knee as select_knee_point
     participant Val as ConstraintValidator
-    participant Eval as dspy.Evaluate
+    participant Eval as score_holdout
     participant Boot as paired_bootstrap
     participant CLV as ClosedLoopValidator
 
@@ -270,9 +270,9 @@ sequenceDiagram
     Knee-->>CLI: CandidatePick
     CLI->>Val: validate_candidate_static(reassembled_evolved, baseline)
     Val-->>CLI: [results]
-    CLI->>Eval: evaluate(baseline, holdout)
+    CLI->>Eval: score_holdout(baseline, holdout)
     Eval-->>CLI: avg_baseline, baseline_per_example
-    CLI->>Eval: evaluate(evolved, holdout)
+    CLI->>Eval: score_holdout(evolved, holdout)
     Eval-->>CLI: avg_evolved, evolved_per_example
     CLI->>Boot: paired_bootstrap(baseline_per_ex, evolved_per_ex)
     Boot-->>CLI: {mean, lower_bound, upper_bound, ...}

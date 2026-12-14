@@ -22,7 +22,7 @@ The optimization engine. DSPy 3.2.0 is the floor; in practice the lock pins it a
 | `dspy.context(lm=...)` | Per-block LM override (used in dataset gen, judge, relevance scoring). |
 | `dspy.GEPA` | The reflective optimizer. `track_stats=True` for `detailed_results`; `instruction_proposer=` for `BudgetAwareProposer`. |
 | `dspy.MIPROv2` | Fallback optimizer (lazy `optuna` import). |
-| `dspy.Evaluate` | Holdout scoring with `num_threads=4`. |
+| `dspy.utils.parallelizer.ParallelExecutor` | Holdout scoring (`evolution/core/holdout_eval.py`), `num_threads=4`. **Internal API.** |
 | `dspy.utils.callback.BaseCallback` | Subclassed by `LMTimingCallback`. **Internal-ish API.** |
 
 **Why pinned to `<3.3`:** `BaseCallback` lives at `dspy.utils.callback.BaseCallback` and is not in `dspy.__all__`. A 3.3 minor bump could move or rename it. Same for the `DspyAdapter` / `propose_new_texts` interaction in `gepa/api.py:317-321` that forces our use of `instruction_proposer` instead of `reflection_prompt_template`. The larger risk is a silent behavior change the mocked suite doesn't catch; see [Updating dspy and gepa](#updating-dspy-and-gepa).
@@ -60,6 +60,7 @@ gepa moves with dspy. dspy 3.3.1 through 3.4.1 pin `gepa[dspy]==0.1.4`, and 3.5.
 3. Replace the gepa git pin with the PyPI release dspy requires and delete the `[tool.uv]` override, in the same commit.
 4. Move the Dependabot `ignore` floor with the pin; `tests/test_repo_config.py` fails if they disagree.
 5. Run a live smoke with `--max-cost-usd` set and confirm the spend is metered.
+6. Confirm `ParallelExecutor` still lives at `dspy.utils.parallelizer`, returns index-ordered results, keeps the first stored result on a straggler resubmission and propagates `thread_local_overrides`; `tests/core/test_holdout_eval.py` pins all four.
 
 ### `litellm>=1.82.0,<2.0`
 
@@ -219,6 +220,6 @@ Worth noting because they often appear in similar projects:
 - **No Pydantic.** Pure stdlib `dataclasses` + `typing.Protocol`. DSPy uses Pydantic internally but no Pydantic models are exposed by this codebase.
 - **No FastAPI / Flask / web framework.** CLI-only.
 - **No database.** All state is files (`output/`, `datasets/`, `~/.claude/history.jsonl`, etc.).
-- **No async runtime.** `dspy.Evaluate(num_threads=4)` uses threads, not asyncio. `pytest-asyncio` is declared but unused.
+- **No async runtime.** `ParallelExecutor(num_threads=4)` uses threads, not asyncio. `pytest-asyncio` is declared but unused.
 - **No Docker / container scaffolding.** Plain `uv sync` workflow.
 - **No CI config in repo.** Tests are run locally via `pytest`.
