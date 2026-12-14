@@ -40,6 +40,7 @@ from rich.progress import Progress
 
 from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import (
+    VALID_DIFFICULTIES,
     EvalDataset,
     EvalExample,
     _iter_top_level,
@@ -87,8 +88,6 @@ SECRET_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
-
-VALID_DIFFICULTIES = {"easy", "medium", "hard"}
 
 MIN_DATASET_SIZE = 3  # Minimum examples needed to produce a meaningful split
 

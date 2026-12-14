@@ -61,6 +61,7 @@ from evolution.core.quality_gate import (
     resolve_floor_fallback,
     resolve_proposer_mode,
     run_benchmark_hook,
+    write_artifact,
     write_cost_ceiling_abort,
     write_gate_decision,
     write_holdout_incomplete_abort,
@@ -79,6 +80,7 @@ from evolution.core.skill_sources import discover_skill_sources
 from evolution.core.dataset_builder import (
     GROUPED_HOLDOUT_HINT,
     EvalDataset,
+    GoldenCaseError,
     GoldenDatasetLoader,
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
@@ -320,6 +322,16 @@ def _evaluate_band_on_holdout(
             "unscored rows; see band_holdout.json[/yellow]"
         )
     return path
+
+
+def _baseline_warning(constraints: list[ConstraintResult]) -> str:
+    text = "Baseline skill has constraint violations — proceeding anyway"
+    if any(c.constraint_name == "size_limit" and not c.passed for c in constraints):
+        text += (
+            " (baseline exceeds max_skill_size; a candidate may shrink it "
+            "but not grow past its current size)"
+        )
+    return text
 
 
 def _resolve_budget(iterations: int, budget: Optional[str]) -> str:
@@ -984,7 +996,12 @@ def evolve(
             console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {eval_source})")
 
             if eval_source == "golden" and dataset_path:
-                dataset = GoldenDatasetLoader.load(Path(dataset_path), seed=config.seed)
+                try:
+                    dataset = GoldenDatasetLoader.load(Path(dataset_path), seed=config.seed)
+                except GoldenCaseError as exc:
+                    logger.error("Golden dataset rejected: %s", exc)
+                    console.print(f"[red]✗ {escape(str(exc))}[/red]")
+                    sys.exit(1)
                 console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
             elif eval_source == "sessiondb":
                 save_path = Path(dataset_path) if dataset_path else Path("datasets") / "skills" / skill_name
@@ -1075,7 +1092,7 @@ def evolve(
                     all_pass = False
 
             if not all_pass:
-                console.print("[yellow]⚠ Baseline skill has constraint violations — proceeding anyway[/yellow]")
+                console.print(f"[yellow]⚠ {_baseline_warning(baseline_constraints)}[/yellow]")
 
             gepa_budget = _resolve_budget(iterations, budget)
             # Resolve up-front so the banner reflects the model the run will
@@ -1923,8 +1940,8 @@ def evolve(
             if growth_pass and benchmark_cmd is not None:
                 evolved_path = output_dir / "evolved_skill.md"
                 baseline_path = output_dir / "baseline_skill.md"
-                evolved_path.write_text(deployed_full)  # the artifact being shipped
-                baseline_path.write_text(skill["raw"])
+                write_artifact(evolved_path, deployed_full)  # the artifact being shipped
+                write_artifact(baseline_path, skill["raw"])
                 benchmark_block = run_benchmark_hook(
                     benchmark_cmd,
                     timeout_seconds=benchmark_timeout_seconds,
@@ -2071,8 +2088,8 @@ def evolve(
             # reporting (needs them on disk for the user).
             if growth_pass:
                 evolved_skill_path = output_dir / "evolved_skill.md"
-                evolved_skill_path.write_text(deployed_full)
-                (output_dir / "baseline_skill.md").write_text(skill["raw"])
+                evolved_sha256 = write_artifact(evolved_skill_path, deployed_full)
+                baseline_sha256 = write_artifact(output_dir / "baseline_skill.md", skill["raw"])
 
             # Run PR automation BEFORE writing gate_decision.json so the PR
             # outcome lands in the same single-write block — calibration
@@ -2239,6 +2256,8 @@ def evolve(
                 "holdout_examples": len(dataset.holdout),
                 "elapsed_seconds": elapsed,
                 "constraints_passed": all_pass,
+                "baseline_sha256": baseline_sha256,
+                "evolved_sha256": evolved_sha256,
                 "cost": COST_LEDGER.summary(),
             }
             (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))

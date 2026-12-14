@@ -8,8 +8,10 @@ ImportError install-hint chaining) can be unit-tested without an LM.
 import dspy
 import pytest
 
+from evolution.core.constraints import ConstraintResult
 from evolution.skills.budget_aware_proposer import BudgetAwareProposer
 from evolution.skills.evolve_skill import (
+    _baseline_warning,
     _build_optimizer_and_compile,
     _default_gepa_runner,
     _default_mipro_runner,
@@ -254,3 +256,13 @@ class TestBuildOptimizerAndCompile:
 
         assert isinstance(result, _FakeOptimized)
         assert prediction_metric_calls, "metric should have been invoked"
+
+
+class TestBaselineWarning:
+    def test_baseline_warning_names_the_shrink_only_rule_for_a_size_violation(self):
+        text = _baseline_warning([ConstraintResult(False, "size_limit", "Size exceeded: 16031/15000 chars (1031 over)")])
+        assert "shrink" in text and "max_skill_size" in text
+
+    def test_baseline_warning_is_generic_for_other_violations(self):
+        text = _baseline_warning([ConstraintResult(False, "non_empty", "empty")])
+        assert text == "Baseline skill has constraint violations — proceeding anyway"

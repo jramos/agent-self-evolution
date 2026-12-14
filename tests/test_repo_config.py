@@ -61,3 +61,27 @@ class TestCiIsolatesHome:
         (step,) = [s for s in wf["jobs"]["test"]["steps"] if s.get("name") == "Run pytest"]
         assert 'mkdir -p "$RUNNER_TEMP/home"' in step["run"]
         assert 'env HOME="$RUNNER_TEMP/home" pytest tests/ -q' in step["run"]
+
+
+class TestCiCheckout:
+    def _steps(self, action):
+        wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text())
+        return [
+            s
+            for job in wf["jobs"].values()
+            for s in job["steps"]
+            if str(s.get("uses", "")).startswith(action + "@")
+        ]
+
+    def test_every_checkout_step_drops_persisted_credentials(self):
+        steps = self._steps("actions/checkout")
+        assert len(steps) == 2
+        assert all(s.get("with", {}).get("persist-credentials") is False for s in steps)
+
+    def test_setup_uv_keeps_its_cache_options(self):
+        steps = self._steps("astral-sh/setup-uv")
+        assert len(steps) == 2
+        assert all(
+            s["with"] == {"enable-cache": True, "cache-dependency-glob": "uv.lock"}
+            for s in steps
+        )

@@ -13,6 +13,7 @@ from evolution.core.dataset_builder import (
     prompt_dedup_key,
     EvalDataset,
     EvalExample,
+    GoldenCaseError,
     GoldenDatasetLoader,
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
@@ -788,3 +789,167 @@ class TestGenerateRowPolicy:
     def test_wrapped_reply_is_parsed(self):
         ds = self._generate(json.dumps({"test_cases": [{"task_input": "t", "expected_behavior": "b"}]}))
         assert [e.task_input for e in ds.all_examples] == ["t"]
+
+
+def _golden(tmp_path, text):
+    path = tmp_path / "golden.jsonl"
+    path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    return path
+
+
+def _assert_golden_error(path, line, *needles):
+    with pytest.raises(GoldenCaseError) as e:
+        GoldenDatasetLoader.load(path)
+    assert str(e.value).startswith(f"{path}:{line}:")
+    for needle in needles:
+        assert needle in str(e.value)
+    return e.value
+
+
+class TestGoldenRowValidation:
+    def test_structured_aliases_load(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":"a","group":"g1"}\n')
+        ds = GoldenDatasetLoader.load(path)
+        [ex] = ds.all_examples
+        assert (ex.task_input, ex.expected_behavior, ex.split_group) == ("q", "a", "g1")
+
+    def test_expected_list_is_joined_with_newlines(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":["a","b"]}\n')
+        [ex] = GoldenDatasetLoader.load(path).all_examples
+        assert ex.expected_behavior == "a\nb"
+
+    def test_native_keys_win_over_aliases(self, tmp_path):
+        row = {
+            "task_input": "nq", "input": "q",
+            "expected_behavior": "na", "expected": "a",
+            "split_group": "ng", "group": "g",
+        }
+        path = _golden(tmp_path, json.dumps(row) + "\n")
+        [ex] = GoldenDatasetLoader.load(path).all_examples
+        assert (ex.task_input, ex.expected_behavior, ex.split_group) == ("nq", "na", "ng")
+
+    def test_expected_list_with_a_non_string_raises_with_file_and_line(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":[1]}\n')
+        _assert_golden_error(path, 1, "'expected'")
+
+    def test_blank_input_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"  ","expected":"x"}\n')
+        _assert_golden_error(path, 1, "'input'")
+
+    def test_blank_task_input_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"task_input":"","expected_behavior":"x"}\n')
+        _assert_golden_error(path, 1, "'task_input'")
+
+    def test_blank_expected_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":""}\n')
+        _assert_golden_error(path, 1, "'expected'")
+
+    def test_blank_expected_behavior_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"task_input":"q","expected_behavior":" "}\n')
+        _assert_golden_error(path, 1, "'expected_behavior'")
+
+    def test_empty_expected_list_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":[]}\n')
+        _assert_golden_error(path, 1, "'expected'")
+
+    def test_missing_input_names_both_keys(self, tmp_path):
+        path = _golden(tmp_path, '{"expected":"x"}\n')
+        _assert_golden_error(path, 1, "missing 'task_input' (or 'input')")
+
+    def test_missing_expected_names_both_keys(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q"}\n')
+        _assert_golden_error(path, 1, "missing 'expected_behavior' (or 'expected')")
+
+    def test_error_past_line_one_carries_path_and_line(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":"a"}\n\n{"input":"q"}\n')
+        err = _assert_golden_error(path, 3, "'expected'")
+        assert err.line == 3
+        assert err.path == path
+
+    @pytest.mark.parametrize("expected", ['["a",1]', '["a",null]'])
+    def test_mixed_expected_list_raises(self, tmp_path, expected):
+        path = _golden(tmp_path, '{"input":"q","expected":%s}\n' % expected)
+        _assert_golden_error(path, 1, "'expected'")
+
+    def test_list_is_not_accepted_for_native_expected_behavior(self, tmp_path):
+        path = _golden(tmp_path, '{"task_input":"q","expected_behavior":["a"]}\n')
+        _assert_golden_error(path, 1, "'expected_behavior' must be a non-blank string")
+
+    def test_optional_fields_round_trip(self, tmp_path):
+        row = {"input": "q", "expected": "a", "difficulty": "easy", "category": "c", "source": "golden"}
+        path = _golden(tmp_path, json.dumps(row) + "\n")
+        [ex] = GoldenDatasetLoader.load(path).all_examples
+        assert (ex.difficulty, ex.category, ex.source) == ("easy", "c", "golden")
+
+    def test_native_only_row_loads(self, tmp_path):
+        path = _golden(tmp_path, '{"task_input":"q","expected_behavior":"a"}\n')
+        [ex] = GoldenDatasetLoader.load(path).all_examples
+        assert (ex.task_input, ex.expected_behavior) == ("q", "a")
+
+    @pytest.mark.parametrize("key", ["category", "source", "split_group", "group"])
+    def test_non_string_optional_field_raises(self, tmp_path, key):
+        path = _golden(tmp_path, json.dumps({"input": "q", "expected": "a", key: 5}) + "\n")
+        _assert_golden_error(path, 1, f"'{key}' must be a string")
+
+    def test_null_split_group_falls_back_to_group(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":"a","split_group":null,"group":"g"}\n')
+        [ex] = GoldenDatasetLoader.load(path).all_examples
+        assert ex.split_group == "g"
+
+    def test_null_split_group_without_group_is_ungrouped(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":"a","split_group":null}\n')
+        [ex] = GoldenDatasetLoader.load(path).all_examples
+        assert ex.split_group is None
+
+    def test_non_utf8_line_raises_with_file_and_line(self, tmp_path):
+        path = _golden(tmp_path, b'{"input":"q","expected":"a"}\n{"input":"caf\xe9","expected":"a"}\n')
+        _assert_golden_error(path, 2, "not valid UTF-8")
+
+    def test_non_ascii_utf8_row_loads_intact(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"café","expected":"naïve"}\n')
+        [ex] = GoldenDatasetLoader.load(path).all_examples
+        assert (ex.task_input, ex.expected_behavior) == ("café", "naïve")
+
+    def test_non_string_input_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"input":5,"expected":"x"}\n')
+        _assert_golden_error(path, 1, "'input'")
+
+    def test_unknown_difficulty_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":"x","difficulty":"extreme"}\n')
+        _assert_golden_error(path, 1, "'difficulty'")
+
+    def test_boolean_difficulty_raises(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":"x","difficulty":true}\n')
+        _assert_golden_error(path, 1, "'difficulty'")
+
+    def test_unhashable_difficulty_raises_golden_error(self, tmp_path):
+        path = _golden(tmp_path, '{"input":"q","expected":"x","difficulty":["easy"]}\n')
+        _assert_golden_error(path, 1, "'difficulty'")
+
+    def test_non_object_row_raises(self, tmp_path):
+        path = _golden(tmp_path, "[1,2]\n")
+        _assert_golden_error(path, 1, "object")
+
+    def test_invalid_json_reports_file_and_line_after_blank_lines(self, tmp_path):
+        path = _golden(tmp_path, "\n\n{bad\n")
+        _assert_golden_error(path, 3, "invalid JSON at column 2:")
+
+    def test_empty_file_loads_zero_examples_like_before(self, tmp_path):
+        path = _golden(tmp_path, "")
+        ds = GoldenDatasetLoader.load(path)
+        assert ds.all_examples == []
+
+    def test_loader_error_is_a_value_error(self):
+        assert issubclass(GoldenCaseError, ValueError)
+
+    def test_pre_split_directory_is_loaded_unchanged(self, tmp_path):
+        ds = EvalDataset(
+            train=[EvalExample("a", "b")],
+            val=[EvalExample("c", "d", difficulty="hard")],
+            holdout=[EvalExample("e", "f", category="x")],
+        )
+        ds.save(tmp_path)
+        loaded = GoldenDatasetLoader.load(tmp_path)
+        assert [e.to_dict() for e in loaded.train] == [e.to_dict() for e in ds.train]
+        assert [e.to_dict() for e in loaded.val] == [e.to_dict() for e in ds.val]
+        assert [e.to_dict() for e in loaded.holdout] == [e.to_dict() for e in ds.holdout]

@@ -330,6 +330,8 @@ python -m evolution.skills.evolve_skill \
 1. If `path/train.jsonl` exists, load each split file directly via `EvalDataset.load(path)`.
 2. Else, look for `path/golden.jsonl` (or `path` itself if it ends in `.jsonl`), shuffle + auto-split 50/25/25.
 
+Each row is validated as it loads: native keys or the `input` / `expected` / `group` aliases, non-blank `input` and `expected`, a non-empty list when `expected` is a list. A bad row stops the run with `GoldenCaseError` reading `<file>:<line>: <reason>`; see [data_models.md](data_models.md) for the full row format. The validation and aliases apply to the single-file path (step 2); pre-split files (step 1) are loaded as is.
+
 This path is also how the sessiondb-mined datasets are reused — once `datasets/skills/<skill>/` has split files, you can re-run with `--eval-source golden` to skip re-mining.
 
 ## Workflow 8: Test the framework

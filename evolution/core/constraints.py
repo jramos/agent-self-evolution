@@ -66,12 +66,16 @@ class ConstraintValidator:
         self,
         artifact_text: str,
         artifact_type: str,
+        *,
+        baseline: str | None = None,
     ) -> list[ConstraintResult]:
-        """Static checks that don't need a baseline or holdout signal:
-        size, non-empty, structural integrity. Runs first in the evolve
-        flow so broken artifacts short-circuit before judge-call spend.
+        """Static checks that don't need a holdout signal: size, non-empty,
+        structural integrity. Runs first in the evolve flow so broken
+        artifacts short-circuit before judge-call spend. ``baseline`` lets a
+        skill shrink an over-cap original without tripping the size limit; it
+        affects only ``skill`` artifacts (tool and parameter limits are fixed).
         """
-        results = [self._check_size(artifact_text, artifact_type)]
+        results = [self._check_size(artifact_text, artifact_type, baseline)]
         results.append(self._check_non_empty(artifact_text))
         if artifact_type == "skill":
             results.append(self._check_skill_structure(artifact_text))
@@ -87,7 +91,7 @@ class ConstraintValidator:
     ) -> list[ConstraintResult]:
         """``validate_static`` plus checks that compare an evolved candidate with
         its baseline: no newly introduced credential."""
-        return self.validate_static(candidate_text, artifact_type) + [
+        return self.validate_static(candidate_text, artifact_type, baseline=baseline) + [
             self._check_no_new_credentials(candidate_text, baseline)
         ]
 
@@ -136,10 +140,16 @@ class ConstraintValidator:
             self._check_absolute_chars(artifact_text, len(baseline_text)),
         ]
 
-    def _check_size(self, text: str, artifact_type: str) -> ConstraintResult:
+    def _check_size(
+        self, text: str, artifact_type: str, baseline: str | None = None
+    ) -> ConstraintResult:
         size = len(text)
+        raised = False
         if artifact_type == "skill":
             limit = self.config.max_skill_size
+            if baseline is not None and len(baseline) > limit:
+                limit = len(baseline)
+                raised = True
         elif artifact_type == "tool_description":
             limit = self.config.max_tool_desc_size
         elif artifact_type == "param_description":
@@ -151,13 +161,15 @@ class ConstraintValidator:
             return ConstraintResult(
                 passed=True,
                 constraint_name="size_limit",
-                message=f"Size OK: {size}/{limit} chars",
+                message=f"Size OK: {size}/{limit} chars"
+                + (" (limit raised to the baseline's size)" if raised else ""),
             )
         else:
             return ConstraintResult(
                 passed=False,
                 constraint_name="size_limit",
-                message=f"Size exceeded: {size}/{limit} chars ({size - limit} over)",
+                message=f"Size exceeded: {size}/{limit} chars ({size - limit} over"
+                + ("; limit raised to the baseline's size)" if raised else ")"),
             )
 
     def _check_growth_with_quality_gate(

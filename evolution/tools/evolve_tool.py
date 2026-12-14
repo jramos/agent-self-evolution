@@ -85,6 +85,7 @@ from evolution.core.quality_gate import (
     resolve_proposer_mode,
     run_benchmark_hook,
     text_unchanged,
+    write_artifact,
     write_cost_ceiling_abort,
     write_gate_decision,
     write_holdout_incomplete_abort,
@@ -445,6 +446,10 @@ def _manifest_to_dict(manifest: ToolManifest) -> dict[str, Any]:
             "confusable_neighbors": dict(manifest.confusable_neighbors),
         }
     return out
+
+
+def _manifest_text(manifest: ToolManifest) -> str:
+    return json.dumps(_manifest_to_dict(manifest), indent=2) + "\n"
 
 
 def evolve(
@@ -1407,12 +1412,8 @@ def evolve(
                 evolved_manifest_for_hook = manifest.replace_description(tool_name, evolved_description)
                 evolved_manifest_path = output_dir / "evolved_manifest.json"
                 baseline_manifest_path = output_dir / "baseline_manifest.json"
-                evolved_manifest_path.write_text(
-                    json.dumps(_manifest_to_dict(evolved_manifest_for_hook), indent=2) + "\n"
-                )
-                baseline_manifest_path.write_text(
-                    json.dumps(_manifest_to_dict(manifest), indent=2) + "\n"
-                )
+                write_artifact(evolved_manifest_path, _manifest_text(evolved_manifest_for_hook))
+                write_artifact(baseline_manifest_path, _manifest_text(manifest))
                 benchmark_block = run_benchmark_hook(
                     benchmark_cmd,
                     timeout_seconds=benchmark_timeout_seconds,
@@ -1530,11 +1531,9 @@ def evolve(
             if growth_pass:
                 evolved_manifest = manifest.replace_description(tool_name, evolved_description)
                 evolved_manifest_path = output_dir / "evolved_manifest.json"
-                evolved_manifest_path.write_text(
-                    json.dumps(_manifest_to_dict(evolved_manifest), indent=2) + "\n"
-                )
-                (output_dir / "baseline_manifest.json").write_text(
-                    json.dumps(_manifest_to_dict(manifest), indent=2) + "\n"
+                evolved_sha256 = write_artifact(evolved_manifest_path, _manifest_text(evolved_manifest))
+                baseline_sha256 = write_artifact(
+                    output_dir / "baseline_manifest.json", _manifest_text(manifest)
                 )
 
             # Run PR automation BEFORE writing gate_decision.json so the PR
@@ -1688,6 +1687,8 @@ def evolve(
                 "holdout_examples": len(dataset.holdout),
                 "elapsed_seconds": elapsed,
                 "sentinel_failures": proposer.sentinel_failures,
+                "baseline_sha256": baseline_sha256,
+                "evolved_sha256": evolved_sha256,
                 "cost": COST_LEDGER.summary(),
             }
             (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))

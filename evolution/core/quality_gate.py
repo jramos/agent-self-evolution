@@ -6,6 +6,7 @@ lets the upcoming tool description pipeline reuse the deploy-gate scaffolding
 without depending on the skill pipeline.
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -28,6 +29,17 @@ logger = logging.getLogger(__name__)
 _console = Console()
 
 _BENCHMARK_OUTPUT_TAIL_BYTES = 4096
+
+
+def write_artifact(path: Path, text: str) -> str:
+    """Write ``text`` to ``path`` as utf-8 and return the sha256 of the bytes written.
+
+    Bytes are written as-is, with no newline translation, so ``sha256sum``
+    of the file equals the returned hash on every platform.
+    """
+    data = text.encode("utf-8")
+    path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
 
 
 # CL-primary deploy-gate formula constants. Mirrors the synthetic

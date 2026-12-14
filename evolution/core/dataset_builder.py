@@ -810,6 +810,64 @@ class SyntheticDatasetBuilder:
         )
 
 
+VALID_DIFFICULTIES = frozenset({"easy", "medium", "hard"})
+
+
+class GoldenCaseError(ValueError):
+    """A golden row that cannot be loaded, located by file and line."""
+
+    def __init__(self, path: Path, line: int, reason: str):
+        self.path = path
+        self.line = line
+        super().__init__(f"{path}:{line}: {reason}")
+
+
+def _normalize_golden_row(row: object, path: Path, line: int) -> dict:
+    """Validate one golden row and map its aliases onto ``EvalExample`` keys."""
+    if not isinstance(row, dict):
+        raise GoldenCaseError(path, line, "row must be a JSON object")
+
+    def required_text(native: str, alias: str, *, allow_list: bool = False) -> str:
+        if native not in row and alias not in row:
+            raise GoldenCaseError(path, line, f"missing {native!r} (or {alias!r})")
+        key = native if native in row else alias
+        value = row[key]
+        if allow_list and key == alias and isinstance(value, list):
+            if not value or not all(isinstance(item, str) for item in value):
+                raise GoldenCaseError(
+                    path, line, f"{key!r} must be a non-empty list of strings"
+                )
+            value = "\n".join(value)
+        if not isinstance(value, str) or not value.strip():
+            raise GoldenCaseError(path, line, f"{key!r} must be a non-blank string")
+        return value
+
+    normalized = dict(row)
+    normalized["task_input"] = required_text("task_input", "input")
+    normalized["expected_behavior"] = required_text(
+        "expected_behavior", "expected", allow_list=True
+    )
+
+    group_key = "split_group" if row.get("split_group") is not None else "group"
+    group = row.get(group_key)
+    if group is not None:
+        if not isinstance(group, str):
+            raise GoldenCaseError(path, line, f"{group_key!r} must be a string")
+        normalized["split_group"] = group
+
+    difficulty = row.get("difficulty")
+    if "difficulty" in row and (
+        not isinstance(difficulty, str) or difficulty not in VALID_DIFFICULTIES
+    ):
+        raise GoldenCaseError(
+            path, line, f"'difficulty' must be one of {sorted(VALID_DIFFICULTIES)}"
+        )
+    for key in ("category", "source"):
+        if key in row and not isinstance(row[key], str):
+            raise GoldenCaseError(path, line, f"{key!r} must be a string")
+    return normalized
+
+
 class GoldenDatasetLoader:
     """Load hand-curated evaluation datasets from JSONL files."""
 
@@ -824,10 +882,27 @@ class GoldenDatasetLoader:
             raise FileNotFoundError(f"No golden dataset found at {golden_file}")
 
         examples = []
-        with open(golden_file) as f:
-            for line in f:
-                if line.strip():
-                    examples.append(EvalExample.from_dict(json.loads(line)))
+        with open(golden_file, "rb") as f:
+            for line_no, raw in enumerate(f, start=1):
+                try:
+                    line = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise GoldenCaseError(
+                        golden_file, line_no, f"not valid UTF-8: {exc.reason}"
+                    ) from exc
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise GoldenCaseError(
+                        golden_file, line_no, f"invalid JSON at column {exc.colno}: {exc.msg}"
+                    ) from exc
+                examples.append(
+                    EvalExample.from_dict(
+                        _normalize_golden_row(row, golden_file, line_no)
+                    )
+                )
 
         # Golden ratios are not config-driven yet; preserve historical
         # 50/25/25 until anyone needs to tune them.
