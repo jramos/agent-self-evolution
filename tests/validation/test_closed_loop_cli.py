@@ -93,6 +93,26 @@ class TestCli:
             ])
         assert result.exit_code == 1, result.output
 
+    def test_exits_one_on_incomplete(self, cli_fixtures, tmp_path):
+        report = _stub_report("patch", "incomplete")
+        with patch(
+            "evolution.validation.closed_loop.ClosedLoopValidator"
+        ) as mock_validator_cls, patch(
+            "evolution.validation.closed_loop.HermesToolDescriptionInstaller"
+        ), patch(
+            "evolution.validation.closed_loop.HermesAgentRunner"
+        ):
+            mock_validator_cls.return_value.validate.return_value = report
+            result = CliRunner().invoke(main, [
+                "--tool", "patch",
+                "--hermes-repo", str(cli_fixtures["hermes_repo"]),
+                "--tasks", str(cli_fixtures["tasks_path"]),
+                "--baseline", str(cli_fixtures["baseline"]),
+                "--evolved", str(cli_fixtures["evolved"]),
+                "--output-dir", str(tmp_path / "out"),
+            ])
+        assert result.exit_code == 1, result.output
+
     def test_writes_validation_report_json(self, cli_fixtures, tmp_path):
         report = _stub_report("patch", "pass")
         out_dir = tmp_path / "out"

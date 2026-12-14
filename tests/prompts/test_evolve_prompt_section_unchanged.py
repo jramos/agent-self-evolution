@@ -30,12 +30,15 @@ _BASELINE = "Save durable facts about the user."
 _MOD = "evolution.prompts.evolve_prompt_section"
 
 
-def _report(decision: str, *, wins: int = 0, losses: int = 0) -> SimpleNamespace:
+def _report(
+    decision: str, *, wins: int = 0, losses: int = 0,
+    baseline_tasks=(), evolved_tasks=(),
+) -> SimpleNamespace:
     return SimpleNamespace(
         decision=decision,
         decision_reasons=[],
-        baseline=SimpleNamespace(pass_rate=0.5),
-        evolved=SimpleNamespace(pass_rate=0.5),
+        baseline=SimpleNamespace(pass_rate=0.5, tasks=list(baseline_tasks)),
+        evolved=SimpleNamespace(pass_rate=0.5, tasks=list(evolved_tasks)),
         delta=SimpleNamespace(n_wins=wins, n_losses=losses, n_ties=0),
     )
 

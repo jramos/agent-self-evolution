@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 
 import pytest
@@ -11,6 +12,7 @@ from evolution.validation.report import (
     PhaseResult,
     TaskResult,
     ValidationReport,
+    WinLoss,
     compute_win_loss,
     decide,
     score_task,
@@ -26,6 +28,36 @@ def _tr(task_id: str, *, passed: bool, abstained: bool = False) -> TaskResult:
         tool_calls_seq=["patch"] if passed else ["write_file"],
         duration_seconds=1.0,
     )
+
+
+def _reps(task_id: str, passed: int, scored: int, reps: int) -> TaskResult:
+    rate = passed / scored if scored else 0.0
+    return TaskResult(
+        task_id=task_id,
+        passed=rate >= 0.5,
+        abstained=scored == 0,
+        tool_calls_seq=[],
+        duration_seconds=0.0,
+        pass_rate=rate,
+        n_passed=passed,
+        n_scored=scored,
+        n_abstained=reps - scored,
+    )
+
+
+B1_REASONS = [
+    "evolved pass_rate 1.00 >= baseline 1.00",
+    "per-task: 0 wins, 0 losses, 5 ties",
+    "4 abstained rep(s) leave the verdict open: pass if every one had gone the evolved "
+    "arm's way, regression if every one had gone against it",
+    "abstained reps: baseline none; evolved t1 (1), t2 (1), t3 (1), t4 (1)",
+]
+
+
+def _b1_phases():
+    b = summarize_phase([_reps(f"t{i}", 1, 1, 1) for i in range(5)])
+    e = summarize_phase([_reps("t0", 1, 1, 1)] + [_reps(f"t{i}", 0, 0, 1) for i in range(1, 5)])
+    return b, e
 
 
 class TestScoreTask:
@@ -664,6 +696,31 @@ class TestValidationReportJson:
         assert loaded["delta"]["n_wins"] == 1
         assert loaded["delta"]["n_losses"] == 0
 
+    def test_incomplete_report_round_trips(self, tmp_path):
+        b, e = _b1_phases()
+        wl = compute_win_loss(b, e)
+        decision, reasons = decide(b, e, wl)
+        report = ValidationReport(
+            schema_version="1",
+            tool="patch",
+            task_suite_path="suite.jsonl",
+            task_suite_sha256="abc123",
+            baseline=b,
+            evolved=e,
+            delta=wl,
+            decision=decision,
+            decision_reasons=reasons,
+        )
+        p = tmp_path / "report.json"
+        report.write_json(p)
+        loaded = json.loads(p.read_text())
+        assert loaded["decision"] == "incomplete"
+        assert loaded["decision_reasons"] == B1_REASONS
+        assert loaded["evolved"]["tasks"][1]["n_abstained"] == 1
+        assert loaded["delta"] == {
+            "n_wins": 0, "n_losses": 0, "n_ties": 5, "pass_rate_change": 0.0,
+        }
+
 
 class TestNoEvidence:
     """A phase with no scored task carries no evidence; the gate must not pass it."""
@@ -695,3 +752,205 @@ class TestNoEvidence:
     def test_scored_phases_unchanged(self):
         b, e = self._scored(2), self._scored(2)
         assert decide(b, e, compute_win_loss(b, e))[0] == "pass"
+
+
+def _legacy_decide(
+    baseline: PhaseResult,
+    evolved: PhaseResult,
+    wl: WinLoss,
+    *,
+    aggregate_tolerance: float = 0.0,
+) -> tuple[str, list[str]]:
+    """The two-condition rule as it decided before abstained reps were bounded."""
+    empty = [
+        name for name, phase in (("baseline", baseline), ("evolved", evolved))
+        if phase.n_passed + phase.n_failed == 0
+    ]
+    if empty:
+        return "no_evidence", [
+            f"{name} phase has no scored task (every task abstained)" for name in empty
+        ]
+    reasons: list[str] = []
+    aggregate_ok = evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance
+    tol_note = (
+        f" (tolerance {aggregate_tolerance:.2f})" if aggregate_tolerance else ""
+    )
+    if aggregate_ok:
+        reasons.append(
+            f"evolved pass_rate {evolved.pass_rate:.2f} >= baseline "
+            f"{baseline.pass_rate:.2f}{tol_note}"
+        )
+    else:
+        reasons.append(
+            f"evolved pass_rate {evolved.pass_rate:.2f} < baseline "
+            f"{baseline.pass_rate:.2f}{tol_note}"
+        )
+    per_task_ok = (wl.n_losses == 0) or (wl.n_wins >= 2 * wl.n_losses)
+    if per_task_ok:
+        reasons.append(
+            f"per-task: {wl.n_wins} wins, {wl.n_losses} losses, {wl.n_ties} ties"
+        )
+    else:
+        reasons.append(
+            f"per-task regression: {wl.n_losses} losses, {wl.n_wins} wins "
+            f"(need wins >= 2 * losses)"
+        )
+    return ("pass" if (aggregate_ok and per_task_ok) else "regression", reasons)
+
+
+class TestAbstentionBound:
+    """A verdict stands only when no outcome of the abstained reps could change it."""
+
+    @staticmethod
+    def _decide(base, cand, *, tol=None, agg=0.0):
+        b, e = summarize_phase(base), summarize_phase(cand)
+        wl = compute_win_loss(b, e, per_task_tolerance=tol)
+        return decide(b, e, wl, aggregate_tolerance=agg, per_task_tolerance=tol), wl
+
+    @staticmethod
+    def _b7():
+        base = [_reps(f"t{i}", 5, 5, 5) for i in range(5)]
+        cand = [_reps("t0", 4, 4, 5)] + [_reps(f"t{i}", 5, 5, 5) for i in range(1, 5)]
+        return base, cand
+
+    def test_b1_candidate_abstentions_hide_a_possible_loss(self):
+        base = [_reps(f"t{i}", 1, 1, 1) for i in range(5)]
+        cand = [_reps("t0", 1, 1, 1)] + [_reps(f"t{i}", 0, 0, 1) for i in range(1, 5)]
+        result, wl = self._decide(base, cand)
+        assert result == ("incomplete", B1_REASONS)
+        assert wl == WinLoss(0, 0, 5, 0.0)
+
+    def test_b1_legacy_countless_results(self):
+        base = [_tr(f"t{i}", passed=True) for i in range(5)]
+        cand = [_tr("t0", passed=True)] + [
+            _tr(f"t{i}", passed=False, abstained=True) for i in range(1, 5)
+        ]
+        result, _ = self._decide(base, cand)
+        assert result == ("incomplete", B1_REASONS)
+
+    def test_b5_mostly_abstained_reps(self):
+        base = [_reps(f"t{i}", 5, 5, 5) for i in range(5)]
+        cand = [_reps(f"t{i}", 1, 1, 5) for i in range(5)]
+        (decision, reasons), _ = self._decide(base, cand)
+        assert decision == "incomplete"
+        assert reasons[2].startswith("20 abstained rep(s)")
+
+    def test_b6_robust_win_survives_worst_case(self):
+        base = [_reps(f"t{i}", 0, 5, 5) for i in range(5)]
+        cand = [_reps(f"t{i}", 4, 4, 5) for i in range(5)]
+        (decision, reasons), _ = self._decide(base, cand)
+        assert decision == "pass"
+        assert reasons[-2:] == [
+            "pass for every outcome of the 5 abstained rep(s)",
+            "abstained reps: baseline none; evolved t0 (1), t1 (1), t2 (1), t3 (1), t4 (1)",
+        ]
+
+    def test_b7_one_rep_can_flip_a_tie(self):
+        (decision, _), _ = self._decide(*self._b7())
+        assert decision == "incomplete"
+
+    def test_b8_per_task_tolerance_absorbs_it(self):
+        tol = {f"t{i}": 0.25 for i in range(5)}
+        (decision, _), _ = self._decide(*self._b7(), tol=tol)
+        assert decision == "pass"
+
+    def test_b9_baseline_abstention_is_not_a_regression(self):
+        base = [_reps("t0", 0, 0, 5)] + [_reps(f"t{i}", 5, 5, 5) for i in range(1, 5)]
+        cand = [_reps("t0", 0, 5, 5)] + [_reps(f"t{i}", 5, 5, 5) for i in range(1, 5)]
+        b, e = summarize_phase(base), summarize_phase(cand)
+        assert _legacy_decide(b, e, compute_win_loss(b, e))[0] == "regression"
+        (decision, reasons), _ = self._decide(base, cand)
+        assert decision == "incomplete"
+        assert reasons[3] == "abstained reps: baseline t0 (5); evolved none"
+
+    def test_b10_definite_regression_stays_regression(self):
+        base = [_reps(f"t{i}", 5, 5, 5) for i in range(3)]
+        cand = [_reps("t0", 0, 4, 5)] + [_reps(f"t{i}", 5, 5, 5) for i in range(1, 3)]
+        (decision, reasons), _ = self._decide(base, cand)
+        assert decision == "regression"
+        assert reasons[2] == "regression for every outcome of the 1 abstained rep(s)"
+
+    def test_no_evidence_checked_first(self):
+        result, _ = self._decide([_reps("t0", 5, 5, 5)], [_reps("t0", 0, 0, 5)])
+        assert result == (
+            "no_evidence", ["evolved phase has no scored task (every task abstained)"],
+        )
+
+    def test_identity_without_abstentions(self):
+        checked = 0
+        for reps in (1, 3, 5):
+            for n_tasks in (2, 5):
+                ids = [f"t{i}" for i in range(n_tasks)]
+                configs = [(None, 0.0), ({t: 0.25 for t in ids}, 0.0), (None, 0.2)]
+                for counts in self._grid(reps, n_tasks):
+                    base = [_reps(t, p, reps, reps) for t, p in zip(ids, counts[:n_tasks])]
+                    cand = [_reps(t, p, reps, reps) for t, p in zip(ids, counts[n_tasks:])]
+                    b, e = summarize_phase(base), summarize_phase(cand)
+                    for tol, agg in configs:
+                        wl = compute_win_loss(b, e, per_task_tolerance=tol)
+                        assert decide(
+                            b, e, wl, aggregate_tolerance=agg, per_task_tolerance=tol,
+                        ) == _legacy_decide(b, e, wl, aggregate_tolerance=agg)
+                        checked += 1
+        assert checked > 1000
+
+    @staticmethod
+    def _grid(reps: int, n_tasks: int):
+        """Every pass count on every task for 2 tasks; for 5 tasks every count on
+        t0 in both arms, with the other tasks cycling through every count."""
+        values = range(reps + 1)
+        if n_tasks == 2:
+            yield from itertools.product(values, repeat=4)
+            return
+        for b0, e0 in itertools.product(values, repeat=2):
+            for shift in values:
+                rest_b = [(shift + i) % (reps + 1) for i in range(1, n_tasks)]
+                rest_e = [(shift + 2 * i) % (reps + 1) for i in range(1, n_tasks)]
+                yield (b0, *rest_b, e0, *rest_e)
+
+    def test_one_arm_task_without_abstention_is_unchanged(self):
+        base = [_reps("t0", 5, 5, 5), _reps("t1", 5, 5, 5)]
+        cand = [_reps("t0", 5, 5, 5)]
+        result, _ = self._decide(base, cand)
+        assert result == (
+            "pass",
+            ["evolved pass_rate 1.00 >= baseline 1.00", "per-task: 0 wins, 0 losses, 2 ties"],
+        )
+
+    def test_same_task_abstained_in_both_arms(self):
+        base = [_reps("t0", 0, 0, 5), _reps("t1", 5, 5, 5)]
+        cand = [_reps("t0", 0, 0, 5), _reps("t1", 5, 5, 5)]
+        (decision, reasons), _ = self._decide(base, cand)
+        assert decision == "incomplete"
+        assert reasons[2].startswith("10 abstained rep(s)")
+        assert reasons[3] == "abstained reps: baseline t0 (5); evolved t0 (5)"
+
+    def test_aggregate_tolerance_holds_in_the_worst_completion(self):
+        # Worst case t0 falls to 1/3: one loss offset by two wins, and the
+        # evolved aggregate dips 4/6 -> 3/6, inside the 0.2 tolerance.
+        base = [_reps("t0", 3, 3, 3), _reps("t1", 0, 3, 3), _reps("t2", 0, 3, 3)] + [
+            _reps(f"t{i}", 3, 3, 3) for i in range(3, 6)
+        ]
+        cand = [_reps("t0", 1, 1, 3), _reps("t1", 1, 3, 3), _reps("t2", 1, 3, 3)] + [
+            _reps(f"t{i}", 3, 3, 3) for i in range(3, 6)
+        ]
+        (decision, reasons), _ = self._decide(base, cand, agg=0.2)
+        assert decision == "pass"
+        assert reasons[-2] == "pass for every outcome of the 2 abstained rep(s)"
+        (decision, _), _ = self._decide(base, cand)
+        assert decision == "incomplete"
+
+    def test_completed_rate_of_one_half_counts_as_passed(self):
+        # Worst case t0 completes at exactly 2/4: still a passed task, so the
+        # aggregate holds, and the 0.5 drop is inside t0's tolerance.
+        tol = {"t0": 0.5, "t1": 0.0}
+        base = [_reps("t0", 4, 4, 4), _reps("t1", 4, 4, 4)]
+        cand = [_reps("t0", 2, 2, 4), _reps("t1", 4, 4, 4)]
+        (decision, reasons), _ = self._decide(base, cand, tol=tol)
+        assert decision == "pass"
+        assert reasons[-2] == "pass for every outcome of the 2 abstained rep(s)"
+
+    def test_aggregate_tolerance_does_not_absorb_a_per_task_loss(self):
+        (decision, reasons), _ = self._decide(*self._b7(), agg=0.5)
+        assert decision == "incomplete"
+        assert reasons[0] == "evolved pass_rate 1.00 >= baseline 1.00 (tolerance 0.50)"

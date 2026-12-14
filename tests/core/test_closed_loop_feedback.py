@@ -24,6 +24,9 @@ from evolution.validation.report import (
     TaskResult,
     ValidationReport,
     WinLoss,
+    compute_win_loss,
+    decide,
+    summarize_phase,
 )
 from evolution.validation.task import TaskSuite
 from evolution.validation.validator import ConcurrentRunError
@@ -310,6 +313,27 @@ class TestRenderFeedbackBlock:
         rendered = render_feedback_block(report)
         assert "[CLOSED_LOOP]" in rendered
         assert "user_message" not in rendered
+
+    def test_incomplete_decision_renders(self):
+        def one_rep(task_id, passed, scored):
+            return TaskResult(
+                task_id=task_id, passed=passed == 1, abstained=scored == 0,
+                tool_calls_seq=[], duration_seconds=0.0, pass_rate=float(passed),
+                n_passed=passed, n_scored=scored, n_abstained=1 - scored,
+            )
+
+        baseline = summarize_phase([one_rep("t1", 1, 1), one_rep("t2", 1, 1)])
+        evolved = summarize_phase([one_rep("t1", 1, 1), one_rep("t2", 0, 0)])
+        delta = compute_win_loss(baseline, evolved)
+        decision, reasons = decide(baseline, evolved, delta)
+        report = ValidationReport(
+            schema_version="1", tool="t", task_suite_path="s", task_suite_sha256="x",
+            baseline=baseline, evolved=evolved, delta=delta,
+            decision=decision, decision_reasons=reasons,
+        )
+        rendered = render_feedback_block(report, task_messages={})
+        assert rendered.splitlines()[0] == "[CLOSED_LOOP-NOISY] decision=incomplete"
+        assert "  reason: abstained reps: baseline none; evolved t2 (1)" in rendered
 
 
 class TestConcurrency:

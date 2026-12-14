@@ -50,6 +50,9 @@ from evolution.validation.report import (
     TaskResult,
     ValidationReport,
     WinLoss,
+    compute_win_loss,
+    decide,
+    summarize_phase,
 )
 
 
@@ -204,3 +207,26 @@ def test_sidecar_roundtrip(tmp_path):
 
 def test_load_sidecar_absent_returns_none(tmp_path):
     assert load_noise_sidecar(tmp_path / "missing.jsonl") is None
+
+
+def test_incomplete_is_not_a_spurious_regression():
+    def reps5(task_id, passed, scored):
+        rate = passed / scored if scored else 0.0
+        return TaskResult(
+            task_id=task_id, passed=rate >= 0.5, abstained=scored == 0,
+            tool_calls_seq=[], duration_seconds=0.0, pass_rate=rate,
+            n_passed=passed, n_scored=scored, n_abstained=5 - scored,
+        )
+
+    b = summarize_phase([reps5("t0", 0, 0)] + [reps5(f"t{i}", 5, 5) for i in range(1, 5)])
+    e = summarize_phase([reps5("t0", 0, 5)] + [reps5(f"t{i}", 5, 5) for i in range(1, 5)])
+    wl = compute_win_loss(b, e)
+    decision, reasons = decide(b, e, wl)
+    assert decision == "incomplete"
+    rep = ValidationReport(
+        schema_version="1", tool="noise", task_suite_path="s", task_suite_sha256="x",
+        baseline=b, evolved=e, delta=wl, decision=decision, decision_reasons=reasons,
+    )
+    rpt = aggregate_noise([rep], reps=5, suite_sha256="x")
+    assert rpt.spurious_regression_rate == 0.0
+    assert rpt.spurious_strict_win_rate == 0.0

@@ -40,6 +40,10 @@ class TestReconcile:
         assert reconcile({"decision": "aborted"}, 2) == ("aborted", "aborted")
         assert reconcile({"decision": "denied"}, 3) == ("denied", "denied")
 
+    def test_aborted_incomplete_prompt_gate(self):
+        gate = {"decision": "aborted", "reason": "cl_eval_incomplete"}
+        assert reconcile(gate, 1) == ("aborted", "aborted")
+
     def test_reject_with_nonzero_exit_is_passed(self):
         assert reconcile({"decision": "reject"}, 1) == ("passed", "reject")
 
@@ -156,6 +160,19 @@ class TestSequencer:
             PhaseSpec("tools", "demo", {"manifest": "m.json"}),
         )
         runner = make_runner({"skills-demo": (2, {"decision": "aborted"})})  # cost-ceiling
+        summary = run_pipeline(spec, run_root=tmp_path, phase_runner=runner,
+                               stop_on_error=True, clock=_CLOCK)
+        assert len(runner.calls) == 1 and summary["stopped_early"] is True
+        assert summary["phases"][0]["status"] == "aborted"
+
+    def test_incomplete_prompt_phase_halts_under_stop_on_error(self, tmp_path):
+        spec = _spec(
+            PhaseSpec("prompts", "MEMORY_GUIDANCE", {"tasks": "t.jsonl"}),
+            PhaseSpec("skills", "demo", {}),
+        )
+        runner = make_runner({
+            "prompts-MEMORY_GUIDANCE": (1, {"decision": "aborted", "reason": "cl_eval_incomplete"}),
+        })
         summary = run_pipeline(spec, run_root=tmp_path, phase_runner=runner,
                                stop_on_error=True, clock=_CLOCK)
         assert len(runner.calls) == 1 and summary["stopped_early"] is True

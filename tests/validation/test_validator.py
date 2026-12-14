@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from evolution.validation.agent_runner import AgentRunResult, TaskRunContext
+from evolution.validation.report import WinLoss, decide
 from evolution.validation.task import TaskSuite
 from evolution.validation.validator import ClosedLoopValidator, ValidationInputs
 
@@ -830,3 +832,56 @@ def test_tree_sha_follows_symlinked_skill_dirs(tmp_path):
     before = skills_tree_sha256(cat)
     (real / "SKILL.md").write_text("v2")
     assert skills_tree_sha256(cat) != before
+
+
+class TestAbstentionVerdict:
+    """An abstained evolved rep that could hide a loss leaves the comparison open."""
+
+    class _TimeoutRunner:
+        def __init__(self, target_path: Path):
+            self.target_path = target_path
+
+        def run(self, ctx: TaskRunContext) -> AgentRunResult:
+            if self.target_path.read_bytes() == b"# evolved\n" and ctx.user_message == "one":
+                return AgentRunResult(
+                    tool_calls_seq=[], final_text_tail="", duration_seconds=0.1,
+                    error="hermes timed out",
+                )
+            return AgentRunResult(
+                tool_calls_seq=["patch"], final_text_tail="", duration_seconds=0.1,
+            )
+
+    def _inputs(self, tmp_path: Path) -> tuple[Path, ValidationInputs]:
+        target = tmp_path / "tool.py"
+        target.write_text("# baseline\n")
+        baseline = tmp_path / "baseline.py"
+        baseline.write_text("# baseline\n")
+        evolved = tmp_path / "evolved.py"
+        evolved.write_text("# evolved\n")
+        suite = _write_suite(tmp_path, [
+            {"task_id": "t1", "user_message": "one", "expected_tools": ["patch"]},
+            {"task_id": "t2", "user_message": "two", "expected_tools": ["patch"]},
+        ])
+        return target, ValidationInputs(
+            tool_name="patch", suite=suite,
+            baseline_artifact=baseline, evolved_artifact=evolved,
+        )
+
+    @pytest.mark.parametrize("reps", [1, 3])
+    def test_evolved_abstention_decides_incomplete(self, tmp_path, reps):
+        target, inputs = self._inputs(tmp_path)
+        report = ClosedLoopValidator(
+            _StubInstaller(target), self._TimeoutRunner(target), reps=reps,
+        ).validate(inputs)
+        assert report.decision == "incomplete"
+        assert report.delta == WinLoss(0, 0, 2, 0.0)
+        assert report.decision_reasons[-1] == f"abstained reps: baseline none; evolved t1 ({reps})"
+
+    def test_per_task_tolerance_reaches_decide(self, tmp_path):
+        target, inputs = self._inputs(tmp_path)
+        validator = ClosedLoopValidator(_StubInstaller(target), self._TimeoutRunner(target))
+        with patch.object(
+            ClosedLoopValidator, "_resolve_noise_tolerances", return_value=({"t1": 0.25}, 0.0),
+        ), patch("evolution.validation.validator.decide", wraps=decide) as spy:
+            validator.validate(inputs)
+        assert spy.call_args.kwargs["per_task_tolerance"] == {"t1": 0.25}

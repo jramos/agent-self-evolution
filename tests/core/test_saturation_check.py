@@ -242,7 +242,7 @@ class TestSaturationPreflightUnscored:
 
 
 class TestSaturationPreflightWithClosedLoop:
-    def _make_validation_report(self, *, n_pass: int, n_fail: int):
+    def _make_validation_report(self, *, n_pass: int, n_fail: int, tasks=None):
         """Build a minimal real ValidationReport whose evolved phase has the
         requested pass/fail counts. Uses real dataclasses (not MagicMock) so
         a future field rename breaks the test loudly."""
@@ -263,8 +263,9 @@ class TestSaturationPreflightWithClosedLoop:
             )
             for i in range(n_fail)
         ]
-        tasks = passed_tasks + failed_tasks
-        total = n_pass + n_fail
+        if tasks is None:
+            tasks = passed_tasks + failed_tasks
+        total = len(tasks)
         phase = PhaseResult(
             pass_rate=n_pass / max(1, total),
             n_passed=n_pass,
@@ -306,6 +307,67 @@ class TestSaturationPreflightWithClosedLoop:
         assert report.closed_loop_n == 7
         assert report.closed_loop_score == pytest.approx(3 / 7)
         assert report.closed_loop_per_example == [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+
+    def _preflight(self, cache):
+        with patch(
+            "evolution.core.saturation_check._score_baseline_on_holdout",
+            return_value=(0.99, [1.0] * 5),
+        ):
+            return saturation_preflight(
+                baseline_module=MagicMock(),
+                holdout_examples=[MagicMock() for _ in range(5)],
+                metric=MagicMock(),
+                lm=MagicMock(),
+                closed_loop_cache=cache,
+                baseline_artifact_text="baseline desc",
+            )
+
+    def test_fully_abstained_baseline_task_is_listed(self):
+        from evolution.validation.report import TaskResult
+        cache = MagicMock()
+        cache.force_run.return_value = self._make_validation_report(
+            n_pass=0, n_fail=0,
+            tasks=[
+                TaskResult(task_id="p0", passed=True, abstained=False,
+                           tool_calls_seq=[], duration_seconds=0.0),
+                TaskResult(task_id="f0", passed=False, abstained=True,
+                           tool_calls_seq=[], duration_seconds=0.0),
+            ],
+        )
+        report = self._preflight(cache)
+        assert report.closed_loop_abstained == ["f0"]
+        assert report.closed_loop_per_example == [1.0, 0.0]
+
+    def test_partial_rep_abstention_is_listed(self):
+        from evolution.validation.report import TaskResult
+        cache = MagicMock()
+        cache.force_run.return_value = self._make_validation_report(
+            n_pass=0, n_fail=0,
+            tasks=[
+                TaskResult(task_id="p0", passed=True, abstained=False,
+                           tool_calls_seq=[], duration_seconds=0.0,
+                           n_passed=4, n_scored=4, n_abstained=1),
+            ],
+        )
+        assert self._preflight(cache).closed_loop_abstained == ["p0"]
+
+    def test_no_abstention_is_empty_list(self):
+        cache = MagicMock()
+        cache.force_run.return_value = self._make_validation_report(n_pass=3, n_fail=4)
+        assert self._preflight(cache).closed_loop_abstained == []
+
+    def test_no_cache_is_none(self):
+        with patch(
+            "evolution.core.saturation_check._score_baseline_on_holdout",
+            return_value=(0.99, [1.0] * 5),
+        ):
+            report = saturation_preflight(
+                baseline_module=MagicMock(),
+                holdout_examples=[MagicMock() for _ in range(5)],
+                metric=MagicMock(),
+                lm=MagicMock(),
+            )
+        assert report.closed_loop_abstained is None
 
     def test_compiled_floor_scored_via_second_force_run(self):
         cache = MagicMock()

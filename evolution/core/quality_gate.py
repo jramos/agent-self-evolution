@@ -146,17 +146,24 @@ def text_unchanged(baseline: str, evolved: str) -> bool:
 
 def print_skipped_output_notices(
     reason: str, *, apply_in_place: bool, emit_patch: bool = False,
+    decision: str = "reject",
 ) -> None:
     """Tell ``--apply`` / ``--patch`` callers on stderr why nothing was written,
-    so a script reading the patch from stdout isn't left with silent emptiness."""
+    so a script reading the patch from stdout isn't left with silent emptiness.
+
+    ``decision="reject"`` reports a gate reject ("gate rejected"); any other
+    decision, such as ``"aborted"``, reports a run that stopped with no gate
+    verdict ("no gate verdict").
+    """
+    label = "gate rejected" if decision == "reject" else "no gate verdict"
     if apply_in_place:
         print(
-            f"--apply skipped: gate rejected (decision: reject, reason: {reason})",
+            f"--apply skipped: {label} (decision: {decision}, reason: {reason})",
             file=sys.stderr,
         )
     if emit_patch:
         print(
-            f"--patch skipped: gate rejected (decision: reject, reason: {reason})",
+            f"--patch skipped: {label} (decision: {decision}, reason: {reason})",
             file=sys.stderr,
         )
 
@@ -365,6 +372,47 @@ def write_holdout_incomplete_abort(
         "reason": "holdout_incomplete",
         "decision_signal": "synthetic",
         "holdout_failure": {"arm": arm, **record},
+        "run_inputs": run_inputs,
+        "cost_summary": COST_LEDGER.summary(),
+        **(extra_fields or {}),
+    })
+
+
+def write_cl_baseline_incomplete_abort(
+    sat_report: Any,
+    *,
+    output_dir: Path,
+    run_inputs: dict[str, Any],
+    extra_fields: dict[str, Any] | None = None,
+) -> Path:
+    """Write a ``decision="aborted"`` gate_decision when baseline closed-loop tasks abstained.
+
+    The pre-flight band is computed without the abstained reps' verdicts (a
+    fully abstained task counts as a failure, a partly abstained one is scored
+    on its remaining reps), so it cannot be trusted and the run stops before
+    spending any search budget.
+    """
+    ids = list(sat_report.closed_loop_abstained)
+    logger.error(
+        "Run aborted: cl_eval_incomplete (preflight): %d baseline closed-loop task(s) abstained: %s",
+        len(ids), ", ".join(ids),
+    )
+    _console.print(
+        f"\n[bold red]✗ Aborting without a verdict: {len(ids)} baseline closed-loop "
+        f"task(s) abstained in the pre-flight ({', '.join(ids)})[/bold red]"
+    )
+    return write_gate_decision(output_dir, {
+        "schema_version": "5",
+        "decision": "aborted",
+        "reason": "cl_eval_incomplete",
+        "decision_signal": "closed_loop",
+        "stage": "preflight",
+        "baseline_closed_loop_errored_tasks": ids,
+        "saturation_band": sat_report.band,
+        "band_trigger_score": {
+            "holdout": sat_report.holdout_score,
+            "closed_loop": sat_report.closed_loop_score,
+        },
         "run_inputs": run_inputs,
         "cost_summary": COST_LEDGER.summary(),
         **(extra_fields or {}),

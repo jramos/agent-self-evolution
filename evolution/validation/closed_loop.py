@@ -78,7 +78,8 @@ console = Console()
     default=DEFAULT_TASK_TIMEOUT_SECONDS,
     type=click.IntRange(min=1),
     help=f"Per-task wall-clock cap for hermes -z (default {DEFAULT_TASK_TIMEOUT_SECONDS}s). "
-    "Timeouts count as abstentions, not failures.",
+    "Timeouts count as abstentions, not failures; an abstained rep that could change "
+    "the verdict decides 'incomplete' (exit 1).",
 )
 @click.option(
     "--noise-aware-gate",

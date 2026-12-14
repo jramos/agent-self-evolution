@@ -10,13 +10,14 @@ import json
 import re
 import shlex
 import subprocess
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from rich.console import Console
 from rich.table import Table
 
+from evolution.core.abstention import abstained_reps, abstained_task_reps
 from evolution.validation.agent_runner import CANDIDATE_PLUGIN_NAME, AgentRunResult
 
 INVALID_SKILL = "<invalid>"
@@ -410,7 +411,10 @@ def compute_win_loss(
     default_tolerance: float = 0.0,
 ) -> WinLoss:
     """Per-task win/loss: how the evolved phase moved vs baseline on
-    each task_id. Abstentions on either side are ties.
+    each task_id. Abstained tasks count as ties here.
+
+    These counts are the observed telemetry; ``decide`` bounds what the
+    abstained reps behind those ties could have been.
 
     A per-task movement counts only if it exceeds the task's noise tolerance:
     win iff ``e - b > tol``, loss iff ``b - e > tol``, else tie. ``tol`` is
@@ -454,8 +458,11 @@ def decide(
     wl: WinLoss,
     *,
     aggregate_tolerance: float = 0.0,
+    per_task_tolerance: Optional[dict[str, float]] = None,
 ) -> tuple[str, list[str]]:
-    """Two-condition decision rule.
+    """Decide ``pass``, ``regression``, ``no_evidence`` or ``incomplete``.
+
+    The two-condition rule:
 
     1) ``evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance``
        (aggregate no-regression, within a noise tolerance).
@@ -468,8 +475,21 @@ def decide(
     from the A/A noise floor, an aggregate dip smaller than the floor isn't
     scored as a regression.
 
-    A phase with no scored task (every task abstained) decides ``no_evidence``:
-    0 vs 0 would otherwise read as a tie and pass a candidate nothing measured.
+    A phase with no scored task (every task abstained) decides ``no_evidence``
+    before anything else: 0 vs 0 would otherwise read as a tie and pass a
+    candidate nothing measured.
+
+    Otherwise ``wl`` counts an abstained task as a tie and each arm's pass rate
+    covers only its scored tasks, so abstained reps could hide a loss. When any
+    rep abstained, the rule is rerun on two completions of the run: every
+    abstained rep scored against the evolved arm (baseline reps pass, evolved
+    reps fail), and every one scored in its favour, with win/loss recomputed
+    under ``per_task_tolerance``. Both conditions are monotone in every rep (a
+    rep passing can only raise a task's pass_rate, its win/loss standing and the
+    aggregate), so every real outcome of those reps decides between the two; a
+    verdict both completions agree on is the verdict for every outcome. When
+    they disagree the decision is ``incomplete``. The observed reasons are kept,
+    followed by the bound and the abstained reps per arm.
     """
     empty = [
         name for name, phase in (("baseline", baseline), ("evolved", evolved))
@@ -479,6 +499,43 @@ def decide(
         return "no_evidence", [
             f"{name} phase has no scored task (every task abstained)" for name in empty
         ]
+    decision, reasons = _rule(baseline, evolved, wl, aggregate_tolerance)
+    missing_b = abstained_task_reps(baseline.tasks)
+    missing_e = abstained_task_reps(evolved.tasks)
+    if not missing_b and not missing_e:
+        return decision, reasons
+    worst = _bound(
+        _completed(baseline, abstained_as_pass=True),
+        _completed(evolved, abstained_as_pass=False),
+        aggregate_tolerance=aggregate_tolerance,
+        per_task_tolerance=per_task_tolerance,
+    )
+    best = _bound(
+        _completed(baseline, abstained_as_pass=False),
+        _completed(evolved, abstained_as_pass=True),
+        aggregate_tolerance=aggregate_tolerance,
+        per_task_tolerance=per_task_tolerance,
+    )
+    n = sum(missing_b.values()) + sum(missing_e.values())
+    detail = (
+        f"abstained reps: baseline {_format_abstained(missing_b)}; "
+        f"evolved {_format_abstained(missing_e)}"
+    )
+    if worst == best:
+        return worst, reasons + [f"{worst} for every outcome of the {n} abstained rep(s)", detail]
+    return "incomplete", reasons + [
+        f"{n} abstained rep(s) leave the verdict open: {best} if every one had gone "
+        f"the evolved arm's way, {worst} if every one had gone against it",
+        detail,
+    ]
+
+
+def _rule(
+    baseline: PhaseResult,
+    evolved: PhaseResult,
+    wl: WinLoss,
+    aggregate_tolerance: float,
+) -> tuple[str, list[str]]:
     reasons: list[str] = []
     aggregate_ok = evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance
     tol_note = (
@@ -505,6 +562,39 @@ def decide(
             f"(need wins >= 2 * losses)"
         )
     return ("pass" if (aggregate_ok and per_task_ok) else "regression", reasons)
+
+
+def _bound(
+    baseline: PhaseResult,
+    evolved: PhaseResult,
+    *,
+    aggregate_tolerance: float,
+    per_task_tolerance: Optional[dict[str, float]],
+) -> str:
+    wl = compute_win_loss(baseline, evolved, per_task_tolerance=per_task_tolerance)
+    return _rule(baseline, evolved, wl, aggregate_tolerance)[0]
+
+
+def _completed(phase: PhaseResult, *, abstained_as_pass: bool) -> PhaseResult:
+    """``phase`` with every abstained rep scored as a pass, or as a fail."""
+    tasks = []
+    for t in phase.tasks:
+        missing = abstained_reps(t)
+        if not missing:
+            tasks.append(t)
+            continue
+        passed_reps = (t.n_passed or 0) + (missing if abstained_as_pass else 0)
+        reps = (t.n_scored or 0) + missing
+        rate = passed_reps / reps
+        tasks.append(replace(
+            t, passed=rate >= 0.5, abstained=False, pass_rate=rate,
+            n_passed=passed_reps, n_scored=reps, n_abstained=0,
+        ))
+    return summarize_phase(tasks)
+
+
+def _format_abstained(missing: dict[str, int]) -> str:
+    return ", ".join(f"{tid} ({n})" for tid, n in sorted(missing.items())) or "none"
 
 
 @dataclass(frozen=True)

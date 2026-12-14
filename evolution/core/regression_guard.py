@@ -3,8 +3,9 @@
 At a handful of reps the only honest notion of "reliable" is unanimity: a
 task is a guard when the baseline passes every rep, and the candidate
 vetoes the deploy only when it fails every rep of a guard. Anything in
-between is reported, not acted on, and a task with any abstained rep in
-either arm proves nothing either way.
+between is reported, not acted on. A task with an abstained rep is
+undecided when filling the missing reps could still make it a veto, and
+inconclusive otherwise.
 """
 
 from __future__ import annotations
@@ -25,12 +26,14 @@ def evaluate_regression_guard(
 ) -> dict[str, Any]:
     """Classify each baseline task from ``(passed, scored)`` rep counts.
 
-    Returns ``guards``, ``vetoing``, ``partial_drops`` and ``inconclusive``
-    as sorted task-id lists, plus ``per_task`` counts and ``reps``.
+    Returns ``guards``, ``vetoing``, ``partial_drops``, ``undecided`` and
+    ``inconclusive`` as sorted task-id lists, plus ``per_task`` counts and
+    ``reps``. ``undecided`` and ``inconclusive`` are disjoint.
     """
     guards: list[str] = []
     vetoing: list[str] = []
     partial_drops: list[str] = []
+    undecided: list[str] = []
     inconclusive: list[str] = []
     per_task: dict[str, dict[str, list[int]]] = {}
 
@@ -42,7 +45,11 @@ def evaluate_regression_guard(
             "candidate": list(cand) if cand is not None else [],
         }
         if cand is None or base_scored < reps or cand[1] < reps:
-            inconclusive.append(task_id)
+            cand_passed = cand[0] if cand is not None else 0
+            if base_passed == base_scored and cand_passed == 0:
+                undecided.append(task_id)
+            else:
+                inconclusive.append(task_id)
             continue
         if base_passed < reps:
             continue
@@ -58,6 +65,7 @@ def evaluate_regression_guard(
         "guards": guards,
         "vetoing": vetoing,
         "partial_drops": partial_drops,
+        "undecided": undecided,
         "inconclusive": inconclusive,
         "per_task": per_task,
     }
