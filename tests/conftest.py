@@ -15,7 +15,8 @@ These autouse fixtures:
    patch ``dspy.LM`` upstream don't accidentally make real
    ``litellm.completion`` calls during preflight (preflight bypasses
    dspy by design).
-3. Blocks live LM calls (see `_block_live_lm_calls`).
+3. Blocks live LM calls (see ``_block_live_lm_calls``).
+4. Isolates the Hermes home (see ``_isolate_hermes_env``).
 
 Tests that explicitly need the no-credentials path or want to exercise
 preflight clear env vars / patch preflight in their own fixtures.
@@ -35,6 +36,7 @@ from pathlib import Path
 import litellm
 import pytest
 
+import evolution.core.hermes_home as _hermes_home_mod
 from evolution.core import auth_check
 
 _REAL_PREFLIGHT = auth_check.preflight
@@ -155,3 +157,23 @@ def _block_live_lm_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]
             "live LM call attempted (mock the LM seam instead): " + "; ".join(attempts),
             pytrace=False,
         )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_hermes_env(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Clear ``HERMES_HOME``, point ``HOME`` at a fresh decoy outside
+    ``tmp_path``, so tests that list ``tmp_path`` don't see it, and reset the
+    resolver's once-per-process log state, so no test resolves the developer's
+    real Hermes home. Named apart from the importer suites'
+    ``_isolate_hermes_home`` pins, which a same-named fixture would shadow.
+    """
+    decoy = tmp_path_factory.mktemp("hermes_decoy_home")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(decoy))
+    monkeypatch.setattr(_hermes_home_mod, "_resolution_logged", False)
+    monkeypatch.setattr(_hermes_home_mod, "_last_resolution", None)
+    monkeypatch.setattr(_hermes_home_mod, "_blank_env_warned", False)
+    monkeypatch.setattr(_hermes_home_mod, "_unreadable_warned", False)
+    return decoy
