@@ -205,7 +205,9 @@ class ClaudeCodeAgentRunner:
         # Record + enforce the cost ceiling eagerly: Layer-1/convention scoring
         # makes no in-process LM call, so the BaseLM.__call__ guard would never
         # fire for an agent-cost overrun. Check + raise here instead.
-        self.cost_ledger.record_agent_cost(result.agent_cost_usd)
+        self.cost_ledger.record_agent_cost(
+            result.agent_cost_usd, partial=result.agent_cost_partial
+        )
         exc = self.cost_ledger.abort_exception()
         if exc is not None:
             raise exc

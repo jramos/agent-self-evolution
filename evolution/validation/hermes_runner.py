@@ -214,7 +214,9 @@ class HermesAgentRunner:
                         )
         finally:
             shutil.rmtree(sandbox, ignore_errors=True)
-        self.cost_ledger.record_agent_cost(result.agent_cost_usd)
+        self.cost_ledger.record_agent_cost(
+            result.agent_cost_usd, partial=result.agent_cost_partial
+        )
         # Enforce the ceiling eagerly: Layer-1/test_command scoring makes no
         # in-process LM call, so the BaseLM.__call__ guard would never fire for
         # an agent-cost overrun. Check + raise here instead.

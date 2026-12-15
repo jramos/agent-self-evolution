@@ -1101,7 +1101,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert result.error is None
-        fake_ledger.record_agent_cost.assert_called_once_with(pytest.approx(0.01))
+        fake_ledger.record_agent_cost.assert_called_once_with(pytest.approx(0.01), partial=False)
 
     def test_abstain_path_no_state_db_records_uncaptured(self, fixture_dir, tmp_path):
         """A run that writes no state.db calls record_agent_cost exactly once
@@ -1126,7 +1126,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert result.error is not None
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
 
     def test_timeout_path_records_uncaptured(self, fixture_dir, tmp_path):
         """A timeout also calls record_agent_cost exactly once with None."""
@@ -1152,7 +1152,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert "timed out" in result.error
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
 
     def test_command_not_found_path_records_uncaptured(self, fixture_dir, tmp_path):
         """FileNotFoundError also calls record_agent_cost exactly once."""
@@ -1177,7 +1177,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert "not found" in result.error
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
 
     def test_default_ledger_is_COST_LEDGER(self, tmp_path):
         """Omitting cost_ledger binds the runner to the module-level COST_LEDGER."""
@@ -1290,7 +1290,7 @@ class TestHermesAgentRunnerCostLedger:
 
         assert result.error is not None
         assert "session db parse failed" in result.error
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
 
 
 class TestCounterValidationRun:
