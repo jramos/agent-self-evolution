@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -543,10 +544,11 @@ def run_benchmark_hook(
 ) -> dict[str, Any]:
     """Run the user's ``--benchmark-cmd`` and report the outcome.
 
-    ``shell=True`` because the user wrote the command and runs the CLI
-    on their own machine — no untrusted-input pipeline; forcing
-    ``shlex.split`` for the user's own shell pipelines is friction for
-    no security gain.
+    The command is a shell string the user wrote and runs on their own
+    machine, so it is not split. It runs under ``bash -o pipefail`` when bash
+    is available so a pipeline fails when any stage fails; without bash it
+    runs under ``/bin/sh``, where a pipeline returns only its last stage's
+    status. The shell used is recorded in the returned block.
     """
     env = {
         **os.environ,
@@ -560,11 +562,23 @@ def run_benchmark_hook(
     _console.print(f"\n[bold]Running benchmark hook[/bold] (timeout {timeout_seconds}s)")
     _console.print(f"  [dim]$ {cmd}[/dim]")
 
+    bash = shutil.which("bash")
+    if bash:
+        argv: str | list[str] = [bash, "-o", "pipefail", "-c", cmd]
+        shell_name = "bash -o pipefail"
+    else:
+        argv = cmd
+        shell_name = "/bin/sh"
+        _console.print(
+            "[yellow]bash not found; the benchmark hook runs under /bin/sh, "
+            "where a pipeline returns only its last stage's status[/yellow]"
+        )
+
     start = time.time()
     try:
         result = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=not bash,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -581,6 +595,7 @@ def run_benchmark_hook(
             "stderr_tail": (result.stderr or "")[-_BENCHMARK_OUTPUT_TAIL_BYTES:],
             "passed": passed,
             "reason": "ok" if passed else "exit_nonzero",
+            "shell": shell_name,
         }
     except subprocess.TimeoutExpired as exc:
         duration = time.time() - start
@@ -592,11 +607,12 @@ def run_benchmark_hook(
             "stderr_tail": (exc.stderr or "")[-_BENCHMARK_OUTPUT_TAIL_BYTES:] if exc.stderr else "",
             "passed": False,
             "reason": "timeout",
+            "shell": shell_name,
         }
     except OSError as exc:
-        # shell=True normally suppresses FileNotFoundError (sh handles it
-        # as exit 127), but other OSErrors (permission denied, etc.) can
-        # still surface. Treat any spawn-side failure as a benchmark fail.
+        # A missing command is the shell's exit 127, but the shell itself can fail
+        # to start (bash gone or not executable, permission denied). Treat any
+        # spawn-side failure as a benchmark fail.
         duration = time.time() - start
         block = {
             "command": cmd,
@@ -606,6 +622,7 @@ def run_benchmark_hook(
             "stderr_tail": str(exc),
             "passed": False,
             "reason": "command_error",
+            "shell": shell_name,
         }
 
     if block["passed"]:

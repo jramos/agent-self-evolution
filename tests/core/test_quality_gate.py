@@ -6,6 +6,7 @@ still covered by tests/skills/test_evolve_skill_validation_flow.py.
 """
 
 import hashlib
+import io
 import json
 import logging
 from pathlib import Path
@@ -13,12 +14,15 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.console import Console
 
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.lm_timing_callback import CostCeilingExceeded
+from evolution.core import quality_gate
 from evolution.core.quality_gate import (
+    run_benchmark_hook,
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
     cl_null_false_pass,
@@ -420,3 +424,61 @@ class TestClNullFalsePass:
     def test_rejects_bad_inputs(self, args):
         with pytest.raises(ValueError):
             cl_null_false_pass(*args)
+
+
+def _hook(cmd, tmp_path, **kw):
+    return run_benchmark_hook(
+        cmd,
+        timeout_seconds=kw.get("timeout", 30),
+        evolved_path=tmp_path,
+        baseline_path=tmp_path,
+        output_dir=tmp_path,
+        target_name="t",
+        artifact_type="code",
+    )
+
+
+class TestRunBenchmarkHook:
+    def test_failing_stage_fails_the_pipeline(self, tmp_path):
+        block = _hook("false | tee /dev/null", tmp_path)
+        assert block["passed"] is False
+        assert block["exit_code"] == 1
+        assert block["shell"] == "bash -o pipefail"
+
+    def test_passing_pipeline_passes(self, tmp_path):
+        block = _hook("true | tee /dev/null", tmp_path)
+        assert block["passed"] is True
+        assert block["exit_code"] == 0
+
+    def test_head_pipeline_fails_closed(self, tmp_path):
+        block = _hook("yes | head -1 >/dev/null", tmp_path)
+        assert block["exit_code"] == 141
+
+    def test_falls_back_to_sh_without_bash(self, tmp_path, monkeypatch):
+        buf = io.StringIO()
+        monkeypatch.setattr(quality_gate.shutil, "which", lambda *_a, **_k: None)
+        monkeypatch.setattr(quality_gate, "_console", Console(file=buf, width=200))
+        block = _hook("false | tee /dev/null", tmp_path)
+        assert block["passed"] is True
+        assert block["shell"] == "/bin/sh"
+        assert "last stage's status" in buf.getvalue()
+
+    def test_env_vars_reach_the_command(self, tmp_path):
+        block = _hook('test "$TARGET_NAME" = t && test "$ARTIFACT_TYPE" = code', tmp_path)
+        assert block["passed"] is True
+
+    def test_timeout_is_unchanged(self, tmp_path):
+        block = _hook("sleep 5", tmp_path, timeout=1)
+        assert block["reason"] == "timeout"
+        assert block["exit_code"] is None
+        assert block["shell"] == "bash -o pipefail"
+
+    def test_a_spawn_failure_records_the_shell(self, tmp_path, monkeypatch):
+        def refuse(*_a, **_k):
+            raise PermissionError("bash: permission denied")
+
+        monkeypatch.setattr(quality_gate.subprocess, "run", refuse)
+        block = _hook("true", tmp_path)
+        assert block["reason"] == "command_error"
+        assert block["passed"] is False
+        assert block["shell"] == "bash -o pipefail"
