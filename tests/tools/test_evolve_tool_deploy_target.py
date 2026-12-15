@@ -398,6 +398,27 @@ class TestCreatePr:
         assert check["result"] == "refused"
         assert check["found_sha256"] == hashlib.sha256(base_raw).hexdigest()
 
+    def test_renderer_failure_still_writes_the_gate(self, tmp_path: Path):
+        _, clone = self._repo(tmp_path)
+        run_dir = tmp_path / "run"
+        encode_error = UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+        with patch.object(
+            MCPManifestSource, "render_evolved", side_effect=encode_error,
+        ), patch(
+            "evolution.tools.evolve_tool.write_gate_decision", wraps=write_gate_decision,
+        ) as gate_spy:
+            self._run_pr(clone / "tools.json", run_dir)
+
+        assert gate_spy.call_count == 1
+        gate = _gate(run_dir)
+        assert gate["pr_created"]["status"] == "failed"
+        assert gate["pr_created"]["reason"].startswith("render failed: UnicodeEncodeError")
+        assert gate["deploy_target"]["checks"] == []
+        assert gate["deploy_target"]["refused"] is False
+        assert self._git(clone, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+        assert self._git(clone, "branch", "--list", "evolve/*") == ""
+
     def test_pr_preserves_base_formatting_and_crlf(self, tmp_path: Path):
         text = (
             '{\n\t"tools": [\n\t\t{\n\t\t\t"name": "search_files",\n'

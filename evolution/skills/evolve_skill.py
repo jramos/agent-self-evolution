@@ -49,7 +49,7 @@ from evolution.core.deploy_target import (
     DeployRefused,
     attempt_deploy_write,
     deploy_target_block,
-    record_check,
+    record_pr_check,
     render_refusal,
     require_path_unchanged,
     text_sha256,
@@ -2396,10 +2396,10 @@ def evolve(
             for warning in prior_looks_warnings(decision_payload["holdout_looks"]):
                 console.print(f"[yellow]⚠ {warning}[/yellow]")
 
-            # Run PR automation BEFORE writing gate_decision.json so the PR
-            # outcome lands in the same single-write block — calibration
-            # scripts grepping pr_created don't have to special-case a
-            # re-write or missing key.
+            # PR automation and the --apply write both run BEFORE the single
+            # gate_decision.json write, so their outcomes (pr_created,
+            # deploy_target) land in it — calibration scripts grepping them
+            # don't have to special-case a re-write or missing key.
             read_sha = text_sha256(skill["raw"])
             deploy_block = deploy_target_block(
                 unit="file", path=str(skill_path), read_sha256=read_sha
@@ -2417,7 +2417,6 @@ def evolve(
                 pr_result = create_pr(
                     source_repo_root=source_repo_root,
                     source_artifact_relpath=source_artifact_relpath,
-                    evolved_artifact_path=evolved_skill_path,
                     artifact_name=skill_name,
                     gate_decision=decision_payload,
                     metrics={
@@ -2437,26 +2436,9 @@ def evolve(
                     ),
                 )
                 pr_created_block = pr_block_from_result(pr_result)
-                if pr_result.refusal is not None:
-                    record_check(
-                        deploy_block,
-                        writer="create_pr",
-                        against=pr_against,
-                        found_sha256=pr_result.refusal.found_sha256,
-                        result="refused",
-                        reason="target_changed",
-                    )
-                    held = pr_result.refusal
-                # A base hash exists only once the renderer read and accepted
-                # origin/<base>; a result without one stopped before the check.
-                elif pr_result.status == "created" or pr_result.base_sha256 is not None:
-                    record_check(
-                        deploy_block,
-                        writer="create_pr",
-                        against=pr_against,
-                        found_sha256=read_sha,
-                        result="matched",
-                    )
+                held = record_pr_check(
+                    deploy_block, pr_result, against=pr_against, read_sha256=read_sha
+                )
             decision_payload["pr_created"] = pr_created_block
 
             if growth_pass and apply_in_place:

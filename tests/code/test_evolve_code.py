@@ -285,6 +285,16 @@ class TestCreatePrBase:
         assert check["result"] == "refused"
         assert check["reason"] == "target_changed"
 
+    def test_base_changed_prints_the_refusal_panel(self, tmp_path):
+        run = _run_pr(tmp_path, _refusing_create_pr, "--create-pr")
+        assert run.res.exit_code == 4, run.res.output
+        out = run.res.output
+        assert "Deploy refused" in out
+        assert "--create-pr refused: origin/main:tools/t.py differs from the scored" in out
+        assert "Nothing was written." in out
+        assert "evolved_t.py" in out
+        assert "repair_trace.json" not in out  # patched out, so not on disk
+
     def test_renderer_hashes_the_pre_repair_file(self, tmp_path):
         seen = {}
 

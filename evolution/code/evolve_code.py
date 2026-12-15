@@ -22,6 +22,7 @@ from typing import NoReturn
 import click
 from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
 
 from evolution.code.gate import DEFAULT_FLOOR_PATHS, GATE_SCHEMA_VERSION, run_code_gate
 from evolution.code.repair import RepairEngine, build_dspy_proposer
@@ -42,6 +43,8 @@ from evolution.core.deploy_target import (
     EXIT_DEPLOY_TARGET_CHANGED,
     deploy_target_block,
     record_check,
+    record_pr_check,
+    render_refusal,
     text_sha256,
     whole_file_renderer,
 )
@@ -362,11 +365,12 @@ def main(
         console.print(f"  artifacts: [dim]{output_dir}[/dim]")
 
         pr_block = disabled_pr_block()
-        refused = False
+        refusal: BaseException | None = None
         pr_error: Exception | None = None
         if gate.deploy and create_pr_flag:
+            read_sha = text_sha256(base_source)
             deploy_block = deploy_target_block(
-                unit="file", path=tool_relpath, read_sha256=text_sha256(base_source))
+                unit="file", path=tool_relpath, read_sha256=read_sha)
             if result.final_source is not None:
                 against = f"origin/{pr_base_branch}:{tool_relpath}"
                 try:
@@ -382,20 +386,9 @@ def main(
                         deploy_block, writer="create_pr", against=against,
                         found_sha256=None, result="error", reason=message)
                 pr_block = pr_block_from_result(pr_result)
-                if pr_error is not None:
-                    pass
-                elif pr_result.refusal is not None:
-                    refused = True
-                    record_check(
-                        deploy_block, writer="create_pr", against=against,
-                        found_sha256=pr_result.refusal.found_sha256,
-                        result="refused", reason="target_changed")
-                # A base hash exists only once the renderer read and accepted
-                # origin/<base>; a result without one stopped before the check.
-                elif pr_result.status == "created" or pr_result.base_sha256 is not None:
-                    record_check(
-                        deploy_block, writer="create_pr", against=against,
-                        found_sha256=text_sha256(base_source), result="matched")
+                if pr_error is None:
+                    refusal = record_pr_check(
+                        deploy_block, pr_result, against=against, read_sha256=read_sha)
             else:
                 console.print("[yellow]deploy but no final source to PR (unexpected).[/yellow]")
             gate.decision["deploy_target"] = deploy_block
@@ -404,18 +397,26 @@ def main(
 
         if pr_error is not None:
             raise pr_error
-        if refused:
+        if refusal is not None:
+            message = render_refusal(
+                refusal, run_dir=output_dir,
+                kept=[Path("repair_trace.json"), _evolved_name(tool_relpath)],
+            )
+            console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]",
+                                border_style="red"))
             raise SystemExit(EXIT_DEPLOY_TARGET_CHANGED)
         raise SystemExit(0 if gate.deploy else 1)
     finally:
         env.destroy()
 
 
+def _evolved_name(tool_relpath: str) -> Path:
+    return Path(f"evolved_{Path(tool_relpath).name}")
+
+
 def _open_pr(env, tool_relpath, final_source, base_source, decision, output_dir,
              pr_base_branch, pr_branch_prefix, pr_draft, pr_label) -> PRResult:
-    # Save the repaired source as the artifact create_pr copies onto a clean
-    # branch-from-origin (isolating the PR diff to exactly this file).
-    evolved_path = output_dir / f"evolved_{Path(tool_relpath).name}"
+    evolved_path = output_dir / _evolved_name(tool_relpath)
     evolved_path.write_text(final_source)
     trace_path = output_dir / "repair_trace.json"
     import json
@@ -424,7 +425,6 @@ def _open_pr(env, tool_relpath, final_source, base_source, decision, output_dir,
     result = create_pr(
         source_repo_root=env.worktree,
         source_artifact_relpath=tool_relpath,
-        evolved_artifact_path=evolved_path,
         artifact_name=Path(tool_relpath).stem,
         gate_decision=decision,
         metrics={},

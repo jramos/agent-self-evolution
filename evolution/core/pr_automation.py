@@ -1,13 +1,13 @@
 """Open a PR against the source repository after a successful evolve run.
 
-GEPA writes evolved artifacts to ``output/.../evolved_skill.md`` (or the
-tool equivalent). Promoting an evolution to the source repo is otherwise a
-manual copy-branch-commit-push-PR dance; this helper collapses those steps
-into one function.
+Promoting an evolution to the source repo is otherwise a manual
+edit-branch-commit-push-PR dance; this helper collapses those steps into one
+function.
 
 Opt-in only: the CLI flag that wires this in defaults to ``False``. The
-helper is intentionally artifact-agnostic — it takes a relative path and
-content blob, not a skill/tool type discriminator.
+helper is intentionally artifact-agnostic — it takes the artifact's relative
+path and a renderer that produces the committed bytes from
+``origin/<base>``'s copy of that file, not a skill/tool type discriminator.
 """
 
 import hashlib
@@ -160,19 +160,6 @@ def _branch_name(prefix: str, artifact_name: str, timestamp: datetime) -> str:
     ts = timestamp.strftime("%Y%m%d-%H%M%S")
     suffix = secrets.token_hex(2)
     return f"{prefix}{sanitized}-{ts}-{suffix}"
-
-
-def _atomic_copy(src: Path, dst: Path) -> None:
-    # tempfile + os.replace is atomic only when src and dst share a filesystem,
-    # so the tempfile is created under dst.parent.
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    data = src.read_bytes()
-    with tempfile.NamedTemporaryFile(
-        delete=False, dir=str(dst.parent), prefix=".pr_atomic_"
-    ) as tmp:
-        tmp.write(data)
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, dst)
 
 
 def _atomic_write_bytes(dst: Path, data: bytes) -> None:
@@ -338,7 +325,6 @@ def create_pr(
     *,
     source_repo_root: Optional[Path],
     source_artifact_relpath: str,
-    evolved_artifact_path: Path,
     artifact_name: str,
     gate_decision: dict[str, Any],
     metrics: dict[str, Any],
@@ -349,9 +335,9 @@ def create_pr(
     console: Console,
     labels: Optional[list[str]] = None,
     body_override: Optional[str] = None,
-    render_artifact: Optional[Callable[[Optional[bytes]], bytes]] = None,
+    render_artifact: Callable[[Optional[bytes]], bytes],
 ) -> PRResult:
-    """Branch from ``origin/<base>``, copy the evolved artifact in, commit, push,
+    """Branch from ``origin/<base>``, write the rendered artifact, commit, push,
     and open a PR. ``body_override`` replaces the default GEPA-shaped body (used
     by code evolution to carry its own anti-gaming evidence); ``labels`` are
     passed through to ``gh pr create`` (e.g. a ``human-review`` label).
@@ -359,8 +345,8 @@ def create_pr(
     ``render_artifact`` receives ``origin/<base>``'s file bytes (``None`` when
     absent) and returns the bytes to commit; it raises ``DeployTargetChanged``
     when that file is not the one the run scored, which yields a ``skipped``
-    result before any branch exists. Without it, ``evolved_artifact_path`` is
-    copied in as-is.
+    result before any branch exists. Any other renderer exception yields a
+    ``failed`` result, also before any branch exists.
     """
     if source_repo_root is None:
         return PRResult(
@@ -386,23 +372,22 @@ def create_pr(
         return PRResult(status="failed", reason=res)  # type: ignore[arg-type]
 
     # Refuse before branching so a stale base never moves the user's checkout.
-    rendered: Optional[bytes] = None
-    base_sha256: Optional[str] = None
-    if render_artifact is not None:
-        ok, base = _read_base_bytes(source_repo_root, base_branch, source_artifact_relpath)
-        if not ok:
-            return PRResult(status="failed", reason=base)  # type: ignore[arg-type]
-        base_bytes = base if isinstance(base, bytes) else None
-        base_sha256 = hashlib.sha256(base_bytes).hexdigest() if base_bytes is not None else None
-        try:
-            rendered = render_artifact(base_bytes)
-        except DeployTargetChanged as exc:
-            return PRResult(
-                status="skipped",
-                reason=f"base_changed: {exc}",
-                base_sha256=base_sha256,
-                refusal=exc,
-            )
+    ok, base = _read_base_bytes(source_repo_root, base_branch, source_artifact_relpath)
+    if not ok:
+        return PRResult(status="failed", reason=base)  # type: ignore[arg-type]
+    base_bytes = base if isinstance(base, bytes) else None
+    base_sha256 = hashlib.sha256(base_bytes).hexdigest() if base_bytes is not None else None
+    try:
+        rendered = render_artifact(base_bytes)
+    except DeployTargetChanged as exc:
+        return PRResult(
+            status="skipped",
+            reason=f"base_changed: {exc}",
+            base_sha256=base_sha256,
+            refusal=exc,
+        )
+    except Exception as exc:
+        return PRResult(status="failed", reason=f"render failed: {type(exc).__name__}: {exc}")
 
     # 3. Branch from origin/<base>
     branch = _branch_name(branch_prefix, artifact_name, datetime.now())
@@ -415,14 +400,11 @@ def create_pr(
     # 4. Atomic write
     dst = source_repo_root / source_artifact_relpath
     try:
-        if rendered is not None:
-            _atomic_write_bytes(dst, rendered)
-        else:
-            _atomic_copy(evolved_artifact_path, dst)
+        _atomic_write_bytes(dst, rendered)
     except OSError as exc:
         return PRResult(
             status="failed",
-            reason=f"atomic copy failed: {exc}",
+            reason=f"atomic write failed: {exc}",
             branch=branch,
             base_sha256=base_sha256,
         )
