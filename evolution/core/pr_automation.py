@@ -1,15 +1,16 @@
 """Open a PR against the source repository after a successful evolve run.
 
-GEPA writes evolved artifacts to ``output/.../evolved_skill.md`` (or the
-tool equivalent). Promoting an evolution to the source repo is otherwise a
-manual copy-branch-commit-push-PR dance; this helper collapses those steps
-into one function.
+Promoting an evolution to the source repo is otherwise a manual
+edit-branch-commit-push-PR dance; this helper collapses those steps into one
+function.
 
 Opt-in only: the CLI flag that wires this in defaults to ``False``. The
-helper is intentionally artifact-agnostic — it takes a relative path and
-content blob, not a skill/tool type discriminator.
+helper is intentionally artifact-agnostic — it takes the artifact's relative
+path and a renderer that produces the committed bytes from
+``origin/<base>``'s copy of that file, not a skill/tool type discriminator.
 """
 
+import hashlib
 import os
 import re
 import secrets
@@ -18,7 +19,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from rich.console import Console
 
@@ -29,6 +30,7 @@ from evolution.core.deletion_report import (
     has_missing,
     render_section,
 )
+from evolution.core.deploy_target import DeployTargetChanged
 
 _STDERR_TAIL_BYTES = 1024
 _GIT_TIMEOUT_SECONDS = 60
@@ -43,6 +45,8 @@ class PRResult:
     branch: Optional[str] = None
     commit_sha: Optional[str] = None
     url: Optional[str] = None
+    base_sha256: Optional[str] = None
+    refusal: Optional[DeployTargetChanged] = None
 
 
 def disabled_pr_block() -> dict[str, Any]:
@@ -117,6 +121,40 @@ def _run_git(
     return True, result
 
 
+def _read_base_bytes(
+    repo_root: Path, base_branch: str, relpath: str
+) -> tuple[bool, bytes | None | str]:
+    """Read ``relpath`` from ``origin/<base>`` in its checkout form.
+
+    Returns ``(True, None)`` when the path is absent, ``(True, data)`` when
+    present, and ``(False, reason)`` on any git failure. ``--filters`` applies
+    the same smudge and eol conversion a checkout would, so the bytes decode
+    like ``Path.read_text()``.
+    """
+    ref = f"origin/{base_branch}"
+    ok, res = _run_git(["ls-tree", ref, "--", relpath], cwd=repo_root)
+    if not ok:
+        return False, res  # type: ignore[return-value]
+    if not res.stdout.strip():  # type: ignore[union-attr]
+        return True, None
+    try:
+        result = subprocess.run(
+            ["git", "cat-file", "--filters", f"{ref}:{relpath}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=False,
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"git cat-file timed out after {_GIT_TIMEOUT_SECONDS}s"
+    except FileNotFoundError:
+        return False, "git not found on PATH"
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace")
+        return False, f"git cat-file failed: {_tail(stderr)}"
+    return True, result.stdout
+
+
 def _branch_name(prefix: str, artifact_name: str, timestamp: datetime) -> str:
     sanitized = _BRANCH_SANITIZE_RE.sub("-", artifact_name).strip("-")
     ts = timestamp.strftime("%Y%m%d-%H%M%S")
@@ -124,11 +162,8 @@ def _branch_name(prefix: str, artifact_name: str, timestamp: datetime) -> str:
     return f"{prefix}{sanitized}-{ts}-{suffix}"
 
 
-def _atomic_copy(src: Path, dst: Path) -> None:
-    # tempfile + os.replace is atomic only when src and dst share a filesystem,
-    # so the tempfile is created under dst.parent.
+def _atomic_write_bytes(dst: Path, data: bytes) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    data = src.read_bytes()
     with tempfile.NamedTemporaryFile(
         delete=False, dir=str(dst.parent), prefix=".pr_atomic_"
     ) as tmp:
@@ -290,7 +325,6 @@ def create_pr(
     *,
     source_repo_root: Optional[Path],
     source_artifact_relpath: str,
-    evolved_artifact_path: Path,
     artifact_name: str,
     gate_decision: dict[str, Any],
     metrics: dict[str, Any],
@@ -301,11 +335,18 @@ def create_pr(
     console: Console,
     labels: Optional[list[str]] = None,
     body_override: Optional[str] = None,
+    render_artifact: Callable[[Optional[bytes]], bytes],
 ) -> PRResult:
-    """Branch from ``origin/<base>``, copy the evolved artifact in, commit, push,
+    """Branch from ``origin/<base>``, write the rendered artifact, commit, push,
     and open a PR. ``body_override`` replaces the default GEPA-shaped body (used
     by code evolution to carry its own anti-gaming evidence); ``labels`` are
     passed through to ``gh pr create`` (e.g. a ``human-review`` label).
+
+    ``render_artifact`` receives ``origin/<base>``'s file bytes (``None`` when
+    absent) and returns the bytes to commit; it raises ``DeployTargetChanged``
+    when that file is not the one the run scored, which yields a ``skipped``
+    result before any branch exists. Any other renderer exception yields a
+    ``failed`` result, also before any branch exists.
     """
     if source_repo_root is None:
         return PRResult(
@@ -330,31 +371,54 @@ def create_pr(
     if not ok:
         return PRResult(status="failed", reason=res)  # type: ignore[arg-type]
 
+    # Refuse before branching so a stale base never moves the user's checkout.
+    ok, base = _read_base_bytes(source_repo_root, base_branch, source_artifact_relpath)
+    if not ok:
+        return PRResult(status="failed", reason=base)  # type: ignore[arg-type]
+    base_bytes = base if isinstance(base, bytes) else None
+    base_sha256 = hashlib.sha256(base_bytes).hexdigest() if base_bytes is not None else None
+    try:
+        rendered = render_artifact(base_bytes)
+    except DeployTargetChanged as exc:
+        return PRResult(
+            status="skipped",
+            reason=f"base_changed: {exc}",
+            base_sha256=base_sha256,
+            refusal=exc,
+        )
+    except Exception as exc:
+        return PRResult(status="failed", reason=f"render failed: {type(exc).__name__}: {exc}")
+
     # 3. Branch from origin/<base>
     branch = _branch_name(branch_prefix, artifact_name, datetime.now())
     ok, res = _run_git(
         ["checkout", "-b", branch, f"origin/{base_branch}"], cwd=source_repo_root
     )
     if not ok:
-        return PRResult(status="failed", reason=res, branch=branch)  # type: ignore[arg-type]
+        return PRResult(status="failed", reason=res, branch=branch, base_sha256=base_sha256)  # type: ignore[arg-type]
 
-    # 4. Atomic copy
+    # 4. Atomic write
     dst = source_repo_root / source_artifact_relpath
     try:
-        _atomic_copy(evolved_artifact_path, dst)
+        _atomic_write_bytes(dst, rendered)
     except OSError as exc:
-        return PRResult(status="failed", reason=f"atomic copy failed: {exc}", branch=branch)
+        return PRResult(
+            status="failed",
+            reason=f"atomic write failed: {exc}",
+            branch=branch,
+            base_sha256=base_sha256,
+        )
 
     # 5. Stage + commit
     ok, res = _run_git(["add", source_artifact_relpath], cwd=source_repo_root)
     if not ok:
-        return PRResult(status="failed", reason=res, branch=branch)  # type: ignore[arg-type]
+        return PRResult(status="failed", reason=res, branch=branch, base_sha256=base_sha256)  # type: ignore[arg-type]
 
     signal = gate_decision.get("decision_signal", "synthetic")
     message = _commit_message(artifact_name, metrics, signal, gate_decision)
     ok, res = _run_git(["commit", "-m", message], cwd=source_repo_root)
     if not ok:
-        return PRResult(status="failed", reason=res, branch=branch)  # type: ignore[arg-type]
+        return PRResult(status="failed", reason=res, branch=branch, base_sha256=base_sha256)  # type: ignore[arg-type]
 
     ok, res = _run_git(["rev-parse", "HEAD"], cwd=source_repo_root)
     commit_sha: Optional[str] = None
@@ -364,7 +428,7 @@ def create_pr(
     # 6. Push
     ok, res = _run_git(["push", "origin", branch], cwd=source_repo_root)
     if not ok:
-        return PRResult(status="failed", reason=res, branch=branch, commit_sha=commit_sha)  # type: ignore[arg-type]
+        return PRResult(status="failed", reason=res, branch=branch, commit_sha=commit_sha, base_sha256=base_sha256)  # type: ignore[arg-type]
 
     # 7. gh pr create
     title = _commit_message(artifact_name, metrics, signal, gate_decision)
@@ -394,6 +458,7 @@ def create_pr(
             reason=f"gh pr create timed out after {_GH_TIMEOUT_SECONDS}s",
             branch=branch,
             commit_sha=commit_sha,
+            base_sha256=base_sha256,
         )
     except FileNotFoundError:
         return PRResult(
@@ -401,6 +466,7 @@ def create_pr(
             reason="gh not found on PATH",
             branch=branch,
             commit_sha=commit_sha,
+            base_sha256=base_sha256,
         )
     if gh_res.returncode != 0:
         return PRResult(
@@ -408,6 +474,7 @@ def create_pr(
             reason=f"gh pr create failed: {_tail(gh_res.stderr)}",
             branch=branch,
             commit_sha=commit_sha,
+            base_sha256=base_sha256,
         )
 
     url = gh_res.stdout.strip().splitlines()[-1] if gh_res.stdout.strip() else ""
@@ -417,4 +484,5 @@ def create_pr(
         branch=branch,
         commit_sha=commit_sha,
         url=url,
+        base_sha256=base_sha256,
     )

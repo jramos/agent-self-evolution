@@ -7,6 +7,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import json
 import logging
@@ -38,6 +39,16 @@ from evolution.core.saturation_check import (
 from evolution.core.cost_advisor import (
     find_cheaper_alternative as _find_cheaper_alternative,
     render_suggestion_panel as _render_cost_suggestion_panel,
+)
+from evolution.core.deploy_target import (
+    EXIT_DEPLOY_TARGET_CHANGED,
+    DeployRefused,
+    DeployTargetLocked,
+    attempt_deploy_write,
+    deploy_target_block,
+    record_check,
+    record_pr_check,
+    render_refusal,
 )
 from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import (
@@ -79,6 +90,7 @@ from evolution.core.lm_timing_callback import (
 from evolution.core.pr_automation import (
     create_pr,
     disabled_pr_block,
+    PRResult,
     find_git_root,
     pr_block_from_result,
 )
@@ -120,6 +132,7 @@ from evolution.core.holdout_looks import (
     task_holdout_rows,
 )
 from evolution.core.stats import paired_bootstrap
+from evolution.tools.hermes_source import HermesToolSource
 from evolution.tools.neighbor_routing import (
     NeighborRowsMisaligned,
     chosen_tool_reader,
@@ -139,10 +152,12 @@ from evolution.tools.tool_module import (
 )
 from evolution.tools.tool_proposer import BudgetAwareToolProposer
 from evolution.tools.tool_source import (
+    ApplyStatus,
     SentinelParseError,
     ToolManifest,
     ToolSource,
     discover_tool_sources,
+    selector_surface_sha256,
 )
 
 logging.basicConfig(
@@ -351,6 +366,38 @@ def _resolve_source(manifest_path: Path) -> ToolSource:
         f"no ToolSource supports {manifest_path}; "
         f"expected a .json file (MCP manifest) or a directory of .py files (Hermes tools)"
     )
+
+
+def _locked_hermes_apply(
+    source: HermesToolSource,
+    manifest: ToolManifest,
+    manifest_path: Path,
+    tool_name: str,
+    new_description: str,
+    *,
+    expected_sha256: str,
+) -> ApplyStatus:
+    """Apply under the closed-loop validator's lock on the target's directory.
+
+    Another run's validator splices candidates into the same live file and
+    byte-restores it afterwards, which would silently revert this write.
+    """
+    from evolution.validation.validator import ConcurrentRunError, exclusive_target_lock
+
+    lock_dir = manifest.find_tool(tool_name).source_location[0].parent
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(exclusive_target_lock(lock_dir))
+        except ConcurrentRunError as exc:
+            raise DeployTargetLocked(
+                writer="apply",
+                target=str(manifest_path),
+                unit="selector_surface",
+                detail=str(exc),
+            ) from exc
+        return source.apply_evolved(
+            manifest_path, tool_name, new_description, expected_sha256=expected_sha256
+        )
 
 
 def _build_closed_loop_validator_tool(
@@ -1703,37 +1750,91 @@ def evolve(
             for warning in prior_looks_warnings(decision_payload["holdout_looks"]):
                 console.print(f"[yellow]⚠ {warning}[/yellow]")
 
-            # Run PR automation BEFORE writing gate_decision.json so the PR
-            # outcome lands in the same single-write block — calibration
-            # scripts grepping pr_created don't have to special-case a
-            # re-write or missing key.
+            # PR automation and the --apply write both run BEFORE the single
+            # gate_decision.json write, so their outcomes (pr_created,
+            # deploy_target) land in it — calibration scripts grepping them
+            # don't have to special-case a re-write or missing key.
+            held: Optional[BaseException] = None
+            deploy_block: Optional[dict[str, Any]] = None
+            if growth_pass:
+                read_sha = selector_surface_sha256(manifest)
+                deploy_block = deploy_target_block(
+                    unit="selector_surface", path=str(manifest_path), read_sha256=read_sha
+                )
             pr_created_block: dict[str, Any] = disabled_pr_block()
             if growth_pass and create_pr_flag:
-                source_repo_root = find_git_root(manifest_path)
-                source_artifact_relpath = (
-                    str(manifest_path.relative_to(source_repo_root))
-                    if source_repo_root is not None
-                    else str(manifest_path)
-                )
-                pr_result = create_pr(
-                    source_repo_root=source_repo_root,
-                    source_artifact_relpath=source_artifact_relpath,
-                    evolved_artifact_path=evolved_manifest_path,
-                    artifact_name=tool_name,
-                    gate_decision=decision_payload,
-                    metrics={
-                        "baseline_mean": avg_baseline,
-                        "evolved_mean": avg_evolved,
-                        "delta": improvement,
-                    },
-                    base_branch=pr_base_branch,
-                    branch_prefix=pr_branch_prefix,
-                    draft=pr_draft,
-                    allow_dirty=pr_allow_dirty,
-                    console=console,
-                )
+                if isinstance(source, HermesToolSource):
+                    pr_result = PRResult(
+                        status="skipped",
+                        reason=(
+                            "pr_unsupported_source: Python *_SCHEMA sources span several "
+                            "files; use --apply and open the PR by hand"
+                        ),
+                    )
+                    record_check(
+                        deploy_block,
+                        writer="create_pr",
+                        against=str(manifest_path),
+                        found_sha256=None,
+                        result="skipped",
+                        reason="pr_unsupported_source",
+                    )
+                else:
+                    source_repo_root = find_git_root(manifest_path)
+                    source_artifact_relpath = (
+                        str(manifest_path.relative_to(source_repo_root))
+                        if source_repo_root is not None
+                        else str(manifest_path)
+                    )
+                    pr_against = f"origin/{pr_base_branch}:{source_artifact_relpath}"
+                    pr_result = create_pr(
+                        source_repo_root=source_repo_root,
+                        source_artifact_relpath=source_artifact_relpath,
+                        artifact_name=tool_name,
+                        gate_decision=decision_payload,
+                        metrics={
+                            "baseline_mean": avg_baseline,
+                            "evolved_mean": avg_evolved,
+                            "delta": improvement,
+                        },
+                        base_branch=pr_base_branch,
+                        branch_prefix=pr_branch_prefix,
+                        draft=pr_draft,
+                        allow_dirty=pr_allow_dirty,
+                        console=console,
+                        render_artifact=lambda base: source.render_evolved(
+                            base,
+                            tool_name,
+                            evolved_description,
+                            expected_sha256=read_sha,
+                            writer="create_pr",
+                            target=pr_against,
+                        ),
+                    )
+                    held = record_pr_check(
+                        deploy_block, pr_result, against=pr_against, read_sha256=read_sha
+                    )
                 pr_created_block = pr_block_from_result(pr_result)
             decision_payload["pr_created"] = pr_created_block
+
+            if growth_pass:
+                if apply:
+                    if isinstance(source, HermesToolSource):
+                        def write() -> ApplyStatus:
+                            return _locked_hermes_apply(
+                                source, manifest, manifest_path, tool_name,
+                                evolved_description, expected_sha256=read_sha,
+                            )
+                    else:
+                        def write() -> ApplyStatus:
+                            return source.apply_evolved(
+                                manifest_path, tool_name, evolved_description,
+                                expected_sha256=read_sha,
+                            )
+                    held = held or attempt_deploy_write(
+                        deploy_block, writer="apply", against=str(manifest_path), write=write,
+                    )
+                decision_payload["deploy_target"] = deploy_block
 
             gate_path = write_gate_decision(output_dir, decision_payload)
             console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
@@ -1870,13 +1971,10 @@ def evolve(
                 if patch_text and not patch_text.endswith("\n"):
                     sys.stdout.write("\n")
 
-            if apply:
-                source.apply_evolved(
-                    source_path=manifest_path,
-                    evolved_manifest=evolved_manifest,
-                    target_tool=tool_name,
-                    new_description=evolved_description,
-                )
+            apply_checks = [
+                c for c in (deploy_block or {}).get("checks", []) if c["writer"] == "apply"
+            ]
+            if apply_checks and apply_checks[0]["result"] == "matched":
                 console.print(f"  --apply: wrote evolved description to {manifest_path}")
 
             if use_cl_primary:
@@ -1894,6 +1992,10 @@ def evolve(
                     f"\n[yellow]⚠ Evolution did not improve tool description (change: {improvement:+.3f})[/yellow]"
                 )
 
+            if held is not None:
+                if isinstance(held, DeployRefused):
+                    held.run_dir = output_dir
+                raise held
             return metrics
         except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
             logger.error("Run stopped: %s", exc)
@@ -2332,6 +2434,8 @@ def main(
     """Evolve one tool description in an MCP manifest using DSPy + GEPA."""
     if apply_flag and patch_flag:
         raise click.UsageError("--apply and --patch are mutually exclusive")
+    if apply_flag and create_pr_flag:
+        raise click.UsageError("--apply and --create-pr are mutually exclusive")
     if closed_loop_suite_path is not None and closed_loop_hermes_repo is None:
         raise click.UsageError(
             "--closed-loop-during-evolution requires --closed-loop-hermes-repo"
@@ -2402,6 +2506,14 @@ def main(
     except UnpricedModelRefused as exc:
         console.print(Panel(escape(str(exc)), title="[bold]Unpriced model[/bold]", border_style="red"))
         sys.exit(2)
+    except DeployRefused as exc:
+        message = render_refusal(
+            exc,
+            run_dir=exc.run_dir,
+            kept=[Path("evolved_manifest.json"), Path("baseline_manifest.json")],
+        )
+        console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]", border_style="red"))
+        sys.exit(EXIT_DEPLOY_TARGET_CHANGED)
 
 
 if __name__ == "__main__":

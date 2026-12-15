@@ -62,7 +62,7 @@ uv run python -m evolution.tools.evolve_tool \
     --tool search_files --manifest /path/to/your/mcp-tools.json --iterations 5
 ```
 
-Reads the static MCP-shape manifest, evolves one tool's top-level `description` via GEPA, writes to `output/tools/<tool>/<timestamp>/`. `--apply` rewrites the source manifest in place (every non-target tool's description, `inputSchema`, and any `_evolution_metadata` are preserved verbatim); `--patch` emits a unified diff. At evaluation time the agent sees the full rendered manifest, so cross-tool regressions (an evolved description "stealing" a confusable neighbor's selections) surface through the deploy gate.
+Reads the static MCP-shape manifest, evolves one tool's top-level `description` via GEPA, writes to `output/tools/<tool>/<timestamp>/`. `--apply` rewrites the source manifest in place (every non-target tool's description, `inputSchema`, and any `_evolution_metadata` are preserved verbatim, and it refuses if another tool's description changed since the run read the manifest); `--patch` emits a unified diff. At evaluation time the agent sees the full rendered manifest, so cross-tool regressions (an evolved description "stealing" a confusable neighbor's selections) surface through the deploy gate.
 
 **Hermes Agent tools** (Python `*_SCHEMA` dicts): point `--manifest` at the tools directory.
 
@@ -138,7 +138,7 @@ uv run python -m evolution.skills.evolve_skill --skill X --patch | git apply
 uv run python -m evolution.skills.evolve_skill --skill X --create-pr --pr-draft
 ```
 
-`--apply` skips (with a warning) when the source is under Claude Code's read-only plugin cache. `--create-pr` skips cleanly when the source isn't git-backed. **Do not pair `--create-pr` with campaign loops** — every accepted run opens its own PR. The `--pr-*` family (base branch, branch prefix, draft, allow-dirty) is documented in [docs/interfaces.md](interfaces.md).
+`--apply` skips (with a warning) when the source is under Claude Code's read-only plugin cache. `--create-pr` skips cleanly when the source isn't git-backed. A deploy writes only into the baseline it scored: if the target changed after the run read it (`--apply`) or `origin/<base>` differs from it (`--create-pr`), nothing is written, `gate_decision.json` records `deploy_target.refused`, and the run exits 4 with the evolved and baseline files kept for a hand merge. `--apply` and `--create-pr` cannot be combined. **Do not pair `--create-pr` with campaign loops** — every accepted run opens its own PR. The `--pr-*` family (base branch, branch prefix, draft, allow-dirty) is documented in [docs/interfaces.md](interfaces.md).
 
 ## Safety
 

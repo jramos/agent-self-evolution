@@ -65,6 +65,7 @@ def test_real_gepa_closure_uses_installer_catalog(tmp_path):
         runner=runner,
         baseline_text="x",
         deploy_target=tmp_path / "CLAUDE.md",
+        target_region_sha256=None,
     )
     score_task_id = _make_score_task_id(
         backend, tasks_by_id={"t": _task(None)}, layer2_factory=lambda t: None,

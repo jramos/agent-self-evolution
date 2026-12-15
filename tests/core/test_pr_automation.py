@@ -5,16 +5,19 @@ subprocess plus a single integration test against an ephemeral local
 git pair to confirm the real `git`/file-copy choreography works.
 """
 
+import hashlib
 import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from rich.console import Console
 
+from evolution.core.deploy_target import DeployTargetChanged, text_sha256, whole_file_renderer
+
 from evolution.core.pr_automation import (
-    _atomic_copy,
     _branch_name,
     _format_pr_body,
     create_pr,
@@ -30,15 +33,21 @@ def _fail(stderr: str, stdout: str = "") -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(args=[], returncode=1, stdout=stdout, stderr=stderr)
 
 
+_LS_TREE = _ok(stdout="100644 blob abc\tskills/test/SKILL.md\n")
+_CAT_FILE = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"baseline", stderr=b"")
+
+
 def _happy_path_side_effect(pr_url: str = "https://github.com/o/r/pull/42"):
     """Return a side_effect that walks the happy-path subprocess sequence.
 
-    Order mirrors create_pr's orchestration: status, fetch, checkout, add,
-    commit, rev-parse, push, gh pr create.
+    Order mirrors create_pr's orchestration: status, fetch, ls-tree,
+    cat-file --filters, checkout, add, commit, rev-parse, push, gh pr create.
     """
     responses = [
         _ok(stdout=""),               # git status --porcelain (clean)
         _ok(),                         # git fetch
+        _ok(stdout="100644 blob abc\tskills/test/SKILL.md\n"),  # git ls-tree
+        subprocess.CompletedProcess(args=[], returncode=0, stdout=b"baseline", stderr=b""),  # git cat-file
         _ok(),                         # git checkout -b
         _ok(),                         # git add
         _ok(),                         # git commit
@@ -51,15 +60,12 @@ def _happy_path_side_effect(pr_url: str = "https://github.com/o/r/pull/42"):
 
 class TestPRAutomation:
     def _kwargs(self, tmp_path: Path, **overrides):
-        evolved = tmp_path / "evolved.md"
-        evolved.write_text("evolved content")
         source_root = tmp_path / "source"
         (source_root / "skills" / "test").mkdir(parents=True)
         (source_root / "skills" / "test" / "SKILL.md").write_text("baseline")
         defaults = dict(
             source_repo_root=source_root,
             source_artifact_relpath="skills/test/SKILL.md",
-            evolved_artifact_path=evolved,
             artifact_name="test-skill",
             gate_decision={"decision_signal": "synthetic", "decision": "deploy"},
             metrics={"baseline_mean": 0.40, "evolved_mean": 0.55, "delta": 0.15},
@@ -68,6 +74,7 @@ class TestPRAutomation:
             draft=False,
             allow_dirty=False,
             console=Console(),
+            render_artifact=lambda base: b"evolved content",
         )
         defaults.update(overrides)
         return defaults
@@ -80,6 +87,16 @@ class TestPRAutomation:
         assert result.url == "https://github.com/o/r/pull/123"
         assert result.branch.startswith("evolve/test-skill-")
         assert result.commit_sha == "abc1234"
+
+    def test_happy_path_reads_base_before_branching(self, tmp_path: Path):
+        responses = _happy_path_side_effect()
+        with patch("evolution.core.pr_automation.subprocess.run", side_effect=responses) as run:
+            create_pr(**self._kwargs(tmp_path))
+        cmds = [c.args[0] for c in run.call_args_list]
+        assert len(cmds) == 10
+        assert [c[1] for c in cmds[:5]] == ["status", "fetch", "ls-tree", "cat-file", "checkout"]
+        assert cmds[3][:3] == ["git", "cat-file", "--filters"]
+        assert cmds[9][0] == "gh"
 
     def test_skipped_when_source_repo_root_is_none(self, tmp_path: Path):
         with patch("evolution.core.pr_automation.subprocess.run") as run:
@@ -102,6 +119,8 @@ class TestPRAutomation:
         responses = [
             _ok(stdout=" M file.txt\n"),    # dirty status — but ignored
             _ok(),                            # fetch
+            _ok(stdout="100644 blob abc\tskills/test/SKILL.md\n"),  # ls-tree
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=b"baseline", stderr=b""),  # cat-file
             _ok(),                            # checkout
             _ok(),                            # add
             _ok(),                            # commit
@@ -117,7 +136,7 @@ class TestPRAutomation:
     def test_failed_when_gh_not_on_path(self, tmp_path: Path):
         responses = [
             _ok(stdout=""),
-            _ok(), _ok(), _ok(), _ok(),
+            _ok(), _LS_TREE, _CAT_FILE, _ok(), _ok(), _ok(),
             _ok(stdout="abc1234\n"),
             _ok(),
             FileNotFoundError("gh: command not found"),
@@ -132,7 +151,7 @@ class TestPRAutomation:
     def test_failed_when_push_fails_captures_stderr(self, tmp_path: Path):
         responses = [
             _ok(stdout=""),
-            _ok(), _ok(), _ok(), _ok(),
+            _ok(), _LS_TREE, _CAT_FILE, _ok(), _ok(), _ok(),
             _ok(stdout="abc1234\n"),
             _fail(stderr="remote: Permission denied to user@example.com\n"),
         ]
@@ -223,9 +242,6 @@ class TestPRAutomation:
         subprocess.run(["git", "-C", str(clone), "commit", "-m", "seed"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(clone), "push", "-u", "origin", "main"], check=True, capture_output=True)
 
-        evolved = tmp_path / "evolved.md"
-        evolved.write_text("evolved improved content\n")
-
         real_run = subprocess.run
 
         def fake_run(cmd, *args, **kwargs):
@@ -241,7 +257,6 @@ class TestPRAutomation:
             result = create_pr(
                 source_repo_root=clone,
                 source_artifact_relpath="skills/test/SKILL.md",
-                evolved_artifact_path=evolved,
                 artifact_name="test-skill",
                 gate_decision={"decision_signal": "synthetic", "decision": "deploy"},
                 metrics={"baseline_mean": 0.40, "evolved_mean": 0.55, "delta": 0.15},
@@ -250,6 +265,7 @@ class TestPRAutomation:
                 draft=False,
                 allow_dirty=False,
                 console=Console(),
+                render_artifact=lambda base: b"evolved improved content\n",
             )
 
         assert result.status == "created"
@@ -284,23 +300,6 @@ class TestFindGitRoot:
     def test_returns_none_outside_repo(self, tmp_path: Path):
         # tmp_path is fresh and not a git repo
         assert find_git_root(tmp_path / "missing.md") is None
-
-
-class TestAtomicCopy:
-    def test_replaces_existing_file(self, tmp_path: Path):
-        src = tmp_path / "src.md"
-        dst = tmp_path / "dst.md"
-        src.write_text("new")
-        dst.write_text("old")
-        _atomic_copy(src, dst)
-        assert dst.read_text() == "new"
-
-    def test_creates_when_missing(self, tmp_path: Path):
-        src = tmp_path / "src.md"
-        dst = tmp_path / "dst.md"
-        src.write_text("hello")
-        _atomic_copy(src, dst)
-        assert dst.read_text() == "hello"
 
 
 def _deletion_report(n_prose: int = 1) -> dict:
@@ -480,3 +479,176 @@ class TestPRBodyBootstrapInterval:
                           {"lower_bound": 0.0, "upper_bound": 0.1, "confidence": None}):
             body = _format_pr_body({**_PLAIN_DECISION, "bootstrap": bootstrap}, _PLAIN_METRICS)
             assert "- 90% interval:" in body
+
+
+class TestBaseCheck:
+    REL = "skills/demo/SKILL.md"
+
+    @pytest.fixture(autouse=True)
+    def _git_env(self, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+        for who in ("AUTHOR", "COMMITTER"):
+            monkeypatch.setenv(f"GIT_{who}_NAME", "t")
+            monkeypatch.setenv(f"GIT_{who}_EMAIL", "t@t")
+
+    @staticmethod
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def _repo(self, tmp_path: Path, text: str = "v1\n", *, push: bool = True):
+        bare, clone = tmp_path / "remote.git", tmp_path / "clone"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(clone)], check=True, capture_output=True)
+        self._git(clone, "checkout", "-b", "main")
+        (clone / "README.md").write_text("readme\n")
+        self._git(clone, "add", ".")
+        self._git(clone, "commit", "-m", "seed")
+        self._git(clone, "push", "-u", "origin", "main")
+        path = clone / self.REL
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+        self._git(clone, "add", ".")
+        self._git(clone, "commit", "-m", "skill")
+        if push:
+            self._git(clone, "push", "origin", "main")
+        return bare, clone
+
+    def _create(self, clone: Path, tmp_path: Path, render):
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "gh":
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="https://example.invalid/pr/1\n", stderr=""
+                )
+            return real_run(cmd, *args, **kwargs)
+
+        with patch("evolution.core.pr_automation.subprocess.run", side_effect=fake_run):
+            return create_pr(
+                source_repo_root=clone,
+                source_artifact_relpath=self.REL,
+                artifact_name="demo",
+                gate_decision={"decision_signal": "synthetic", "decision": "deploy"},
+                metrics={},
+                base_branch="main",
+                branch_prefix="evolve/",
+                draft=False,
+                allow_dirty=False,
+                console=Console(),
+                render_artifact=render,
+            )
+
+    def _renderer(self, expected: str, new: str):
+        return whole_file_renderer(
+            expected_sha256=text_sha256(expected), new_text=new, target=self.REL
+        )
+
+    def test_stale_base_is_skipped_before_checkout(self, tmp_path: Path):
+        bare, clone = self._repo(tmp_path)
+        other = tmp_path / "other"
+        subprocess.run(
+            ["git", "clone", "-b", "main", str(bare), str(other)], check=True, capture_output=True
+        )
+        v2 = "v1\nStep 3: SECURITY NOTE\n"
+        (other / self.REL).write_text(v2)
+        self._git(other, "commit", "-am", "upstream edit")
+        self._git(other, "push", "origin", "main")
+
+        res = self._create(clone, tmp_path, self._renderer("v1\n", "v1 edited\n"))
+
+        assert res.status == "skipped" and res.reason.startswith("base_changed: ")
+        assert res.refusal.found_sha256 == text_sha256(v2)
+        assert isinstance(res.refusal, DeployTargetChanged)
+        assert res.base_sha256 == hashlib.sha256(v2.encode()).hexdigest()
+        assert self._git(clone, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+        assert self._git(clone, "branch", "--list", "evolve/*") == ""
+        assert self._git(bare, "branch", "--list", "evolve/*") == ""
+
+    def test_matching_base_creates_pr_with_rendered_bytes(self, tmp_path: Path):
+        bare, clone = self._repo(tmp_path)
+        res = self._create(clone, tmp_path, self._renderer("v1\n", "v1 edited\n"))
+        assert res.status == "created"
+        assert res.base_sha256 == hashlib.sha256(b"v1\n").hexdigest()
+        assert self._git(clone, "show", f"HEAD:{self.REL}") == "v1 edited"
+
+    def test_absent_path_at_base_is_refused(self, tmp_path: Path):
+        _, clone = self._repo(tmp_path, push=False)
+        res = self._create(clone, tmp_path, self._renderer("v1\n", "v1 edited\n"))
+        assert res.status == "skipped"
+        assert res.refusal.found_sha256 is None
+        assert "absent" in res.reason
+        assert res.base_sha256 is None
+
+    def test_crlf_checkout_matches(self, tmp_path: Path):
+        _, clone = self._repo(tmp_path)
+        (clone / ".gitattributes").write_text("*.md text eol=crlf\n")
+        self._git(clone, "add", ".")
+        self._git(clone, "commit", "-m", "attrs")
+        self._git(clone, "push", "origin", "main")
+        (clone / self.REL).unlink()
+        self._git(clone, "checkout", "--", self.REL)
+        expected = (clone / self.REL).read_text()
+        res = self._create(clone, tmp_path, self._renderer(expected, "edited\n"))
+        assert res.status == "created", res.reason
+
+    def test_ident_checkout_matches(self, tmp_path: Path):
+        _, clone = self._repo(tmp_path, "id: $Id$\n")
+        (clone / ".gitattributes").write_text("*.md ident\n")
+        self._git(clone, "add", ".")
+        self._git(clone, "commit", "-m", "attrs")
+        self._git(clone, "push", "origin", "main")
+        (clone / self.REL).unlink()
+        self._git(clone, "checkout", "--", self.REL)
+        expected = (clone / self.REL).read_text()
+        assert "$Id:" in expected
+        res = self._create(clone, tmp_path, self._renderer(expected, "edited\n"))
+        assert res.status == "created", res.reason
+
+    def test_git_read_failure_is_failed(self, tmp_path: Path):
+        _, clone = self._repo(tmp_path)
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "ls-tree" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=128, stdout="", stderr="fatal: boom"
+                )
+            return real_run(cmd, *args, **kwargs)
+
+        with patch("evolution.core.pr_automation.subprocess.run", side_effect=fake_run):
+            res = create_pr(
+                source_repo_root=clone,
+                source_artifact_relpath=self.REL,
+                artifact_name="demo",
+                gate_decision={},
+                metrics={},
+                base_branch="main",
+                branch_prefix="evolve/",
+                draft=False,
+                allow_dirty=False,
+                console=Console(),
+                render_artifact=self._renderer("v1\n", "e\n"),
+            )
+        assert res.status == "failed" and "git ls-tree failed" in res.reason
+        assert self._git(clone, "branch", "--list", "evolve/*") == ""
+
+    def test_renderer_error_is_failed_without_branching(self, tmp_path: Path):
+        bare, clone = self._repo(tmp_path)
+        head_before = self._git(clone, "rev-parse", "HEAD")
+
+        def render(base):
+            raise RuntimeError("boom")
+
+        res = self._create(clone, tmp_path, render)
+
+        assert res.status == "failed"
+        assert res.reason.startswith("render failed: RuntimeError: boom")
+        assert res.refusal is None
+        assert res.base_sha256 is None
+        assert self._git(clone, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+        assert self._git(clone, "rev-parse", "HEAD") == head_before
+        assert self._git(clone, "status", "--porcelain") == ""
+        assert self._git(clone, "branch", "--list", "evolve/*") == ""
+        assert self._git(bare, "branch", "--list", "evolve/*") == ""

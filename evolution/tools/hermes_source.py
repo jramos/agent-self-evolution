@@ -8,11 +8,13 @@ lists). Schemas whose description itself is not extractable via AST
 (e.g., built from a function call) are dropped and surfaced through
 ``ToolManifest.dropped_tools`` so callers can see what was skipped.
 
-The write path (``apply_evolved``) splices the evolved description into
-the source file's bytes at the AST-derived span, then atomically
-replaces the file. The replacement is always a single-line ``repr()``-
-quoted literal so it round-trips byte-equal as a value regardless of
-embedded newlines, indent, or quote style. name_ref descriptions
+The write primitive (``splice_entry``) splices the evolved description
+into the source file's bytes at the AST-derived span, then atomically
+replaces the file; ``apply_evolved`` is the deploy entry point, which
+re-parses the tools directory and checks it for drift first. The
+replacement is always a single-line ``repr()``-quoted literal so it
+round-trips byte-equal as a value regardless of embedded newlines,
+indent, or quote style. name_ref descriptions
 modify the resolved constant's assignment rather than the schema
 dict's "description" key.
 """
@@ -22,13 +24,18 @@ from __future__ import annotations
 import ast
 import json
 import logging
-import os
 import re
-import shutil
-import tempfile
 from pathlib import Path
 
-from evolution.tools.tool_source import ToolEntry, ToolManifest
+from evolution.core.deploy_target import DeployTargetChanged, require_unchanged
+from evolution.tools.tool_source import (
+    ApplyStatus,
+    ToolEntry,
+    ToolManifest,
+    _atomic_write_bytes,
+    _plugin_cache_status,
+    selector_surface_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,31 +149,66 @@ class HermesToolSource:
     def apply_evolved(
         self,
         source_path: Path,
-        evolved_manifest: ToolManifest,
         target_tool: str,
         new_description: str,
-    ) -> None:
-        """Write the evolved description back to source.
+        *,
+        expected_sha256: str,
+    ) -> ApplyStatus:
+        """Re-parse ``source_path`` (the tools directory) and splice
+        ``new_description`` into ``target_tool``'s current location, if the
+        manifest's selector surface still hashes to ``expected_sha256``.
 
-        Splices ``new_description`` into the bytes of the file recorded in
-        the target tool's ``source_location``. Other tools' bytes are left
-        verbatim. Refuses to rewrite f-string-described tools — the caller
-        must convert the description to a literal first.
+        Raises ``DeployTargetChanged`` without writing when the directory no
+        longer yields a manifest or the surface changed.
         """
+        source_path = Path(source_path)
+        skipped = _plugin_cache_status(source_path)
+        if skipped is not None:
+            return skipped
         try:
-            entry = evolved_manifest.find_tool(target_tool)
-        except KeyError as exc:
-            raise KeyError(f"target tool {target_tool!r} not in manifest") from exc
+            current = self.find_manifest(source_path)
+        except ValueError:
+            # e.g. the schemas now yield zero tools: no manifest to compare.
+            current = None
+        found_text = selector_surface_text(current) if current is not None else None
+        require_unchanged(
+            writer="apply",
+            target=str(source_path),
+            unit="selector_surface",
+            expected_sha256=expected_sha256,
+            found_text=found_text,
+        )
+        try:
+            entry = current.find_tool(target_tool)
+        except KeyError:
+            # The surface matched, so the target was never in the scored manifest.
+            raise DeployTargetChanged(
+                writer="apply",
+                target=str(source_path),
+                unit="selector_surface",
+                expected_sha256=expected_sha256,
+                found_sha256=expected_sha256,
+            ) from None
+        self.splice_entry(entry, new_description)
+        return "applied"
 
+    def splice_entry(self, entry: ToolEntry, new_description: str) -> None:
+        """Write ``new_description`` at ``entry.source_location``.
+
+        The location must come from a parse of the file as it is now. Other
+        tools' bytes are left verbatim. Refuses to rewrite f-string-described
+        tools (the caller must convert the description to a literal first)
+        and any splice whose output would not parse as Python.
+        """
         if entry.source_kind == "joined_str":
             raise ValueError(
-                f"cannot apply evolved description to tool {target_tool!r}: "
+                f"cannot apply evolved description to tool {entry.name!r}: "
                 f"its description is an f-string. Rewrite the tool to use a "
                 f"literal description and try again."
             )
         if entry.source_location is None:
             raise ValueError(
-                f"tool {target_tool!r} has no source_location; adapter cannot write it back"
+                f"tool {entry.name!r} has no source_location; adapter cannot write it back"
             )
 
         file_path, lineno, col_offset, end_lineno, end_col_offset = entry.source_location
@@ -181,20 +223,15 @@ class HermesToolSource:
 
         replacement = _format_replacement(new_description).encode("utf-8")
         new_bytes = data[:start_offset] + replacement + data[end_offset:]
-
-        # Atomic write: temp file in the same dir, then os.replace.
-        fd, tmp_name = tempfile.mkstemp(dir=file_path.parent, suffix=file_path.suffix)
-        tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(new_bytes)
-            # mkstemp creates files with mode 0600; copy the original mode
-            # so atomic replace doesn't clobber the source file's perms.
-            shutil.copymode(file_path, tmp_path)
-            os.replace(tmp_path, file_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            ast.parse(new_bytes, filename=str(file_path))
+        except SyntaxError as exc:
+            raise RuntimeError(
+                f"Refusing to write {file_path}: spliced output would not parse "
+                f"as Python ({exc}). Original file untouched."
+            ) from exc
+
+        _atomic_write_bytes(file_path, new_bytes)
 
     # ------------------------------------------------------------------
     # Internals

@@ -35,9 +35,17 @@ import click
 import dspy
 from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
 
 from evolution.core.abstention import abstained_reps, abstained_task_reps
 from evolution.core.config import EvolutionConfig
+from evolution.core.deploy_target import (
+    EXIT_DEPLOY_TARGET_CHANGED,
+    DeployRefused,
+    attempt_deploy_write,
+    deploy_target_block,
+    render_refusal,
+)
 from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import (
     HermesProviderError,
@@ -1183,6 +1191,26 @@ def evolve_prompt_section(
         )
         for warning in prior_looks_warnings(decision_payload["holdout_looks"]):
             console.print(f"[yellow]⚠ {warning}[/yellow]")
+    held: Optional[BaseException] = None
+    deploy_block: Optional[dict[str, Any]] = None
+    if deploy:
+        deploy_block = deploy_target_block(
+            unit="section",
+            path=str(backend.deploy_target),
+            read_sha256=backend.target_region_sha256,
+        )
+        (output_dir / "deployed_section.txt").write_text(deployed_text, encoding="utf-8")
+        if apply:
+            # Deploys to the real artifact via the source: hermes prompt_builder.py
+            # constant, or the claude CLAUDE.md region (the only place the user's file is
+            # written — distinct from install_candidate's throwaway validation target).
+            held = attempt_deploy_write(
+                deploy_block,
+                writer="apply",
+                against=str(backend.deploy_target),
+                write=lambda: backend.deploy(section_name, deployed_text),
+            )
+        decision_payload["deploy_target"] = deploy_block
     gate_path = write_gate_decision(output_dir, decision_payload)
     console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
 
@@ -1271,15 +1299,18 @@ def evolve_prompt_section(
             f"evolved {report.evolved.pass_rate:.2f}, "
             f"{report.delta.n_wins}W/{report.delta.n_losses}L)[/green]"
         )
-    if apply:
-        # Deploys to the real artifact via the source: hermes prompt_builder.py
-        # constant, or the claude CLAUDE.md region (the only place the user's file is
-        # written — distinct from install_candidate's throwaway validation target).
-        backend.deploy(section_name, deployed_text)
+    apply_checks = [
+        c for c in (deploy_block or {}).get("checks", []) if c["writer"] == "apply"
+    ]
+    if apply_checks and apply_checks[0]["result"] == "matched":
         console.print(
             f"  [green]✓ Applied {section_name} to {backend.deploy_target}[/green]"
         )
 
+    if held is not None:
+        if isinstance(held, DeployRefused):
+            held.run_dir = output_dir
+        raise held
     return {
         "decision": "deploy",
         "reason": "floor_fallback" if floor_deployed else "passed",
@@ -1454,6 +1485,18 @@ def main(section_name, target, hermes_repo, claude_md, tasks_path, iterations,
     except UnpricedModelRefused as exc:
         console.print(f"[red]✗ Unpriced model: {escape(str(exc))}[/red]")
         sys.exit(2)
+    except DeployRefused as exc:
+        message = render_refusal(
+            exc,
+            run_dir=exc.run_dir,
+            kept=[
+                Path("evolved_section.txt"),
+                Path("baseline_section.txt"),
+                Path("deployed_section.txt"),
+            ],
+        )
+        console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]", border_style="red"))
+        sys.exit(EXIT_DEPLOY_TARGET_CHANGED)
     sys.exit(0 if result["decision"] in {"deploy", "dry_run"} else 1)
 
 

@@ -22,6 +22,7 @@ from typing import NoReturn
 import click
 from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
 
 from evolution.code.gate import DEFAULT_FLOOR_PATHS, GATE_SCHEMA_VERSION, run_code_gate
 from evolution.code.repair import RepairEngine, build_dspy_proposer
@@ -38,7 +39,21 @@ from evolution.core.lm_timing_callback import (
     register_litellm_cost_callback,
     register_litellm_failure_callback,
 )
-from evolution.core.pr_automation import create_pr
+from evolution.core.deploy_target import (
+    EXIT_DEPLOY_TARGET_CHANGED,
+    deploy_target_block,
+    record_check,
+    record_pr_check,
+    render_refusal,
+    text_sha256,
+    whole_file_renderer,
+)
+from evolution.core.pr_automation import (
+    PRResult,
+    create_pr,
+    disabled_pr_block,
+    pr_block_from_result,
+)
 from evolution.core.quality_gate import (
     run_benchmark_hook,
     write_cost_ceiling_abort,
@@ -245,6 +260,7 @@ def main(
         raise SystemExit(2)
 
     try:
+        base_source = env.read_tool(tool_relpath) if create_pr_flag else None
         # Guard the package that actually contains the tool being repaired — not
         # a hardcoded sibling, which would prove nothing about the code measured.
         package = Path(tool_relpath).parts[0]
@@ -341,7 +357,6 @@ def main(
 
         final_diff = env.diff()
         gate.decision["cost_summary"] = COST_LEDGER.summary()
-        write_gate_decision(output_dir, gate.decision)
         write_repair_trace(output_dir, build_repair_trace(
             tool=tool_relpath, visible_test=visible_test, holdout_test=holdout_test,
             result=result, final_diff=final_diff, containment=containment_of(env),
@@ -349,22 +364,59 @@ def main(
         console.print(f"  decision: [bold]{gate.decision['decision']}[/bold] — {gate.reason}")
         console.print(f"  artifacts: [dim]{output_dir}[/dim]")
 
-        if gate.deploy and create_pr_flag and result.final_source is not None:
-            _open_pr(env, tool_relpath, result.final_source, gate.decision, output_dir,
-                     pr_base_branch, pr_branch_prefix, pr_draft, pr_label)
-        elif gate.deploy and create_pr_flag:
-            console.print("[yellow]deploy but no final source to PR (unexpected).[/yellow]")
+        pr_block = disabled_pr_block()
+        refusal: BaseException | None = None
+        pr_error: Exception | None = None
+        if gate.deploy and create_pr_flag:
+            read_sha = text_sha256(base_source)
+            deploy_block = deploy_target_block(
+                unit="file", path=tool_relpath, read_sha256=read_sha)
+            if result.final_source is not None:
+                against = f"origin/{pr_base_branch}:{tool_relpath}"
+                try:
+                    pr_result = _open_pr(
+                        env, tool_relpath, result.final_source, base_source,
+                        gate.decision, output_dir, pr_base_branch, pr_branch_prefix,
+                        pr_draft, pr_label)
+                except Exception as exc:
+                    pr_error = exc
+                    message = f"{type(exc).__name__}: {exc}"
+                    pr_result = PRResult(status="failed", reason=message)
+                    record_check(
+                        deploy_block, writer="create_pr", against=against,
+                        found_sha256=None, result="error", reason=message)
+                pr_block = pr_block_from_result(pr_result)
+                if pr_error is None:
+                    refusal = record_pr_check(
+                        deploy_block, pr_result, against=against, read_sha256=read_sha)
+            else:
+                console.print("[yellow]deploy but no final source to PR (unexpected).[/yellow]")
+            gate.decision["deploy_target"] = deploy_block
+        gate.decision["pr_created"] = pr_block
+        write_gate_decision(output_dir, gate.decision)
 
+        if pr_error is not None:
+            raise pr_error
+        if refusal is not None:
+            message = render_refusal(
+                refusal, run_dir=output_dir,
+                kept=[Path("repair_trace.json"), _evolved_name(tool_relpath)],
+            )
+            console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]",
+                                border_style="red"))
+            raise SystemExit(EXIT_DEPLOY_TARGET_CHANGED)
         raise SystemExit(0 if gate.deploy else 1)
     finally:
         env.destroy()
 
 
-def _open_pr(env, tool_relpath, final_source, decision, output_dir,
-             pr_base_branch, pr_branch_prefix, pr_draft, pr_label) -> None:
-    # Save the repaired source as the artifact create_pr copies onto a clean
-    # branch-from-origin (isolating the PR diff to exactly this file).
-    evolved_path = output_dir / f"evolved_{Path(tool_relpath).name}"
+def _evolved_name(tool_relpath: str) -> Path:
+    return Path(f"evolved_{Path(tool_relpath).name}")
+
+
+def _open_pr(env, tool_relpath, final_source, base_source, decision, output_dir,
+             pr_base_branch, pr_branch_prefix, pr_draft, pr_label) -> PRResult:
+    evolved_path = output_dir / _evolved_name(tool_relpath)
     evolved_path.write_text(final_source)
     trace_path = output_dir / "repair_trace.json"
     import json
@@ -373,7 +425,6 @@ def _open_pr(env, tool_relpath, final_source, decision, output_dir,
     result = create_pr(
         source_repo_root=env.worktree,
         source_artifact_relpath=tool_relpath,
-        evolved_artifact_path=evolved_path,
         artifact_name=Path(tool_relpath).stem,
         gate_decision=decision,
         metrics={},
@@ -384,11 +435,17 @@ def _open_pr(env, tool_relpath, final_source, decision, output_dir,
         console=console,
         labels=[pr_label] if pr_label else None,
         body_override=body,
+        render_artifact=whole_file_renderer(
+            expected_sha256=text_sha256(base_source),
+            new_text=final_source,
+            target=f"origin/{pr_base_branch}:{tool_relpath}",
+        ),
     )
     if result.status == "created":
         console.print(f"  [green]✓ PR opened:[/green] {result.url}")
     else:
         console.print(f"  [yellow]PR {result.status}:[/yellow] {result.reason}")
+    return result
 
 
 if __name__ == "__main__":

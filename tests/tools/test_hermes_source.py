@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from evolution.core.deploy_target import DeployTargetChanged
 from evolution.tools.hermes_source import HermesToolSource
-from evolution.tools.tool_source import ToolManifest
+from evolution.tools.tool_source import ToolManifest, selector_surface_sha256
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 HERMES_SHAPE = FIXTURES / "hermes_shape"
@@ -169,12 +170,12 @@ class TestApplyEvolved:
         original_size = (hermes_fixture_copy / "simple_tool.py").stat().st_size
 
         new_desc = "An entirely new description for the simple tool."
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="simple_tool",
             new_description=new_desc,
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         # Re-parse and verify the description landed.
         reparsed = source.find_manifest(hermes_fixture_copy)
@@ -195,12 +196,12 @@ class TestApplyEvolved:
         a_bytes_before = _bytes_at(a_loc_before[0], a_loc_before)
         c_bytes_before = _bytes_at(c_loc_before[0], c_loc_before)
 
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="list_tool_b",
             new_description="Rewritten middle tool description.",
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         # Re-parse and look up untouched tools by their fresh source_locations.
         reparsed = source.find_manifest(hermes_fixture_copy)
@@ -216,12 +217,12 @@ class TestApplyEvolved:
         manifest = source.find_manifest(hermes_fixture_copy)
 
         new_desc = "A single replacement string for the multi-line concat tool."
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="multi_line_concat",
             new_description=new_desc,
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         file_text = (hermes_fixture_copy / "multi_line_concat_tool.py").read_text()
         # Parenthesized concat is gone (no quoted line followed by another
@@ -243,12 +244,12 @@ class TestApplyEvolved:
         manifest = source.find_manifest(hermes_fixture_copy)
 
         new_desc = "Replaced constant body text."
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="name_ref_tool",
             new_description=new_desc,
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         file_text = (hermes_fixture_copy / "name_ref_tool.py").read_text()
         # Schema dict still references the constant by name, unchanged.
@@ -267,24 +268,24 @@ class TestApplyEvolved:
         with pytest.raises(ValueError, match="f-string"):
             source.apply_evolved(
                 source_path=hermes_fixture_copy,
-                evolved_manifest=manifest,
                 target_tool="f_string_tool",
                 new_description="should not be written",
+                expected_sha256=selector_surface_sha256(manifest),
             )
 
         assert (hermes_fixture_copy / "f_string_tool.py").read_text() == original_text
 
-    def test_apply_evolved_raises_keyerror_for_unknown_target(
+    def test_apply_evolved_refuses_unknown_target(
         self, hermes_fixture_copy: Path
     ):
         source = HermesToolSource(hermes_fixture_copy)
         manifest = source.find_manifest(hermes_fixture_copy)
-        with pytest.raises(KeyError, match="nonexistent_tool"):
+        with pytest.raises(DeployTargetChanged):
             source.apply_evolved(
                 source_path=hermes_fixture_copy,
-                evolved_manifest=manifest,
                 target_tool="nonexistent_tool",
                 new_description="anything",
+                expected_sha256=selector_surface_sha256(manifest),
             )
 
     def test_apply_evolved_handles_internal_quotes_in_new_description(
@@ -294,12 +295,12 @@ class TestApplyEvolved:
         manifest = source.find_manifest(hermes_fixture_copy)
 
         tricky = 'a "tricky" string with \'mixed\' quotes'
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="simple_tool",
             new_description=tricky,
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         reparsed = source.find_manifest(hermes_fixture_copy)
         assert reparsed.find_tool("simple_tool").description == tricky
@@ -314,14 +315,14 @@ class TestApplyEvolved:
         def boom(src, dst):
             raise OSError("simulated replace failure")
 
-        monkeypatch.setattr("evolution.tools.hermes_source.os.replace", boom)
+        monkeypatch.setattr("evolution.tools.tool_source.os.replace", boom)
 
         with pytest.raises(OSError, match="simulated replace failure"):
             source.apply_evolved(
                 source_path=hermes_fixture_copy,
-                evolved_manifest=manifest,
                 target_tool="simple_tool",
                 new_description="never written",
+                expected_sha256=selector_surface_sha256(manifest),
             )
 
         # Original file is untouched and no temp file leftover.
@@ -333,12 +334,12 @@ class TestApplyEvolved:
         manifest = source.find_manifest(hermes_fixture_copy)
 
         long_desc = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. " * 20
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="simple_tool",
             new_description=long_desc,
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         # No temp files lying around.
         for path in hermes_fixture_copy.iterdir():
@@ -365,12 +366,12 @@ class TestApplyEvolved:
         end_byte = _compute_byte_offset(original_text, end_lineno, end_col)
 
         new_desc = "Replacement description for list_tool_b."
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="list_tool_b",
             new_description=new_desc,
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         new_bytes = target_file.read_bytes()
         new_text = new_bytes.decode("utf-8")
@@ -397,12 +398,12 @@ class TestApplyEvolved:
         source = HermesToolSource(hermes_fixture_copy)
         manifest = source.find_manifest(hermes_fixture_copy)
 
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="nonascii_tool",
             new_description="New ASCII-only replacement description.",
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         # File must still parse cleanly.
         file_path = hermes_fixture_copy / "nonascii_tool.py"
@@ -428,12 +429,12 @@ class TestApplyEvolved:
         # Confirm the fixture actually contains the multi-byte em-dash.
         assert "\xe2\x80\x94".encode("latin-1") in original_nonascii_bytes
 
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="simple_tool",
             new_description="Replacement that has nothing to do with nonascii_tool.",
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         assert nonascii_path.read_bytes() == original_nonascii_bytes
 
@@ -452,12 +453,12 @@ class TestApplyEvolved:
             "Paragraph two follows.\n\n"
             "Third paragraph."
         )
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="simple_tool",
             new_description=multi_line_desc,
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         new_manifest = source.find_manifest(hermes_fixture_copy)
         new_entry = new_manifest.find_tool("simple_tool")
@@ -481,12 +482,12 @@ class TestApplyEvolved:
         original_mode = stat.S_IMODE(file_path.stat().st_mode)
         assert original_mode == 0o644
 
-        source.apply_evolved(
+        assert source.apply_evolved(
             source_path=hermes_fixture_copy,
-            evolved_manifest=manifest,
             target_tool="simple_tool",
             new_description="new description",
-        )
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
 
         new_mode = stat.S_IMODE(file_path.stat().st_mode)
         assert new_mode == original_mode, (
@@ -513,3 +514,99 @@ class TestSidecarMetadata:
 
         manifest = HermesToolSource(copied).find_manifest(copied)
         assert manifest.confusable_neighbors == {}
+
+
+class TestApplyEvolvedDriftCheck:
+    def _apply(self, tools_dir: Path, sha: str, new: str = "Fresh description.") -> str:
+        return HermesToolSource(tools_dir).apply_evolved(
+            source_path=tools_dir,
+            target_tool="simple_tool",
+            new_description=new,
+            expected_sha256=sha,
+        )
+
+    def _sha(self, tools_dir: Path) -> str:
+        return selector_surface_sha256(HermesToolSource(tools_dir).find_manifest(tools_dir))
+
+    def test_line_shift_splices_at_fresh_offsets(self, hermes_fixture_copy: Path):
+        import ast as _ast
+
+        sha = self._sha(hermes_fixture_copy)
+        target = hermes_fixture_copy / "simple_tool.py"
+        target.write_text('"""Header."""\n' + target.read_text())
+
+        assert self._apply(hermes_fixture_copy, sha) == "applied"
+
+        _ast.parse(target.read_bytes())
+        assert target.read_text().splitlines()[0] == '"""Header."""'
+        reread = HermesToolSource(hermes_fixture_copy).find_manifest(hermes_fixture_copy)
+        assert reread.find_tool("simple_tool").description == "Fresh description."
+
+    def test_neighbour_description_edit_in_another_file_refuses(self, hermes_fixture_copy: Path):
+        sha = self._sha(hermes_fixture_copy)
+        neighbour = hermes_fixture_copy / "list_tools.py"
+        text = neighbour.read_text()
+        manifest = HermesToolSource(hermes_fixture_copy).find_manifest(hermes_fixture_copy)
+        old = manifest.find_tool("list_tool_a").description
+        assert old in text
+        neighbour.write_text(text.replace(old, old + " Edited."))
+        target_before = (hermes_fixture_copy / "simple_tool.py").read_bytes()
+
+        with pytest.raises(DeployTargetChanged):
+            self._apply(hermes_fixture_copy, sha)
+        assert (hermes_fixture_copy / "simple_tool.py").read_bytes() == target_before
+
+    def test_unrelated_code_edit_is_applied(self, hermes_fixture_copy: Path):
+        sha = self._sha(hermes_fixture_copy)
+        target = hermes_fixture_copy / "simple_tool.py"
+        target.write_text(target.read_text() + "\n\ndef helper():\n    pass\n")
+
+        assert self._apply(hermes_fixture_copy, sha) == "applied"
+        assert target.read_text().endswith("def helper():\n    pass\n")
+        reread = HermesToolSource(hermes_fixture_copy).find_manifest(hermes_fixture_copy)
+        assert reread.find_tool("simple_tool").description == "Fresh description."
+
+    def test_parse_guard_leaves_file_untouched(self, hermes_fixture_copy: Path, monkeypatch):
+        from evolution.tools import hermes_source
+
+        sha = self._sha(hermes_fixture_copy)
+        target = hermes_fixture_copy / "simple_tool.py"
+        before = target.read_bytes()
+        files_before = set(hermes_fixture_copy.iterdir())
+        monkeypatch.setattr(hermes_source, "_format_replacement", lambda _d: "'unterminated")
+
+        with pytest.raises(RuntimeError, match="would not parse"):
+            self._apply(hermes_fixture_copy, sha)
+        assert target.read_bytes() == before
+        assert set(hermes_fixture_copy.iterdir()) == files_before
+
+    def test_plugin_cache_returns_skipped(self, tmp_path: Path):
+        tools_dir = tmp_path / ".claude" / "plugins" / "cache" / "hermes_shape"
+        shutil.copytree(HERMES_SHAPE, tools_dir)
+        before = (tools_dir / "simple_tool.py").read_bytes()
+
+        assert self._apply(tools_dir, self._sha(tools_dir)) == "skipped_plugin_cache"
+        assert (tools_dir / "simple_tool.py").read_bytes() == before
+
+    def test_no_manifest_refuses_absent(self, hermes_fixture_copy: Path):
+        sha = self._sha(hermes_fixture_copy)
+        for py_file in hermes_fixture_copy.glob("*.py"):
+            if "_SCHEMA" in py_file.read_text():
+                py_file.unlink()
+
+        with pytest.raises(DeployTargetChanged) as excinfo:
+            self._apply(hermes_fixture_copy, sha)
+        assert excinfo.value.found_sha256 is None
+
+    def test_dir_yielding_zero_tools_refuses_absent(self, hermes_fixture_copy: Path):
+        sha = self._sha(hermes_fixture_copy)
+        for py_file in hermes_fixture_copy.glob("*.py"):
+            py_file.unlink()
+        built = hermes_fixture_copy / "built_tool.py"
+        built.write_text('BUILT_SCHEMA = {"name": "built", "description": make_desc()}\n')
+        assert HermesToolSource(hermes_fixture_copy).supports(hermes_fixture_copy)
+
+        with pytest.raises(DeployTargetChanged) as excinfo:
+            self._apply(hermes_fixture_copy, sha)
+        assert excinfo.value.found_sha256 is None
+        assert built.read_text() == 'BUILT_SCHEMA = {"name": "built", "description": make_desc()}\n'

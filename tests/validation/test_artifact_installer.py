@@ -327,3 +327,119 @@ class TestHermesPromptSectionInstaller:
         good = tmp_path / "good.cl_backup"
         good.write_text("X = 'ok'\n")
         installer.verify_backup(good)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# HermesToolDescriptionInstaller against a real ClosedLoopValidator
+# ---------------------------------------------------------------------------
+
+_TWO_SCHEMA_MODULE = '''\
+READ_FILE_SCHEMA = {
+    "name": "read_file",
+    "description": "Read a file.",
+    "parameters": {"type": "object", "properties": {}, "required": []},
+}
+
+WRITE_FILE_SCHEMA = {
+    "name": "write_file",
+    "description": "Write a file.",
+    "parameters": {"type": "object", "properties": {}, "required": []},
+}
+'''
+
+
+class TestHermesToolDescriptionInstallerIntegration:
+    def _repo(self, tmp_path: Path) -> Path:
+        root = tmp_path / "hermes"
+        (root / "tools").mkdir(parents=True)
+        (root / "tools" / "file_tools.py").write_text(_TWO_SCHEMA_MODULE)
+        return root
+
+    def test_validator_round_trip_restores_live_file(self, tmp_path):
+        from evolution.tools.hermes_source import HermesToolSource
+        from evolution.validation.agent_runner import AgentRunResult
+        from evolution.validation.task import TaskSuite
+        from evolution.validation.validator import ClosedLoopValidator, ValidationInputs
+
+        root = self._repo(tmp_path)
+        live = root / "tools" / "file_tools.py"
+        original = live.read_bytes()
+
+        suite_path = tmp_path / "suite.jsonl"
+        suite_path.write_text("".join(
+            json.dumps({"task_id": f"t{i}", "user_message": "read it", "expected_tools": ["read_file"]})
+            + "\n"
+            for i in range(2)
+        ))
+        baseline = tmp_path / "baseline_file_tools.py"
+        baseline.write_text(_TWO_SCHEMA_MODULE)
+        evolved = tmp_path / "evolved_manifest.json"
+        evolved.write_text(json.dumps({"tools": [
+            {"name": "read_file", "description": "Evolved read.", "inputSchema": {}},
+            {"name": "write_file", "description": "Write a file.", "inputSchema": {}},
+        ]}))
+
+        seen: list[str] = []
+
+        class _RecordingRunner:
+            def run(self, ctx):
+                manifest = HermesToolSource(root / "tools").find_manifest(root / "tools")
+                seen.append(manifest.find_tool("read_file").description)
+                return AgentRunResult(
+                    tool_calls_seq=["read_file"], final_text_tail="ok",
+                    duration_seconds=0.1, model_name="test-model",
+                )
+
+        validator = ClosedLoopValidator(
+            installer=HermesToolDescriptionInstaller(root, "read_file"),
+            runner=_RecordingRunner(),
+            reps=1,
+        )
+        validator.validate(ValidationInputs(
+            tool_name="read_file",
+            suite=TaskSuite.from_jsonl(suite_path),
+            baseline_artifact=baseline,
+            evolved_artifact=evolved,
+        ))
+
+        assert seen == ["Read a file.", "Read a file.", "Evolved read.", "Evolved read."]
+        assert live.read_bytes() == original
+        assert not list((root / "tools").glob("*.cl_backup"))
+        assert not list((root / "tools").glob("*.bak"))
+
+    def test_install_uses_fresh_offsets_after_line_shift(self, tmp_path):
+        import ast
+
+        from evolution.tools.hermes_source import HermesToolSource
+
+        root = self._repo(tmp_path)
+        installer = HermesToolDescriptionInstaller(root, "read_file")
+        live = root / "tools" / "file_tools.py"
+        live.write_text('"""Header."""\n' + live.read_text())
+        evolved = tmp_path / "evolved_manifest.json"
+        evolved.write_text(json.dumps({"tools": [
+            {"name": "read_file", "description": "Evolved read.", "inputSchema": {}},
+        ]}))
+
+        installer.install(evolved)
+
+        ast.parse(live.read_bytes())
+        assert live.read_text().splitlines()[0] == '"""Header."""'
+        manifest = HermesToolSource(root / "tools").find_manifest(root / "tools")
+        assert manifest.find_tool("read_file").description == "Evolved read."
+        assert manifest.find_tool("write_file").description == "Write a file."
+
+    def test_install_reports_a_tool_missing_from_the_live_manifest(self, tmp_path):
+        root = self._repo(tmp_path)
+        installer = HermesToolDescriptionInstaller(root, "read_file")
+        live = root / "tools" / "file_tools.py"
+        live.write_text(live.read_text().replace('"name": "read_file"', '"name": "load_file"'))
+        before = live.read_bytes()
+        evolved = tmp_path / "evolved_manifest.json"
+        evolved.write_text(json.dumps({"tools": [
+            {"name": "read_file", "description": "Evolved read.", "inputSchema": {}},
+        ]}))
+
+        with pytest.raises(KeyError, match="target tool 'read_file' not in manifest"):
+            installer.install(evolved)
+        assert live.read_bytes() == before

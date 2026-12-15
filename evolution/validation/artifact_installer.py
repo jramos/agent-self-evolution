@@ -113,12 +113,11 @@ class HermesToolDescriptionInstaller:
             raise FileNotFoundError(
                 "live Hermes manifest disappeared between init and install"
             )
-        self._source.apply_evolved(
-            source_path=self.target_path,
-            evolved_manifest=live_manifest,
-            target_tool=self.tool_name,
-            new_description=new_description,
-        )
+        try:
+            entry = live_manifest.find_tool(self.tool_name)
+        except KeyError as exc:
+            raise KeyError(f"target tool {self.tool_name!r} not in manifest") from exc
+        self._source.splice_entry(entry, new_description)
         return sha256_of(self.target_path)
 
     def verify_backup(self, backup_path: Path) -> None:
