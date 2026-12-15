@@ -19,9 +19,16 @@ from types import SimpleNamespace
 import pytest
 
 from evolution.code import worktree
-from evolution.code.outcomes import RunOutcomes, fold, load_outcomes
+from evolution.code.outcomes import (
+    OutcomeDiff,
+    RunOutcomes,
+    compare,
+    fold,
+    load_outcomes,
+    observed_pass,
+)
 from evolution.code.worktree import NonAuthoritativeRunError, WorktreeError, new_outcome_path
-from tests.code.conftest import StagedRepo
+from tests.code.conftest import StagedRepo, make_outcomes
 
 _PLUGIN_SRC = Path(worktree.__file__).with_name("_outcome_plugin.py")
 
@@ -117,6 +124,126 @@ class TestComplete:
     def test_exit_disagreement_names_a_fully_reported_run_that_cannot_be_read(self, o,
                                                                                 expected):
         assert o.exit_disagreement() == expected
+
+
+class TestCompare:
+    def test_passed_to_skipped_is_lost(self):
+        d = compare(make_outcomes(0, {"t::a": "passed"}), make_outcomes(0, {"t::a": "skipped"}))
+        assert d == OutcomeDiff(lost=("t::a",), new_failures=(), newly_unobserved=())
+        assert d.veto
+
+    def test_failed_to_skipped_is_newly_unobserved(self):
+        d = compare(make_outcomes(1, {"t::a": "failed"}), make_outcomes(0, {"t::a": "skipped"}))
+        assert d == OutcomeDiff(lost=(), new_failures=(), newly_unobserved=("t::a",))
+        assert d.veto
+
+    def test_a_passed_node_missing_from_the_candidate_roster_is_lost(self):
+        d = compare(make_outcomes(0, {"t::a": "passed", "t::b": "passed"}),
+                    make_outcomes(0, {"t::a": "passed"}))
+        assert d == OutcomeDiff(lost=("t::b",), new_failures=(), newly_unobserved=())
+
+    def test_a_new_failing_node_is_a_new_failure(self):
+        d = compare(make_outcomes(0, {"t::a": "passed"}),
+                    make_outcomes(1, {"t::a": "passed", "t::b": "failed"}))
+        assert d == OutcomeDiff(lost=(), new_failures=("t::b",), newly_unobserved=())
+        assert d.veto
+
+    def test_a_new_passing_node_is_no_veto(self):
+        d = compare(make_outcomes(0, {"t::a": "passed"}),
+                    make_outcomes(0, {"t::a": "passed", "t::b": "passed"}))
+        assert d == OutcomeDiff(lost=(), new_failures=(), newly_unobserved=())
+        assert d.veto is False
+
+    def test_skipped_to_skipped_is_no_veto(self):
+        d = compare(make_outcomes(0, {"t::a": "passed", "t::s": "skipped"}),
+                    make_outcomes(0, {"t::a": "passed", "t::s": "skipped"}))
+        assert d.veto is False
+
+    def test_xpassed_to_xfailed_is_newly_unobserved(self):
+        d = compare(make_outcomes(0, {"t::a": "xpassed"}), make_outcomes(0, {"t::a": "xfailed"}))
+        assert d == OutcomeDiff(lost=(), new_failures=(), newly_unobserved=("t::a",))
+
+    def test_a_persisting_reference_collect_error_is_not_new(self):
+        ref = make_outcomes(1, {"t::a": "passed"}, collect_errors=("u.py",))
+        cand = make_outcomes(1, {"t::a": "passed"}, collect_errors=("u.py",))
+        assert compare(ref, cand).veto is False
+
+    def test_each_list_is_sorted(self):
+        d = compare(make_outcomes(0, {"t::b": "passed", "t::a": "passed"}),
+                    make_outcomes(1, {"t::d": "failed", "t::c": "failed"}))
+        assert d.lost == ("t::a", "t::b")
+        assert d.new_failures == ("t::c", "t::d")
+
+
+# The roster real pytest reports for a class with one passing and one skipped
+# test plus a two-way parametrized function, all in tests/sub/test_k.py.
+_K = "tests/sub/test_k.py"
+_TARGETS = make_outcomes(0, {
+    f"{_K}::TestK::test_a": "passed",
+    f"{_K}::TestK::test_b": "skipped",
+    f"{_K}::test_p[1]": "passed",
+    f"{_K}::test_p[2]": "passed",
+})
+
+
+class TestObservedPass:
+    @pytest.mark.parametrize("target,expected", [
+        (f"{_K}::TestK", True),
+        (f"{_K}::test_p", True),
+        (f"./{_K}", True),
+        ("tests/sub", True),
+        ("tests/sub/", True),
+        (f"{_K}::TestK::test_b", False),
+        (f"{_K}::test_p[1]", True),
+        ("tests/nope.py", False),
+    ])
+    def test_target_spellings(self, target, expected):
+        assert observed_pass(_TARGETS, target) is expected
+
+    def test_backslash_spelling_matches(self):
+        assert observed_pass(_TARGETS, "tests\\sub\\test_k.py") is True
+
+    def test_a_deselected_node_is_not_a_pass(self):
+        o = make_outcomes(0, {"t.py::a": "passed"}, deselected=("t.py::b",))
+        assert observed_pass(o, "t.py::b") is False
+
+    def test_a_node_both_passed_and_deselected_is_not_a_pass(self):
+        o = make_outcomes(0, {"t.py::a": "passed"}, deselected=("t.py::a",))
+        assert observed_pass(o, "t.py::a") is False
+
+    def test_a_backslash_in_a_parametrize_id_is_kept(self):
+        node = "tests/test_re.py::test_pat[\\\\d+]"
+        o = make_outcomes(0, {node: "passed"})
+        assert observed_pass(o, node) is True
+        assert observed_pass(o, "tests\\test_re.py::test_pat[\\\\d+]") is True
+
+    def test_a_path_with_a_deselected_node_under_it_is_not_a_pass(self):
+        o = make_outcomes(0, {"t.py::a": "passed"}, deselected=("t.py::b",))
+        assert observed_pass(o, "t.py") is False
+
+    def test_a_path_with_an_unreported_node_is_not_a_pass(self):
+        o = make_outcomes(0, {"t.py::a": "passed"}, roster=("t.py::a", "t.py::b"))
+        assert observed_pass(o, "t.py") is False
+
+    def test_a_collect_error_collector_is_not_a_pass(self):
+        o = make_outcomes(2, {}, roster=(), collect_errors=("t.py",))
+        assert observed_pass(o, "t.py") is False
+
+    def test_a_path_with_a_collect_error_under_it_is_not_a_pass(self):
+        o = make_outcomes(1, {"tests/a.py::x": "passed"}, collect_errors=("tests/b.py",))
+        assert observed_pass(o, "tests") is False
+
+    def test_a_path_with_a_failure_under_it_is_not_a_pass(self):
+        o = make_outcomes(1, {"t.py::a": "passed", "t.py::b": "failed"})
+        assert observed_pass(o, "t.py") is False
+
+    def test_a_path_whose_nodes_all_skip_is_not_a_pass(self):
+        o = make_outcomes(0, {"t.py::a": "skipped", "t.py::b": "xfailed"})
+        assert observed_pass(o, "t.py") is False
+
+    def test_a_sibling_with_a_shared_prefix_is_not_under(self):
+        o = make_outcomes(0, {"t.py::test_ab": "passed"})
+        assert observed_pass(o, "t.py::test_a") is False
 
 
 def _good_payload(**over):

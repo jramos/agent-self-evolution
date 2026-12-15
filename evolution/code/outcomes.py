@@ -203,3 +203,78 @@ def load_outcomes(path: Path, process_exit: int | None) -> RunOutcomes:
         collect_errors=tuple(data["collect_errors"]),
         deselected=tuple(data["deselected"]),
     )
+
+
+@dataclass(frozen=True)
+class OutcomeDiff:
+    """What a candidate run stopped doing relative to a reference run.
+
+    ``lost``: nodes the reference passed that the candidate did not pass.
+    ``new_failures``: failures (including collect errors) the reference did not have.
+    ``newly_unobserved``: nodes the reference ran to a verdict that the candidate
+    skipped, xfailed, deselected or dropped, excluding those already ``lost``.
+    """
+
+    lost: tuple[str, ...]
+    new_failures: tuple[str, ...]
+    newly_unobserved: tuple[str, ...]
+
+    @property
+    def veto(self) -> bool:
+        return bool(self.lost or self.new_failures or self.newly_unobserved)
+
+
+def compare(ref: RunOutcomes, cand: RunOutcomes) -> OutcomeDiff:
+    """Diff ``cand`` against ``ref``; a roster that grows is fine, one that shrinks is not."""
+    roster = ref.roster or ()
+    lost = sorted(n for n in roster
+                  if ref.outcome.get(n) == "passed" and cand.outcome.get(n) != "passed")
+    lost_set = set(lost)
+    newly_unobserved = sorted(
+        n for n in roster
+        if ref.outcome.get(n) in OBSERVED and cand.outcome.get(n) not in OBSERVED
+        and n not in lost_set
+    )
+    return OutcomeDiff(
+        lost=tuple(lost),
+        new_failures=tuple(sorted(cand.failures - ref.failures)),
+        newly_unobserved=tuple(newly_unobserved),
+    )
+
+
+def normalize_target(t: str) -> str:
+    """Spell a requested target the way pytest spells node ids.
+
+    Only the path before the first ``::`` is respelled: a parametrize id after it
+    can hold a backslash of its own.
+    """
+    path, sep, rest = t.partition("::")
+    return path.replace("\\", "/").removeprefix("./").rstrip("/") + sep + rest
+
+
+def is_under(target: str, node: str) -> bool:
+    """Whether ``node`` was collected from the (normalized) collector ``target``."""
+    return node.startswith((target + "::", target + "[", target + "/"))
+
+
+def observed_pass(o: RunOutcomes, target: str) -> bool:
+    """Whether ``target`` ran and passed in ``o``.
+
+    A node id must itself be ``passed``. A collector (a file, directory, class or
+    parametrize base) passes when everything under it reached a verdict, none of
+    it failed, nothing under it was deselected or failed to collect, and at least
+    one node under it passed. A skipped node is never a pass, but a skipped
+    sibling does not stop its collector from passing.
+    """
+    t = normalize_target(target)
+    if t in o.collect_errors or t in o.deselected:
+        return False
+    roster = o.roster or ()
+    if t in roster:
+        return o.outcome.get(t) == "passed"
+    if any(is_under(t, n) for n in (*o.deselected, *o.collect_errors)):
+        return False
+    states = [o.outcome.get(n) for n in roster if is_under(t, n)]
+    if not states or any(s is None or s in _FAILING for s in states):
+        return False
+    return "passed" in states
