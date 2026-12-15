@@ -40,6 +40,25 @@ def test_noise_tolerances_multiplier_scales():
     assert aggregate == pytest.approx(0.4)
 
 
+def test_tolerances_are_fractions():
+    sidecar = {"per_task_flip": {"a": 0.375}, "is_degenerate": False, "runs": 8}
+    per_task, aggregate = noise_tolerances(sidecar, task_ids=["a"])
+    assert (per_task, aggregate) == ({"a": Fraction(3, 8)}, Fraction(3, 8))
+    assert type(per_task["a"]) is Fraction and type(aggregate) is Fraction
+    _, empty = noise_tolerances(sidecar, task_ids=[])
+    assert type(empty) is Fraction and empty == 0
+
+
+def test_multiplier_is_decimal():
+    sidecar = {"per_task_flip": {"a": 0.375}, "is_degenerate": False, "runs": 8}
+    assert noise_tolerances(sidecar, task_ids=["a"], multiplier=1.5) == (
+        {"a": Fraction(9, 16)}, Fraction(9, 16),
+    )
+    assert noise_tolerances(sidecar, task_ids=["a"], multiplier=0.1) == (
+        {"a": Fraction(3, 80)}, Fraction(3, 80),
+    )
+
+
 def test_degenerate_sidecar_yields_zero_tolerance():
     sidecar = {
         "per_task_flip": {"a": 0.5}, "mean_per_task_flip": 0.5, "is_degenerate": True,

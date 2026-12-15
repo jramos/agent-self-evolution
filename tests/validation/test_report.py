@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from fractions import Fraction
 
 import pytest
 
@@ -596,6 +597,50 @@ class TestNoiseAwareTolerance:
         e = summarize_phase([self._tr_rate("t", 0.6)])
         assert compute_win_loss(b, e, default_tolerance=0.0) == compute_win_loss(b, e)
 
+    @pytest.mark.parametrize("b, e", [(3, 4), (4, 5), (1, 2), (2, 3), (0, 1), (4, 3), (5, 4)])
+    def test_one_rep_move_equal_to_tolerance_is_tie_at_every_level(self, b, e):
+        wl = compute_win_loss(
+            summarize_phase([_reps("t", b, 5, 5)]),
+            summarize_phase([_reps("t", e, 5, 5)]),
+            per_task_tolerance={"t": Fraction(1, 5)},
+        )
+        assert (wl.n_wins, wl.n_losses, wl.n_ties) == (0, 0, 1)
+
+    def test_spurious_win_cannot_offset_loss(self):
+        # "a" moves one rep, exactly its floor: a tie, so "b"'s win cannot
+        # offset "c"'s loss 2:1.
+        b = summarize_phase([_reps("a", 3, 5, 5), _reps("b", 0, 5, 5), _reps("c", 5, 5, 5)])
+        e = summarize_phase([_reps("a", 4, 5, 5), _reps("b", 5, 5, 5), _reps("c", 4, 5, 5)])
+        tol = {"a": Fraction(1, 5), "b": 0, "c": 0}
+        wl = compute_win_loss(b, e, per_task_tolerance=tol)
+        assert (wl.n_wins, wl.n_losses) == (1, 1)
+        assert decide(
+            b, e, wl, aggregate_tolerance=Fraction(1, 15), per_task_tolerance=tol,
+        )[0] == "regression"
+
+    def test_uncounted_task_compares_by_rate(self):
+        b = summarize_phase([TaskResult(
+            task_id="t", passed=True, abstained=False, tool_calls_seq=[], duration_seconds=0.0,
+        )])
+        e = summarize_phase([TaskResult(
+            task_id="t", passed=True, abstained=False, tool_calls_seq=[], duration_seconds=0.0,
+            n_passed=1, n_scored=1, pass_rate=1.0,
+        )])
+        wl = compute_win_loss(b, e)
+        assert (wl.n_wins, wl.n_losses, wl.n_ties) == (0, 0, 1)
+
+    def test_counts_win_over_float_rate(self):
+        def counted(rate):
+            return TaskResult(
+                task_id="t", passed=False, abstained=False, tool_calls_seq=[],
+                duration_seconds=0.0, pass_rate=rate, n_passed=3, n_scored=10,
+            )
+
+        wl = compute_win_loss(
+            summarize_phase([counted(0.3)]), summarize_phase([counted(0.1 + 0.2)]),
+        )
+        assert (wl.n_wins, wl.n_losses, wl.n_ties) == (0, 0, 1)
+
 
 class TestDecisionRule:
     """Two-condition rule: pass-rate no-regression AND no per-task regression
@@ -666,6 +711,17 @@ class TestDecisionRule:
         wl = compute_win_loss(b, e)
         decision, _ = decide(b, e, wl)
         assert decision == "pass"
+
+    @pytest.mark.parametrize("bp, ep", [(4, 3), (3, 2), (2, 1), (5, 4)])
+    def test_aggregate_dip_equal_to_tolerance_passes(self, bp, ep):
+        b, e = self._phases(bp, ep)
+        _, reasons = decide(b, e, compute_win_loss(b, e), aggregate_tolerance=Fraction(1, 5))
+        assert reasons[0].startswith("evolved pass_rate") and ">=" in reasons[0]
+
+    def test_reason_formats_fraction_tolerance(self):
+        b, e = self._phases(3, 3)
+        _, reasons = decide(b, e, compute_win_loss(b, e), aggregate_tolerance=Fraction(1, 5))
+        assert reasons[0].endswith("(tolerance 0.20)")
 
 
 class TestValidationReportJson:
@@ -771,7 +827,11 @@ def _legacy_decide(
             f"{name} phase has no scored task (every task abstained)" for name in empty
         ]
     reasons: list[str] = []
-    aggregate_ok = evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance
+    aggregate_ok = Fraction(
+        evolved.n_passed, max(1, evolved.n_passed + evolved.n_failed)
+    ) >= Fraction(
+        baseline.n_passed, max(1, baseline.n_passed + baseline.n_failed)
+    ) - Fraction(aggregate_tolerance)
     tol_note = (
         f" (tolerance {aggregate_tolerance:.2f})" if aggregate_tolerance else ""
     )

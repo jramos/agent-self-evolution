@@ -283,26 +283,26 @@ def unmeasured_task_ids(sidecar: dict[str, Any], task_ids: Iterable[str]) -> lis
 
 def noise_tolerances(
     sidecar: dict[str, Any], *, task_ids: Iterable[str], multiplier: float = 1.0
-) -> tuple[dict[str, float], float]:
+) -> tuple[dict[str, Fraction], Fraction]:
     """Derive (per_task_tolerance, aggregate_tolerance) for the gated ``task_ids``.
 
     Per-task tolerances are the measured A/A flip rates of the gated tasks the
     sidecar measured; the aggregate tolerance is their mean over every gated
     task, an unmeasured one counting 0. A sidecar task the gate does not run
-    never contributes. Both are scaled by ``multiplier``. A degenerate sidecar
-    (a probe that mostly abstained — see ``NoiseReport.is_degenerate``)
-    measured nothing usable, so it yields zero tolerances: a non-floor must
-    never silently soften the deploy gate.
+    never contributes. Both are exact fractions, scaled by ``multiplier``
+    entered as its decimal value. A degenerate sidecar (a probe that mostly
+    abstained — see ``NoiseReport.is_degenerate``) measured nothing usable, so
+    it yields zero tolerances: a non-floor must never silently soften the
+    deploy gate. The sidecar must have passed ``noise_sidecar_unusable_reason``
+    (otherwise ``KeyError`` or ``ValueError``).
     """
-    if sidecar.get("is_degenerate"):
-        return {}, 0.0
     gated = list(dict.fromkeys(task_ids))
-    flips = sidecar.get("per_task_flip") or {}
-    measured = [tid for tid in gated if tid in flips]
-    per_task = {tid: float(flips[tid]) * multiplier for tid in measured}
-    aggregate = (
-        multiplier * sum(float(flips[tid]) for tid in measured) / len(gated) if gated else 0.0
-    )
+    if sidecar.get("is_degenerate") or not gated:
+        return {}, Fraction(0)
+    flips = _exact_flips(sidecar, gated)
+    m = Fraction(repr(multiplier))
+    per_task = {tid: q * m for tid, q in flips.items()}
+    aggregate = sum(flips.values(), Fraction(0)) * m / len(gated)
     return per_task, aggregate
 
 

@@ -786,6 +786,25 @@ class TestNoiseAwareEndToEnd:
             "tolerance 0 for them"
         ) in report.decision_reasons
 
+    def test_spurious_win_cannot_offset_loss_through_validate(self, tmp_path):
+        full = _write_suite(tmp_path, [
+            {"task_id": tid, "user_message": tid, "expected_tools": ["Read"]}
+            for tid in ("h1", "h2", "h3")
+        ])
+        self._write_sidecar(
+            tmp_path, full, per_task_flip={"h1": 0.2, "h2": 0.0, "h3": 0.0},
+            mean_per_task_flip=0.2 / 3, runs=5, reps=5,
+        )
+        report = self._validate(
+            tmp_path, full, reps=5,
+            baseline={"h1": [True, True, True, False, False], "h2": [False] * 5,
+                      "h3": [True] * 5},
+            evolved={"h1": [True, True, True, True, False], "h2": [True] * 5,
+                     "h3": [True, True, True, True, False]},
+        )
+        assert report.decision == "regression"
+        assert report.delta.n_wins == 1
+
     def test_absent_sidecar_runs_legacy_gate_with_reason(self, tmp_path):
         full = self._full_suite(tmp_path)
         report = self._validate(tmp_path, full)
