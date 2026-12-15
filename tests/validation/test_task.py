@@ -8,7 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from evolution.validation.task import Task, TaskSuite, split_train_holdout
+from evolution.validation.agent_runner import AgentRunResult
+from evolution.validation.report import score_task
+from evolution.validation.task import (
+    Task,
+    TaskSuite,
+    _tool_lists_scored,
+    split_train_holdout,
+    task_from_dict,
+)
+
+REPO = Path(__file__).resolve().parents[2]
 
 
 def _tasks(n: int) -> list[Task]:
@@ -566,3 +576,130 @@ def test_partly_pinned_list_rejected_by_splitter():
     b = Task(task_id="b", user_message="m")
     with pytest.raises(ValueError, match="every row"):
         split_train_holdout([a, b], holdout_ratio=0.5, seed=0)
+
+
+def _row(**kw):
+    return {"task_id": "t", "user_message": "m", **kw}
+
+
+class TestContradictoryTasks:
+    def test_tool_overlap_raises(self):
+        with pytest.raises(
+            ValueError,
+            match=r"s:1: \['memory'\] appear in both expected_tools and forbidden_tools",
+        ):
+            task_from_dict(_row(expected_tools=["memory"], forbidden_tools=["memory"]), source="s:1")
+
+    def test_partial_tool_overlap_raises(self):
+        with pytest.raises(ValueError, match=r"\['memory'\] appear in both"):
+            task_from_dict(
+                _row(expected_tools=["memory", "x"], forbidden_tools=["memory"]), source="s:1"
+            )
+
+    def test_forbidden_matching_required_raises(self):
+        with pytest.raises(
+            ValueError,
+            match="forbidden_cmd_substr 'check' matches required_cmd_substr './bin/check'",
+        ):
+            task_from_dict(
+                _row(
+                    expected_action="convention",
+                    required_cmd_substr=["./bin/check"],
+                    forbidden_cmd_substr=["check"],
+                ),
+                source="s:1",
+            )
+
+    @pytest.mark.parametrize(
+        "req,forb", [(["pytest"], ["python -m pytest"]), (["uv run"], ["pip install"])]
+    )
+    def test_satisfiable_convention_loads(self, req, forb):
+        task_from_dict(
+            _row(
+                expected_action="convention",
+                required_cmd_substr=req,
+                forbidden_cmd_substr=forb,
+            ),
+            source="s:1",
+        )
+
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            {"test_command": "true"},
+            {"expected_action": "patch", "target_skill": "s", "stale_token": "OLD"},
+            {"expected_action": "convention", "required_cmd_substr": ["bin/check"]},
+        ],
+    )
+    def test_tool_overlap_in_an_inactive_mode_loads(self, mode):
+        task_from_dict(
+            _row(expected_tools=["memory"], forbidden_tools=["memory"], **mode), source="s:1"
+        )
+
+    def test_command_contradiction_outside_convention_mode_loads(self):
+        task_from_dict(
+            _row(required_cmd_substr=["./bin/check"], forbidden_cmd_substr=["check"]),
+            source="s:1",
+        )
+
+    def test_rule_matches_scorer_case_and_duplicates(self):
+        task_from_dict(
+            _row(
+                expected_action="convention",
+                required_cmd_substr=["pytest"],
+                forbidden_cmd_substr=["PyTest"],
+            ),
+            source="s:1",
+        )
+        task_from_dict(_row(expected_tools=["memory", "memory"], forbidden_tools=[]), source="s:1")
+
+    @pytest.mark.parametrize(
+        "name,mode,expected",
+        [
+            ("tool", {}, (False, False)),
+            ("test_command", {"test_command": "true"}, (True, False)),
+            (
+                "patch",
+                {"expected_action": "patch", "target_skill": "s", "stale_token": "OLD"},
+                (True, False),
+            ),
+            (
+                "convention",
+                {"expected_action": "convention", "required_cmd_substr": ("bin/check",)},
+                (True, False),
+            ),
+        ],
+    )
+    def test_mode_predicate_matches_score_task(self, tmp_path, name, mode, expected):
+        run = AgentRunResult(
+            tool_calls_seq=["memory", "skill_manage", "Bash"],
+            final_text_tail="",
+            duration_seconds=0.0,
+            tool_calls_with_args=[
+                {"name": "memory", "arguments": {}},
+                {
+                    "name": "skill_manage",
+                    "arguments": {"name": "s", "action": "patch", "old_string": "OLD"},
+                },
+                {"name": "Bash", "arguments": {"command": "./bin/check"}},
+            ],
+        )
+        verdict = score_task(
+            expected_tools=("memory",),
+            forbidden_tools=("memory",),
+            run=run,
+            fixture_dir=tmp_path,
+            **mode,
+        )
+        assert verdict == expected
+        assert _tool_lists_scored(mode.get("expected_action"), mode.get("test_command")) is (
+            name == "tool"
+        )
+
+    def test_every_shipped_suite_still_loads(self):
+        paths = sorted((REPO / "evolution/validation/suites").glob("*.jsonl")) + sorted(
+            (REPO / "tests/fixtures/closed_loop_suites").glob("*.jsonl")
+        )
+        assert paths
+        for p in paths:
+            TaskSuite.from_jsonl(p)
