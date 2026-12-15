@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from evolution.core.dataset_builder import EvalDataset, EvalExample, split_examples
+from evolution.core.dataset_builder import EvalDataset, EvalExample, prompt_dedup_key, split_examples
 from evolution.core import external_importers
 from evolution.core.external_importers import HermesSessionImporter
 from evolution.tools.session_mining import (
@@ -728,7 +728,7 @@ class TestToolMiningSplitGroup:
         by_input = {ex.task_input: ex.split_group for ex in examples}
         assert by_input["Find Python tests"] == "hermes:session:sess-a"
         assert by_input["Find Rust tests"] == (
-            "hermes:prompt:" + hashlib.sha256(b"Find Rust tests").hexdigest()
+            "hermes:prompt:" + hashlib.sha256(b"find rust tests").hexdigest()
         )
 
     def test_group_uses_stored_truncated_prompt(self, manifest, mock_dspy_for_filter):
@@ -742,7 +742,7 @@ class TestToolMiningSplitGroup:
         examples, _ = rf.filter_and_score(candidates, max_examples=10)
 
         assert len(examples) == 2
-        expected = "hermes:prompt:" + hashlib.sha256(prefix[:2000].encode()).hexdigest()
+        expected = "hermes:prompt:" + hashlib.sha256(prompt_dedup_key(prefix).encode()).hexdigest()
         assert [ex.split_group for ex in examples] == [expected, expected]
 
     def test_tool_dataset_keeps_sessions_whole(

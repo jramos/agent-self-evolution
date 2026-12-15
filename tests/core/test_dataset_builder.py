@@ -663,6 +663,14 @@ class TestMinedSplitGroup:
         expected = "hermes:prompt:" + hashlib.sha256(b"do it").hexdigest()
         assert mined_split_group("hermes", session_id, "do it") == expected
 
+    def test_fallback_ignores_case_and_whitespace(self):
+        keys = {mined_split_group("hermes", "", t) for t in ("Fix  A", "fix a", " FIX\tA ")}
+        assert keys == {"hermes:prompt:" + hashlib.sha256(b"fix a").hexdigest()}
+
+    def test_fallback_keys_on_the_first_2000_characters(self):
+        base = "x" * 2000
+        assert mined_split_group("hermes", None, base + "A") == mined_split_group("hermes", None, base + "B")
+
     def test_same_id_in_two_sources_is_two_groups(self):
         assert mined_split_group("copilot", "s", "x") != mined_split_group("hermes", "s", "x")
 

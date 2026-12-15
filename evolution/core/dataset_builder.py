@@ -272,9 +272,9 @@ def mined_split_group(source: str, session_id: object, task_input: str) -> str:
     Keyed by session so a conversation's turns stay in one split, and scoped by
     ``source`` so two importers that happen to reuse an id never merge. Only a
     non-blank string counts as an id; anything else falls back to a hash of
-    ``task_input``, which callers must pass as the stored (truncated) text so
-    rows that persist identically also group identically. A blank id must not
-    become one shared key, or every id-less row would collapse into one group.
+    ``prompt_dedup_key(task_input)``, so copies that dedup to one prompt get one
+    group. A blank id must not become one shared key, or every id-less row would
+    collapse into one group.
 
     Identical prompts in different sessions, or under different sources, still
     get different group keys; the miners keep one copy per
@@ -282,7 +282,7 @@ def mined_split_group(source: str, session_id: object, task_input: str) -> str:
     """
     if isinstance(session_id, str) and session_id.strip():
         return f"{source}:session:{session_id.strip()}"
-    digest = hashlib.sha256(task_input.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(prompt_dedup_key(task_input).encode("utf-8")).hexdigest()
     return f"{source}:prompt:{digest}"
 
 
