@@ -11,6 +11,7 @@ from click.testing import CliRunner
 
 from evolution.code import worktree
 from evolution.code.evolve_code import _open_pr, main
+from evolution.code.repair import RepairResult, RoundRecord
 from evolution.core import lm_timing_callback
 from evolution.core.deploy_target import DeployTargetChanged, text_sha256
 from evolution.core.hermes_provider import ResolvedLM
@@ -21,6 +22,7 @@ from evolution.core.lm_timing_callback import (
     _log_litellm_cost,
     _log_litellm_failure,
 )
+from tests.code.conftest import make_outcomes
 
 
 def test_refused_hermes_profile_exits_two_before_repair(tmp_path):
@@ -29,7 +31,8 @@ def test_refused_hermes_profile_exits_two_before_repair(tmp_path):
     (root / "active_profile").write_text("ghost")
     env = MagicMock(unsafe=True)  # the env has an assert_authoritative method
     env.run_test.return_value = worktree.TestRun(
-        passed=False, output="1 failed", duration_seconds=0.1, exit_code=1
+        passed=False, output="1 failed", duration_seconds=0.1, exit_code=1,
+        outcomes=make_outcomes(1, {"tests/test_t.py::test_x": "failed"}),
     )
     with patch("evolution.code.evolve_code.WorktreeEnv.create", return_value=env), \
          patch("evolution.code.evolve_code.RepairEngine") as engine:
@@ -65,16 +68,20 @@ def _fail_with(exc: BaseException) -> None:
     _log_litellm_failure({"model": "gpt-4o-mini"}, exc, None, None)
 
 
+_UNFIXED = RepairResult(fixed=False, fixed_round=None, final_source=None, rounds=[])
+
+
 def _spend_two_dollars(*_args, **_kwargs):
     _spend(2.0)
     lm_timing_callback._raise_if_aborted()
-    return MagicMock()
+    return _UNFIXED
 
 
 def _run(tmp_path, fake_repair, *extra, resolved=_PRICED, gate_side_effect=_reject_gate):
     env = MagicMock(unsafe=True)
     env.run_test.return_value = worktree.TestRun(
-        passed=False, output="1 failed", duration_seconds=0.1, exit_code=1
+        passed=False, output="1 failed", duration_seconds=0.1, exit_code=1,
+        outcomes=make_outcomes(1, {"tests/test_t.py::test_x": "failed"}),
     )
     with patch("evolution.code.evolve_code.WorktreeEnv.create", return_value=env), \
          patch("evolution.code.evolve_code.resolve_default_lm", return_value=resolved), \
@@ -154,7 +161,7 @@ class TestAuthAbortTiming:
 
         def fake_repair(*_args, **_kwargs):
             lm_timing_callback._raise_if_aborted()
-            return MagicMock()
+            return _UNFIXED
 
         run = _run(tmp_path, fake_repair)
         assert run.res.exit_code == 1, run.res.output
@@ -165,7 +172,7 @@ class TestAuthAbortTiming:
             _fail_with(litellm.AuthenticationError(
                 message="invalid api key", llm_provider="openai", model="gpt-4o-mini"))
             lm_timing_callback._raise_if_aborted()
-            return MagicMock()
+            return _UNFIXED
 
         run = _run(tmp_path, fake_repair)
         assert run.res.exit_code == 2, run.res.output
@@ -195,7 +202,7 @@ class TestAuthAbortTiming:
                 response=httpx.Response(
                     503, request=httpx.Request("POST", "https://api.openai.com/v1"))))
             lm_timing_callback._raise_if_aborted()
-            return MagicMock()
+            return _UNFIXED
 
         run = _run(tmp_path, fake_repair)
         assert run.res.exit_code == 1, run.res.output
@@ -233,14 +240,15 @@ def _deploy_gate(*_args, **_kwargs):
 
 
 def _fixed_repair(*_args, **_kwargs):
-    return SimpleNamespace(fixed=True, final_source="x = 2\n", rounds=[], fixed_round=1)
+    return RepairResult(fixed=True, fixed_round=1, final_source="x = 2\n", rounds=[])
 
 
 def _run_pr(tmp_path, create_pr_stub, *extra):
     env = MagicMock(unsafe=True)
     env.read_tool.return_value = "x = 1\n"
     env.run_test.return_value = worktree.TestRun(
-        passed=False, output="1 failed", duration_seconds=0.1, exit_code=1
+        passed=False, output="1 failed", duration_seconds=0.1, exit_code=1,
+        outcomes=make_outcomes(1, {"tests/test_t.py::test_x": "failed"}),
     )
     with patch("evolution.code.evolve_code.WorktreeEnv.create", return_value=env), \
          patch("evolution.code.evolve_code.subprocess.run",
@@ -412,3 +420,63 @@ class TestCreatePrBase:
                               {"decision": "deploy"}, out, "main", "evolve/", False, None)
         assert result.status == "created", result.reason
         assert result.refusal is None
+
+
+def _precheck(tmp_path, outcomes):
+    """Run the CLI up to the visible pre-check with the base run's outcomes given."""
+    env = MagicMock(unsafe=True)
+    env.run_test.return_value = worktree.TestRun(
+        passed=outcomes.process_exit == 0, output="", duration_seconds=0.1,
+        exit_code=outcomes.process_exit, outcomes=outcomes,
+    )
+    with patch("evolution.code.evolve_code.WorktreeEnv.create", return_value=env), \
+         patch("evolution.code.evolve_code.resolve_default_lm", return_value=_PRICED), \
+         patch("evolution.code.evolve_code.RepairEngine") as engine:
+        res = CliRunner().invoke(main, [
+            "--repo", str(tmp_path), "--tool", "tools/t.py",
+            "--visible-test", "tests/test_t.py", "--holdout-test", "tests/test_h.py",
+            "--output-dir", str(tmp_path / "out"),
+        ], env={"COLUMNS": "200"})
+    return SimpleNamespace(res=res, env=env, engine=engine)
+
+
+class TestVisiblePreCheck:
+    def test_visible_failure_filtered_by_marker_is_refused(self, tmp_path):
+        run = _precheck(tmp_path, make_outcomes(
+            0, {"tests/test_t.py::test_ok": "passed"},
+            deselected=("tests/test_t.py::test_bug",)))
+        assert run.res.exit_code == 2, run.res.output
+        assert "filtered" in run.res.output
+        assert "tests/test_t.py::test_bug" in run.res.output
+        run.engine.assert_not_called()
+
+    def test_all_skipped_visible_test_is_refused(self, tmp_path):
+        run = _precheck(tmp_path, make_outcomes(0, {"tests/test_t.py::test_x": "skipped"}))
+        assert run.res.exit_code == 2, run.res.output
+        assert "did not run" in run.res.output
+        run.engine.assert_not_called()
+
+    def test_a_visible_test_that_passes_has_nothing_to_repair(self, tmp_path):
+        run = _precheck(tmp_path, make_outcomes(0, {"tests/test_t.py::test_x": "passed"}))
+        assert run.res.exit_code == 0, run.res.output
+        assert "already passes" in run.res.output
+        run.engine.assert_not_called()
+
+    def test_an_unrecorded_run_did_not_run_cleanly(self, tmp_path):
+        from evolution.code.outcomes import RunOutcomes
+
+        run = _precheck(tmp_path, RunOutcomes(recorded=False, process_exit=1))
+        assert run.res.exit_code == 2, run.res.output
+        assert "did not run cleanly" in run.res.output
+        run.engine.assert_not_called()
+
+
+def test_a_refused_repair_prints_the_refusal(tmp_path):
+    refusal = "not repaired: the unrepaired test run did not report ['t.py::a']"
+    refused = RepairResult(fixed=False, fixed_round=None, final_source=None,
+                           rounds=[RoundRecord(round=0, proposed=False, output_tail=refusal)])
+
+    run = _run(tmp_path, lambda *a, **k: refused)
+
+    assert refusal in run.res.output
+    assert "repair failed after" not in run.res.output

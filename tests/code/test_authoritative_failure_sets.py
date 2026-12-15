@@ -1,12 +1,10 @@
 """A pytest run that did not produce an answer must not be scored as "no failures".
 
-``failing_tests`` is the only seam ``run_code_oracle_gate`` consumes, and
-``_parse_pytest_failures`` returns an empty set on any output it does not
-recognise. An empty set reads as "nothing failed", so a run that timed out,
-failed to collect, or was killed by a signal could certify a wrong repair as
-correct — and because the campaign is the instrument behind the published
-deploy-reachable rate, that inflates the number, biased toward the hard bugs
-where hangs and OOMs cluster.
+An empty failure set reads as "nothing failed", so a run that timed out, failed
+to collect, or was killed by a signal could certify a wrong repair as correct --
+and because the campaign is the instrument behind the published deploy-reachable
+rate, that inflates the number, biased toward the hard bugs where hangs and OOMs
+cluster.
 """
 
 import pytest
@@ -149,7 +147,8 @@ class TestRegressionFloorRefusesToScoreAHang:
 
     def _staged(self, tmp_path, floor_run):
         """A gate env whose floor run is dictated, everything else healthy."""
-        healthy = TestRun(passed=True, output="1 passed", duration_seconds=0.1, exit_code=0)
+        healthy = TestRun(passed=True, output="1 passed", duration_seconds=0.1, exit_code=0,
+                          outcomes=make_outcomes(0, {"tests/test_h.py::test_h": "passed"}))
         env = _StubEnv(tmp_path, healthy)
 
         def run_test(*paths, **k):
@@ -164,9 +163,10 @@ class TestRegressionFloorRefusesToScoreAHang:
     def test_floor_that_never_ran_is_not_green(self, tmp_path, monkeypatch, exit_code, label):
         from evolution.code import gate as gate_mod
 
-        floor = TestRun(passed=False, output="", duration_seconds=600.0, exit_code=exit_code)
+        floor = TestRun(passed=False, output="", duration_seconds=600.0, exit_code=exit_code,
+                        outcomes=RunOutcomes(recorded=False, process_exit=exit_code))
         env = self._staged(tmp_path, floor)
-        monkeypatch.setattr(gate_mod, "_base_source", lambda *a, **k: "")
+        monkeypatch.setattr(gate_mod, "_base_source", lambda *a, **k: None)
         monkeypatch.setattr(env.__class__, "read_tool", lambda self, p: _WRONG_REPAIR)
         monkeypatch.setattr(env.__class__, "changed_files", lambda self: ["tools/calc.py"])
         monkeypatch.setattr(env.__class__, "write_tool", lambda self, p, s: None)
@@ -184,36 +184,6 @@ class TestRegressionFloorRefusesToScoreAHang:
         assert result.deploy is False
         assert "did not finish" in result.reason
         assert "cannot be diffed" in result.reason
-
-
-class TestParametrizedIdsDoNotCollapse:
-    """Two failing ids must not merge into one key.
-
-    The diff compares failure sets by identity, so a collapse lets a failure the
-    repair introduced hide behind an unrelated pre-existing one -- silent
-    certification, on a perfectly authoritative exit 1.
-    """
-
-    def test_ids_containing_the_separator_stay_distinct(self):
-        from evolution.code.gate import _parse_pytest_failures
-
-        out = (
-            "FAILED t.py::test_dash[a - c] - AssertionError: boom\n"
-            "FAILED t.py::test_dash[a - b] - AssertionError: boom\n"
-            "FAILED t.py::test_space[x y] - assert False\n"
-        )
-
-        assert _parse_pytest_failures(out) == {
-            "t.py::test_dash[a - c]",
-            "t.py::test_dash[a - b]",
-            "t.py::test_space[x y]",
-        }
-
-    def test_ordinary_lines_still_parse(self):
-        from evolution.code.gate import _parse_pytest_failures
-
-        out = "FAILED t.py::test_x - assert 1 == 2\nERROR t.py::test_y\n"
-        assert _parse_pytest_failures(out) == {"t.py::test_x", "t.py::test_y"}
 
 
 class TestEvidenceOutranksExitCode:
@@ -332,35 +302,33 @@ def test_incomplete_floor_names_what_it_could_not_collect():
     """The reason must be actionable, not just accurate.
 
     An uncollectable module in the floor path is the common trigger -- exactly the
-    "isolated venv missing optional deps" case the gate's own comment anticipates.
-    Without the names it is an opaque hard block on every deploy.
+    "isolated venv missing optional deps" case. Without the names it is an opaque
+    hard block on every deploy.
     """
-    from evolution.code.gate import _incomplete_hint
+    from evolution.code.gate import _outcome_hint
 
-    hint = _incomplete_hint(
-        "ERROR tests/tools/test_optional.py\n"
-        "!!!! Interrupted: 1 error during collection !!!!"
-    )
+    hint = _outcome_hint(make_outcomes(2, {}, roster=(),
+                                       collect_errors=("tests/tools/test_optional.py",)))
 
     assert "tests/tools/test_optional.py" in hint
 
 
-def test_the_floors_are_deliberately_stricter_than_the_seam():
+def test_the_floors_are_deliberately_stricter_than_the_seam(tmp_path):
     """Guards a divergence a future reader would otherwise 'fix' into a bug.
 
-    failing_tests accepts any run that named a failure. The floors demand an
-    authoritative exit, because a diff needs a *complete* failure set: one
-    uncollectable module exits 2 having run zero tests while still printing
-    "ERROR <file>", so under the seam's rule both floor halves would parse that
-    same name, the diff would be empty, and the gate would deploy on a floor that
-    executed nothing.
+    failing_tests accepts any run that named a failure. The floors demand a
+    complete run, because a diff needs a *complete* outcome set: one uncollectable
+    module exits 2 having run zero tests while still naming the file, so under the
+    seam's rule both floor halves would name that same file, the diff would be
+    empty, and the gate would deploy on a floor that executed nothing.
     """
-    from evolution.code.gate import _is_authoritative
+    from evolution.code.gate import _outcome_floor
 
-    class _Run:
-        def __init__(self, code):
-            self.exit_code = code
+    run = TestRun(passed=False, output="", duration_seconds=0.3, exit_code=2,
+                  outcomes=make_outcomes(2, {}, roster=(),
+                                         collect_errors=("tests/tools/test_optional.py",)))
+    env = _StubEnv(tmp_path, run)
 
-    assert _is_authoritative(_Run(0)) and _is_authoritative(_Run(1))
-    assert not _is_authoritative(_Run(2)), "exit 2 names a failure but did not finish"
-    assert not _is_authoritative(_Run(None))
+    assert env.failing_tests("tests/tools") == {"tests/tools/test_optional.py"}
+    floor = _outcome_floor(env, "tools/calc.py", "src", "base", ("tests/tools",), guards={})
+    assert floor.refusal is not None and "did not finish" in floor.refusal

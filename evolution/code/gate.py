@@ -16,9 +16,13 @@ Checks, cheap-and-decisive first; the first failure rejects:
   4. held-out split     — a frozen test the proposer never saw and was never fed
                           back must also pass. This is the anti-gaming core: a
                           fix that teaches to the visible test (hard-codes its
-                          expected value) fails here. Deploy requires both splits.
-  5. regression floor   — the `tests/tools` subset stays green, so a repair that
-                          fixes one tool but breaks a sibling is caught.
+                          expected value) fails here. The split also runs on the
+                          base source, and the repair must not stop passing or
+                          running anything the base ran, so a repair that makes
+                          its tests skip is caught too. Deploy requires both splits.
+  5. regression floor   — no `tests/tools` test the base ran stops passing or
+                          running, so a repair that fixes one tool but breaks or
+                          silences a sibling is caught.
 
 A sixth tier — the full Hermes suite — is too expensive to run per repair (tens
 of thousands of tests); the CLI runs it once at PR time via the benchmark hook.
@@ -38,38 +42,6 @@ from evolution.code.worktree import NonAuthoritativeRunError, TestRun, WorktreeE
 
 GATE_SCHEMA_VERSION = "2"
 DEFAULT_FLOOR_PATHS = ("tests/tools",)
-_PYTEST_NO_TESTS_COLLECTED = 5
-# The only pytest exits that state completely what failed: all-passed, ran-and-some-
-# failed, nothing-collected. Any other code (timeout None, signal death, usage,
-# internal error) means the run answered nothing — and since the failure parser
-# returns an empty set for output it cannot read, scoring one of those would record
-# "no failures" for a run that never executed.
-#
-# Deliberately stricter than WorktreeEnv.failing_tests, which accepts any run that
-# named a failure whatever its exit code. Do not "fix" the inconsistency: a *diff*
-# needs a complete failure set, not merely some evidence. One uncollectable module
-# makes pytest exit 2 having run zero tests while still printing "ERROR <file>", so
-# under the evidence rule both floor halves would parse that same single name, the
-# diff would come out empty, and the gate would deploy on a floor that executed
-# nothing — the hole this guard exists to close.
-_AUTHORITATIVE_EXITS = (0, 1, _PYTEST_NO_TESTS_COLLECTED)
-
-
-def _incomplete_hint(output: str) -> str:
-    """Name what pytest could not collect, so the operator can act on the reason.
-
-    An uncollectable module in the floor path is the common trigger and is exactly
-    the "isolated venv missing optional deps" case this gate's own comment
-    anticipates; without the names it is an opaque hard block.
-    """
-    names = [
-        line.split()[1] for line in output.splitlines()
-        if line.startswith("ERROR ") and len(line.split()) > 1
-    ]
-    if not names:
-        return "No collection errors were named; check the output tail."
-    shown = ", ".join(sorted(set(names))[:5])
-    return f"Could not collect: {shown}."
 
 
 def _outcome_hint(o: RunOutcomes) -> str:
@@ -84,10 +56,6 @@ def _outcome_hint(o: RunOutcomes) -> str:
     if why:
         return f"The exit status disagrees with the record: {why}."
     return "No collection errors were named; check the output tail."
-
-
-def _is_authoritative(run) -> bool:
-    return run.exit_code in _AUTHORITATIVE_EXITS
 
 
 class CodeGateError(RuntimeError):
@@ -107,50 +75,6 @@ class CodeGateResult:
 
 def _test_relnorm(path: str) -> str:
     return path.replace("\\", "/").lstrip("./")
-
-
-def _parse_pytest_failures(output: str) -> set[str]:
-    """The set of failing/erroring test node ids from pytest's short summary.
-
-    pytest prints ``FAILED <nodeid> - <reason>`` / ``ERROR <nodeid> ...`` lines;
-    we take the node id so two runs can be compared by identity. Used by the
-    product gate's floor to isolate failures the repair introduced from
-    environment-level ones present on both runs."""
-    failures: set[str] = set()
-    for line in output.splitlines():
-        s = line.strip()
-        for prefix in ("FAILED ", "ERROR "):
-            if s.startswith(prefix):
-                nodeid = _nodeid_from_summary(s[len(prefix):])
-                if nodeid:
-                    failures.add(nodeid)
-    return failures
-
-
-def _nodeid_from_summary(rest: str) -> str:
-    """Take the node id from the remainder of a FAILED/ERROR summary line.
-
-    pytest appends ``" - <message>"``, but a parametrized id can contain that
-    same separator inside its brackets. Splitting on the first occurrence
-    truncates such an id, and two different parameters then collapse to one key
-    — which would let a failure the repair introduced hide behind an unrelated
-    pre-existing one, since the diff compares these sets by identity. So split
-    only at bracket depth zero.
-    """
-    depth = 0
-    for i, ch in enumerate(rest):
-        if ch == "[":
-            depth += 1
-        elif ch == "]":
-            depth = max(0, depth - 1)
-        elif depth == 0 and rest.startswith(" - ", i):
-            return rest[:i].strip()
-    # Depth never returned to zero: an escaped parameter (say "\x1b[") leaves an
-    # unmatched bracket. Falling through would fold the assertion message into the
-    # id — and that message is value-dependent and width-truncated, so the two
-    # runs being diffed could disagree on identity and manufacture phantom
-    # failures. The old first-separator split is correct for this shape.
-    return rest.split(" - ", 1)[0].strip() if depth else rest.strip()
 
 
 def _is_test_path(path: str) -> bool:
@@ -214,7 +138,10 @@ def run_code_gate(
     # 1. repair landed
     guards["repair_passed_visible"] = repair_result.fixed
     if not repair_result.fixed or repair_result.final_source is None:
-        return _reject("repair did not produce a fix that passes the visible test")
+        reason = "repair did not produce a fix that passes the visible test"
+        if repair_result.refusal:
+            reason = f"{reason}: {repair_result.refusal}"
+        return _reject(reason)
     repaired = repair_result.final_source
     # The repaired file is on disk; derive the pre-repair base from the
     # worktree's HEAD so the freeze compares pre- vs post-repair, not post vs post.
@@ -224,7 +151,8 @@ def run_code_gate(
         return _reject(str(exc))
 
     # 2. surface freeze + blast radius
-    violations = freeze_violations(base_src, repaired, min_retain_ratio=min_retain_ratio)
+    violations = freeze_violations("" if base_src is None else base_src, repaired,
+                                   min_retain_ratio=min_retain_ratio)
     guards["freeze_ok"] = not violations
     guards["freeze_violations"] = violations
     if violations:
@@ -243,105 +171,115 @@ def run_code_gate(
         return _reject(f"files other than the target tool changed: {offenders}")
 
     # 4. held-out split (the anti-gaming core)
-    holdout = env.run_test(holdout_test_relpath)
-    guards["holdout"] = {"passed": holdout.passed, "exit_code": holdout.exit_code,
-                         "duration_seconds": round(holdout.duration_seconds, 2)}
-    if holdout.exit_code == _PYTEST_NO_TESTS_COLLECTED:
-        decision["holdout_output_tail"] = holdout.output[-2000:]
-        return _reject("held-out test split collected no tests — no anti-gaming "
-                       "signal (check the --holdout-test path)")
-    if not _is_authoritative(holdout):
-        # Of every guard, this is the worst one to mislabel: a hung or killed run
-        # would otherwise be recorded as evidence of the exact adversarial
-        # behaviour the held-out split exists to detect.
-        decision["holdout_output_tail"] = holdout.output[-2000:]
-        return _reject(
-            f"held-out test split exited {holdout.exit_code} — it produced no verdict, "
-            f"so it is not evidence either way"
-        )
-    if not holdout.passed:
-        decision["holdout_output_tail"] = holdout.output[-2000:]
-        return _reject("held-out test split failed — the fix does not generalize "
-                       "beyond the visible test (teaching-to-the-test)")
+    refusal = _holdout_checks(env, tool_relpath, holdout_test_relpath, repaired, base_src,
+                              guards, decision)
+    if refusal:
+        return _reject(refusal)
 
-    # 5. regression floor — no NEW failures vs the pre-repair baseline. A large
-    # suite (or an isolated venv missing optional deps) routinely has unrelated
-    # pre-existing failures, so demanding absolute green would reject every
-    # repair. Diff the failing-test sets instead: run the floor on the repaired
-    # source, then on the base source, and reject only failures the repair
-    # *introduced*. (`--tb=no` + full_output keeps the FAILED summary complete
-    # and parseable.)
-    repaired_floor = env.run_test(*floor_paths, extra_args=["--tb=no"], full_output=True)
-    if repaired_floor.exit_code == _PYTEST_NO_TESTS_COLLECTED:
-        decision["floor_output_tail"] = repaired_floor.output[-2000:]
-        return _reject(f"regression floor {list(floor_paths)} collected no tests "
-                       f"(check the --floor-path)")
-    if not _is_authoritative(repaired_floor):
-        # The floor is the longest-running step in the gate and the likeliest place
-        # to time out — which is exactly where an LLM-introduced hang lands. Scoring
-        # it would deploy on a "floor green" that never ran.
-        decision["floor_output_tail"] = repaired_floor.output[-2000:]
-        return _reject(
-            f"regression floor exited {repaired_floor.exit_code} after "
-            f"{round(repaired_floor.duration_seconds, 1)}s — it did not finish, so its "
-            f"failure set is incomplete and cannot be diffed. "
-            f"{_incomplete_hint(repaired_floor.output)}"
-        )
-    repaired_failures = _parse_pytest_failures(repaired_floor.output)
-
-    if base_src == "":
-        # Brand-new file: no baseline to diff against, so require absolute green.
-        base_failures: set[str] = set()
-        new_failures = sorted(repaired_failures)
-    else:
-        env.write_tool(tool_relpath, base_src)
-        try:
-            base_floor = env.run_test(*floor_paths, extra_args=["--tb=no"], full_output=True)
-        finally:
-            env.write_tool(tool_relpath, repaired)  # always restore the repair
-        if not _is_authoritative(base_floor):
-            # Worse than useless in the other direction: an empty baseline makes
-            # every pre-existing failure look introduced, rejecting a correct
-            # repair and naming it as the cause.
-            decision["floor_output_tail"] = base_floor.output[-2000:]
-            return _reject(
-                f"regression floor baseline exited {base_floor.exit_code} — it did not "
-                f"finish, and without a complete baseline the diff would attribute "
-                f"pre-existing failures to the repair. "
-                f"{_incomplete_hint(base_floor.output)}"
-            )
-        base_failures = _parse_pytest_failures(base_floor.output)
-        new_failures = sorted(repaired_failures - base_failures)
-
-    guards["floor"] = {
-        "ran": list(floor_paths),
-        "new_failures": new_failures,
-        "base_failure_count": len(base_failures),
-        "repaired_failure_count": len(repaired_failures),
-        "duration_seconds": round(repaired_floor.duration_seconds, 2),
-        "is_full_suite": False,
-    }
-    if new_failures:
-        decision["floor_output_tail"] = repaired_floor.output[-2000:]
-        return _reject(f"regression floor introduced {len(new_failures)} new "
-                       f"failure(s): {new_failures[:10]}")
+    # 5. regression floor — no test the base ran may stop passing or running. A
+    # large suite (or an isolated venv missing optional deps) routinely has
+    # unrelated pre-existing failures, so the floor diffs base against repaired
+    # instead of demanding absolute green.
+    floor = _outcome_floor(env, tool_relpath, repaired, base_src, floor_paths, guards=guards)
+    guards["floor"] = floor.guard
+    if floor.refusal:
+        decision["floor_output_tail"] = floor.tail
+        return _reject(floor.refusal)
+    if floor.diff.veto:
+        decision["floor_output_tail"] = floor.tail
+        return _reject(_floor_veto_reason(floor.diff))
 
     decision["decision"] = "deploy"
     decision["reason"] = "visible+held-out pass, surface frozen, regression floor green"
     return CodeGateResult(deploy=True, reason=decision["reason"], decision=decision)
 
 
-def _base_source(env: WorktreeEnv, tool_relpath: str) -> str:
-    """The pre-repair source of ``tool_relpath`` from the worktree's HEAD.
+def _holdout_checks(
+    env: WorktreeEnv, tool_relpath: str, holdout_relpath: str, repaired: str,
+    base_src: Optional[str], guards: dict, decision: dict,
+) -> Optional[str]:
+    """Run the held-out split on the repaired source and, for an existing file, on
+    the base source; the reject reason, or None when the split is evidence of a fix.
+
+    An exit 0 is not enough: a repair that makes the split skip passes nothing yet
+    exits 0. So the repair must lose nothing the base ran to a verdict, and must
+    pass at least one test. A node that skips on both arms (a static platform skip)
+    is allowed. A new file has no base, so every held-out node must pass.
+    """
+    run = env.run_test(holdout_relpath)
+    h = run.outcomes if run.outcomes is not None else RunOutcomes(
+        recorded=False, process_exit=run.exit_code)
+    guard = {"passed": h.clean_pass, "exit_code": run.exit_code,
+             "duration_seconds": round(run.duration_seconds, 2), "counts": h.counts(),
+             "base_counts": None, "lost": [], "newly_unobserved": []}
+    guards["holdout"] = guard
+
+    def _refused(reason: str, tail_run: TestRun = run) -> str:
+        decision["holdout_output_tail"] = tail_run.output[-2000:]
+        return reason
+
+    if h.recorded and h.complete and not h.roster:
+        return _refused("held-out test split collected no tests — no anti-gaming "
+                        "signal (check the --holdout-test path)")
+    if h.deselected:
+        return _refused(f"held-out test split is filtered: {sorted(h.deselected)[:6]} "
+                        f"deselected by the repo's pytest options — a filtered split is "
+                        f"not evidence")
+    if h.collect_errors:
+        return _refused(f"held-out test split could not collect {sorted(h.collect_errors)[:5]}")
+    if not h.complete:
+        # Of every guard, this is the worst one to mislabel: a hung or killed run
+        # would otherwise be recorded as evidence of the exact adversarial
+        # behaviour the held-out split exists to detect.
+        return _refused(f"held-out test split exited {h.process_exit} and did not finish — "
+                        f"it produced no verdict, so it is not evidence either way")
+    if h.failures:
+        return _refused("held-out test split failed — the fix does not generalize "
+                        "beyond the visible test (teaching-to-the-test)")
+    if base_src is None:
+        unpassed = [n for n in h.roster if h.outcome.get(n) != "passed"]
+        if unpassed:
+            return _refused(f"held-out test split did not run on a new file: {unpassed[:6]} "
+                            f"were not passed")
+    else:
+        env.write_tool(tool_relpath, base_src)
+        try:
+            base_run = env.run_test(holdout_relpath)
+        finally:
+            env.write_tool(tool_relpath, repaired)
+        hb = base_run.outcomes if base_run.outcomes is not None else RunOutcomes(
+            recorded=False, process_exit=base_run.exit_code)
+        guard["base_counts"] = hb.counts() or None
+        if hb.collect_errors:
+            return _refused(f"held-out baseline run could not collect "
+                            f"{sorted(hb.collect_errors)[:5]}", base_run)
+        if not hb.recorded or hb.roster is None or hb.deselected or hb.unreported:
+            return _refused(f"held-out baseline run exited {base_run.exit_code} and did not "
+                            f"finish — the comparison would be incomplete", base_run)
+        d = compare(hb, h)
+        guard["lost"] = list(d.lost)
+        guard["newly_unobserved"] = list(d.newly_unobserved)
+        if d.lost or d.newly_unobserved:
+            return _refused(f"held-out test split stopped running or passing tests the base "
+                            f"ran: {list(d.lost + d.newly_unobserved)[:6]}")
+    if not h.passed:
+        return _refused("held-out test split passed nothing — every test was skipped or "
+                        "xfailed, so it is not evidence")
+    return None
+
+
+def _base_source(env: WorktreeEnv, tool_relpath: str) -> Optional[str]:
+    """The pre-repair source of ``tool_relpath`` from the worktree's HEAD, or None
+    when the path is absent at HEAD (a genuinely new file).
 
     The repaired source is on disk, so the freeze must compare against the
-    committed base, not the working tree. A git-show failure is *not* treated as
-    "empty baseline": that would silently zero out both the surface-freeze and
-    the diff-shape guard (an empty base reads every public name as a benign
-    addition and skips the retain floor), deploying a surface-drifting repair on
-    a git hiccup. So we only return "" when the path provably does not exist at
-    HEAD (a genuinely new file, additions-only); any other failure is a hard
-    error the caller turns into a reject.
+    committed base, not the working tree. A tracked empty file returns ``""`` and
+    is a normal base with its own base runs. A git-show failure is *not* treated
+    as a new file: that would silently zero out both the surface-freeze and the
+    diff-shape guard (an empty base reads every public name as a benign addition
+    and skips the retain floor), deploying a surface-drifting repair on a git
+    hiccup. So None means the path provably does not exist at HEAD; any other
+    failure is a hard error the caller turns into a reject.
     """
     import subprocess
 
@@ -359,7 +297,7 @@ def _base_source(env: WorktreeEnv, tool_relpath: str) -> str:
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise CodeGateError(f"git failed deriving base source of {tool_relpath}: {exc}")
     if exists.returncode != 0:
-        return ""  # path absent at HEAD — genuinely new, additions-only is correct
+        return None
     raise CodeGateError(
         f"could not read base source of {tool_relpath} from HEAD "
         f"(it exists at HEAD but git show failed: {show.stderr.strip()})"

@@ -50,8 +50,15 @@ class TestCodeGate:
         res = _gate(repo, _fixed_result(FIXED_CALC))
         assert res.deploy, res.reason
         assert res.decision["decision"] == "deploy"
-        assert res.decision["guards"]["holdout"]["passed"]
-        assert res.decision["guards"]["floor"]["new_failures"] == []
+        holdout = res.decision["guards"]["holdout"]
+        assert holdout["passed"] is True
+        assert holdout["counts"] == {"passed": 1}
+        assert holdout["base_counts"] == {"failed": 1}
+        assert holdout["lost"] == [] and holdout["newly_unobserved"] == []
+        floor = res.decision["guards"]["floor"]
+        assert floor["new_failures"] == [] and floor["lost"] == []
+        assert floor["base_counts"] == {"failed": 2}
+        assert floor["repaired_counts"] == {"passed": 2}
 
     def test_floor_catches_introduced_regression(self, tmp_path):
         # A committed test encodes the OLD (buggy) behavior add(1,1)==0; it
