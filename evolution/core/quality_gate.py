@@ -23,6 +23,7 @@ from rich.console import Console
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete
+from evolution.core.lm_integrity import validate_integrity_block
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
@@ -410,7 +411,12 @@ def write_gate_decision(output_dir: Path, decision: dict[str, Any]) -> Path:
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "gate_decision.json"
-    path.write_text(json.dumps(decision, indent=2))
+    payload = dict(decision)
+    if "lm_integrity" in payload:
+        validate_integrity_block(payload["lm_integrity"])
+    else:
+        payload["lm_integrity"] = COST_LEDGER.integrity_summary()
+    path.write_text(json.dumps(payload, indent=2))
     return path
 
 

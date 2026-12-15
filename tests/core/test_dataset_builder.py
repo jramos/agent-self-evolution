@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import pytest
+from dspy.utils.exceptions import AdapterParseError
 
 from evolution.core import dataset_builder
 from evolution.core.dataset_builder import (
@@ -29,6 +30,17 @@ from evolution.core.dataset_builder import (
     split_examples,
     split_for_group,
     split_group_counts,
+)
+from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.tools.tool_source import ToolManifest
+from tests.core.test_lm_integrity_roles import (  # noqa: F401 — fixture used by name
+    BUCKET_CONTENT,
+    CUT_CONTENT,
+    MANIFEST_PATH,
+    TEST_CASES_CONTENT,
+    lm_seam,
+    mock_config,
+    reply,
 )
 
 
@@ -187,6 +199,64 @@ class TestSyntheticGeneratorLMConfig:
             f"max_tokens regressed from 16000 to {kwargs['max_tokens']}; "
             "JSON truncation will reappear at eval_dataset_size>=60"
         )
+
+
+_SKILL_HINT = "lower --eval-dataset-size or use a model with a larger output budget"
+_BUCKET_HINT = "lower the eval dataset size or use a model with a larger output budget"
+
+
+def _generate(content: str, finish_reason: str = "length") -> None:
+    builder = SyntheticDatasetBuilder(mock_config(reply(finish_reason, content)))
+    builder.generate(artifact_text="skill", artifact_type="skill", num_cases=1)
+
+
+def _bucket(finish_reason: str = "length") -> None:
+    builder = SyntheticDatasetBuilder(mock_config(reply(finish_reason, BUCKET_CONTENT)))
+    builder._call_lm_for_bucket(
+        manifest=ToolManifest.from_json_file(MANIFEST_PATH), target_tool="search_files",
+        bucket="target_correct", count=1, previously_generated=[], with_reminder=False,
+    )
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_truncated_synthetic_generation_raises():
+    with pytest.raises(LMOutputTruncated, match="max_output_tokens=16000") as excinfo:
+        _generate(TEST_CASES_CONTENT)
+    assert _SKILL_HINT in str(excinfo.value)
+    assert excinfo.value.role == "dataset_gen"
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_unparseable_truncated_synthetic_generation_keeps_the_hint():
+    with pytest.raises(LMOutputTruncated, match="max_output_tokens=16000") as excinfo:
+        _generate(CUT_CONTENT)
+    assert _SKILL_HINT in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, AdapterParseError)
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_truncated_bucket_generation_raises():
+    with pytest.raises(LMOutputTruncated, match="max_output_tokens=16000") as excinfo:
+        _bucket()
+    assert _BUCKET_HINT in str(excinfo.value)
+    assert "--eval-dataset-size" not in str(excinfo.value)
+    assert excinfo.value.role == "dataset_gen"
+
+
+@pytest.mark.usefixtures("lm_seam")
+@pytest.mark.parametrize(
+    ("drive", "hint"),
+    [
+        (lambda: _generate(TEST_CASES_CONTENT, "content_filter"), _SKILL_HINT),
+        (lambda: _bucket("content_filter"), _BUCKET_HINT),
+    ],
+    ids=["generate", "bucket"],
+)
+def test_unverified_generation_raises(drive, hint):
+    with pytest.raises(LMOutputUnverified, match="content_filter") as excinfo:
+        drive()
+    assert hint in str(excinfo.value)
+    assert excinfo.value.role == "dataset_gen"
 
 
 _MEM_SAVE_CATS = ("save-preference", "save-correction", "declarative-vs-imperative")

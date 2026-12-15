@@ -49,6 +49,7 @@ from evolution.core.external_importers import (
     parse_scoring_json,
 )
 from evolution.core.hermes_provider import instantiate_lm, resolve_default_lm
+from evolution.core.lm_integrity import lm_role
 from evolution.core.split_snapshot import save_mined_split
 from evolution.tools.tool_source import ToolManifest
 
@@ -348,12 +349,13 @@ class ToolRelevanceFilter:
 
     def _score_one(self, candidate: dict, lm) -> Optional[dict]:
         try:
-            with dspy.context(lm=lm):
+            with dspy.context(lm=lm), lm_role("relevance") as scope:
                 result = self.scorer(
                     task=candidate["task_input"][:1000],
                     invoked_tool=candidate["invoked_tool"],
                     manifest_summary=self._manifest_summary,
                 )
+            scope.raise_if_incomplete()
         except Exception as e:
             if not self._error_logged:
                 self._error_logged = True

@@ -2,8 +2,13 @@
 
 from pathlib import Path
 
+import dspy
+import litellm
 import pytest
 
+import evolution.core.lm_timing_callback as ltc
+from evolution.core.lm_integrity import LMOutputTruncated
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.tools.tool_module import (
     ToolModule,
     ToolSelectionSignature,
@@ -11,6 +16,8 @@ from evolution.tools.tool_module import (
     _render_manifest_for_prompt,
 )
 from evolution.tools.tool_source import SentinelParseError, ToolManifest
+from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 
@@ -130,3 +137,50 @@ class TestToolSelectionSignature:
 
     def test_has_reasoning_output_field(self):
         assert "reasoning" in ToolSelectionSignature.output_fields
+
+
+def _mock_lm(finish_reason: str, content: str, **kwargs) -> dspy.LM:
+    return dspy.LM(
+        "openai/gpt-4.1",
+        max_tokens=50,
+        api_key="sk-fake",
+        cache=False,
+        mock_response=_body("gpt-4.1-2025-04-14", finish_reason, content),
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def lm_seam(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "completion", _mock_only)
+    monkeypatch.setattr(litellm, "acompletion", _amock_only)
+    monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback or []))
+    COST_LEDGER.reset()
+    yield
+    COST_LEDGER.reset()
+
+
+TOOL_CONTENT = "[[ ## reasoning ## ]]\nr\n\n[[ ## chosen_tool ## ]]\nsearch_files"
+
+
+@pytest.mark.usefixtures("lm_seam")
+class TestToolModuleIntegrity:
+    def _module(self) -> ToolModule:
+        manifest = ToolManifest.from_json_file(FIXTURES / "multiple_tools.json")
+        return ToolModule("search_files", manifest, "Find files by pattern.")
+
+    def test_truncated_task_output_raises(self):
+        with dspy.context(lm=_mock_lm("length", TOOL_CONTENT)):
+            with pytest.raises(LMOutputTruncated) as excinfo:
+                self._module()(task="find a file")
+        assert excinfo.value.role == "task"
+
+    def test_complete_task_output_returns(self):
+        with dspy.context(lm=_mock_lm("stop", TOOL_CONTENT)):
+            assert self._module()(task="find a file").chosen_tool == "search_files"
+
+    def test_behavioral_branch_makes_no_lm_call(self):
+        with dspy.context(lm=_mock_lm("length", TOOL_CONTENT)):
+            self._module()(task="x", closed_loop_task_id="t")
+        assert COST_LEDGER.integrity_summary()["by_role"] == {}

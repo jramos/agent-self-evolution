@@ -268,6 +268,7 @@ class TestGateDecisionSchemaOnDeploy:
         assert payload["target_tool"] == "search_files"
         assert payload["manifest_neighbor_count"] == 6  # 7 tools - target
         assert payload["sentinel_failures"] == 0
+        assert set(payload["reflection_proposals"]) == {"attempted", "truncated", "unverified"}
 
         # Schema sanity — the core deploy-gate keys.
         assert payload["decision"] == "deploy"
@@ -275,7 +276,7 @@ class TestGateDecisionSchemaOnDeploy:
             "schema_version", "decision", "decision_rule_used",
             "gate_mode", "growth_pct", "required_improvement",
             "baseline_chars", "evolved_chars", "bootstrap",
-            "knee_point", "dataset", "run_inputs", "holdout_looks",
+            "knee_point", "dataset", "run_inputs", "holdout_looks", "lm_integrity",
         ):
             assert required in payload, f"missing {required}"
         assert payload["holdout_looks"]["ledger_scope"] == "run_local"

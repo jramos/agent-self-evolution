@@ -6,6 +6,7 @@ B) SessionDB mining — extract real usage patterns and score with LLM-as-judge
 C) Golden sets — hand-curated JSONL files
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -20,6 +21,7 @@ import dspy
 
 from evolution.core.config import EvolutionConfig
 from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
+from evolution.core.lm_integrity import LMCallScope, LMOutputIncomplete, lm_role
 from evolution.core.strict_json import DuplicateKeyError, loads_unique
 
 if TYPE_CHECKING:
@@ -192,6 +194,24 @@ def _no_payload_error(
 
 def _nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+_SKILL_GEN_HINT = "; lower --eval-dataset-size or use a model with a larger output budget"
+_BUCKET_GEN_HINT = "; lower the eval dataset size or use a model with a larger output budget"
+
+
+@contextlib.contextmanager
+def _generation_scope(hint: str) -> Iterator[LMCallScope]:
+    """A ``dataset_gen`` scope that refuses an incomplete reply, including
+    one that failed to parse, its message extended with ``hint`` on how to
+    bring the reply under the output cap."""
+    try:
+        with lm_role("dataset_gen") as scope:
+            yield scope
+        scope.raise_if_incomplete()
+    except LMOutputIncomplete as exc:
+        exc.args = (f"{exc.args[0]}{hint}",)
+        raise
 
 
 @dataclass
@@ -631,7 +651,7 @@ class SyntheticDatasetBuilder:
             ),
         )
 
-        with dspy.context(lm=lm):
+        with dspy.context(lm=lm), _generation_scope(_SKILL_GEN_HINT):
             result = self.generator(
                 artifact_text=artifact_text,
                 artifact_type=artifact_type,
@@ -857,7 +877,7 @@ class SyntheticDatasetBuilder:
                 num_retries=5,
             ),
         )
-        with dspy.context(lm=lm):
+        with dspy.context(lm=lm), _generation_scope(_BUCKET_GEN_HINT):
             raw = lm(prompt=prompt)
 
         if isinstance(raw, list):

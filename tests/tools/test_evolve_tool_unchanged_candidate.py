@@ -18,6 +18,7 @@ from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutRows
 from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
 from evolution.tools.hermes_source import HermesToolSource
+from evolution.tools.tool_proposer import BudgetAwareToolProposer
 from evolution.tools.tool_source import MCPManifestSource
 from tests.tools.test_evolve_tool_cl_aware_gate import (
     _fake_validation_report,
@@ -187,5 +188,60 @@ class TestUnchangedToolDescription:
     def test_changed_description_still_reaches_the_gate(self, temp_manifest, tmp_path):  # noqa: F811
         run_dir = tmp_path / "run"
         holdout_eval = _run_healthy(temp_manifest, run_dir, "Find  things.")
-        assert _gate(run_dir)["decision"] == "deploy"
+        payload = _gate(run_dir)
+        assert payload["decision"] == "deploy"
+        assert payload["reflection_proposals"] == {
+            "attempted": 0, "truncated": 0, "unverified": 0,
+        }
         holdout_eval.assert_called()
+
+
+def _preset_proposer(attempted: int, truncated: int, unverified: int) -> type:
+    class _Preset(BudgetAwareToolProposer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.proposals_attempted = attempted
+            self.proposals_truncated = truncated
+            self.proposals_unverified = unverified
+
+    return _Preset
+
+
+class TestReflectionIncomplete:
+    def _run(self, manifest: Path, run_dir: Path, counts: tuple[int, int, int], **extra) -> None:
+        with patch(
+            "evolution.tools.evolve_tool.BudgetAwareToolProposer",
+            new=_preset_proposer(*counts),
+        ):
+            _run_healthy(manifest, run_dir, _BASELINE, **extra)
+
+    def test_all_incomplete_reports_reflection_incomplete(
+        self, temp_manifest, tmp_path, capsys,  # noqa: F811
+    ):
+        run_dir = tmp_path / "run"
+        self._run(temp_manifest, run_dir, (2, 2, 0), apply=True)
+
+        payload = _gate(run_dir)
+        assert payload["decision"] == "reject"
+        assert payload["reason"] == "reflection_incomplete"
+        assert payload["reflection_proposals"] == {"attempted": 2, "truncated": 2, "unverified": 0}
+        captured = capsys.readouterr()
+        assert (
+            "--apply skipped: gate rejected (decision: reject, reason: reflection_incomplete)"
+            in captured.err
+        )
+        out = " ".join(captured.out.split())
+        assert "every reflection proposal was truncated or unverified" in out
+        assert "lm_integrity.by_role.reflection" in out
+        assert "nothing to deploy" in out
+        assert "larger output budget" in out
+
+    def test_partial_incomplete_stays_unchanged_candidate(
+        self, temp_manifest, tmp_path,  # noqa: F811
+    ):
+        run_dir = tmp_path / "run"
+        self._run(temp_manifest, run_dir, (2, 1, 0))
+
+        payload = _gate(run_dir)
+        assert payload["reason"] == "unchanged_candidate"
+        assert payload["reflection_proposals"] == {"attempted": 2, "truncated": 1, "unverified": 0}

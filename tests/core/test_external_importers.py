@@ -21,6 +21,8 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -81,6 +83,13 @@ from tests.hermes_state_db import (
     populate_hermes_home,
     state_db_of_kind,
     write_legacy_session,
+)
+from tests.core.test_lm_integrity_roles import (  # noqa: F401 — fixture used by name
+    RELEVANCE_CONTENT,
+    ScriptedReplies,
+    lm_seam,
+    reply,
+    resolved_lm,
 )
 
 
@@ -1305,6 +1314,60 @@ class TestRelevanceFilter:
         assert "AuthenticationError" in warnings[0]
         assert "invalid api key" in warnings[0]
         assert "sort these messages" not in warnings[0]
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_truncated_relevance_reply_dropped():
+    """A relevant verdict that stopped at its output cap is a failed scoring,
+    not an example; the complete reply after it is still kept."""
+    resolved = resolved_lm(ScriptedReplies(
+        reply("length", RELEVANCE_CONTENT), reply("stop", RELEVANCE_CONTENT),
+    ))
+    messages = [
+        {"task_input": "sort these messages by topic", "source": "claude-code"},
+        {"task_input": "categorize my emails please", "source": "claude-code"},
+    ]
+    buf = io.StringIO()
+    with patch("evolution.core.external_importers.resolve_default_lm", return_value=resolved), \
+         patch("evolution.core.external_importers.console", Console(file=buf, width=200)):
+        examples = RelevanceFilter(model=None).filter_and_score(
+            messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+        )
+
+    assert len(examples) == 1
+    assert examples[0].expected_behavior == "group by topic"
+    assert "LLM scoring: 1/2 failed" in buf.getvalue()
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_unverified_relevance_reply_dropped():
+    resolved = resolved_lm(reply("content_filter", RELEVANCE_CONTENT))
+    buf = io.StringIO()
+    with patch("evolution.core.external_importers.resolve_default_lm", return_value=resolved), \
+         patch("evolution.core.external_importers.console", Console(file=buf, width=200)):
+        examples = RelevanceFilter(model=None).filter_and_score(
+            [{"task_input": "sort these messages by topic", "source": "claude-code"}],
+            "categorize", "Sort text into topics.", max_examples=10,
+        )
+
+    assert examples == []
+    assert "LLM scoring: 1/1 failed" in buf.getvalue()
+
+
+def test_standalone_import_installs_the_lm_integrity_guard():
+    """``python -m evolution.core.external_importers`` must refuse incomplete
+    relevance replies, which needs the guard that feeds role scopes."""
+    probe = (
+        "import evolution.core.external_importers\n"
+        "import evolution.core.lm_integrity as integrity\n"
+        "from dspy.clients.lm import LM\n"
+        "assert integrity._GUARD_INSTALLED\n"
+        "assert getattr(LM._check_truncation, '_lm_integrity_patched', False)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", probe], capture_output=True, text=True, timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 

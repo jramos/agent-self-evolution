@@ -11,6 +11,7 @@ from typing import Optional
 import dspy
 
 from evolution.core.frontmatter import split_frontmatter  # noqa: F401 — re-exported for callers
+from evolution.core.lm_integrity import lm_role
 
 
 def load_skill(skill_path: Path) -> dict:
@@ -106,7 +107,9 @@ class SkillModule(dspy.Module):
                 _closed_loop_task_id=closed_loop_task_id,
                 _candidate_text=self.skill_text,
             )
-        result = self.predictor(task_input=task_input)
+        with lm_role("task") as scope:
+            result = self.predictor(task_input=task_input)
+        scope.raise_if_incomplete()
         return dspy.Prediction(output=result.output)
 
     @property

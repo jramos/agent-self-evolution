@@ -51,6 +51,8 @@ Reference of the major modules in `evolution/`. Each entry: what it owns, the pu
 **Public surface:**
 - `BudgetAwareProposer(baseline_chars, max_growth=0.2, safety_margin=0.10)` — call instance is `__call__(candidate, reflective_dataset, components_to_update) -> dict[str, str]`.
 
+**Incomplete replies:** `_propose_checked` runs the reflection predictor inside `lm_role("reflection")` and raises `LMOutputTruncated` / `LMOutputUnverified` for a truncated or unknown final response, which GEPA logs and skips. `proposals_attempted`, `proposals_truncated` and `proposals_unverified` back `reflection_counts()` (the `reflection_proposals` block) and `all_proposals_incomplete()`, true when at least one proposal was attempted and every one was incomplete. `BudgetAwareToolProposer` and `PromptSectionProposer` inherit the counters and the checked call. `REFLECTION_MAX_TOKENS` (`evolution/core/config.py`) is the one output cap every GEPA reflection LM uses.
+
 **Implementation notes:**
 - Required because `gepa.optimize`'s `reflection_prompt_template` kwarg is unconditionally rejected when `DspyAdapter` is in use (`gepa/api.py:317-321`). DSPy's documented extension point is `instruction_proposer: ProposalFn` on `dspy.GEPA`.
 - Prompt-engineering choices are deliberate (countdown framing, "at most N chars", loss-frame, one-shot tight example) — references are inline in the source.
@@ -273,6 +275,20 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
 
 **Inputs must be paired:** equal-length arrays where index `i` in both refers to the same example. Raises `ValueError` on length mismatch or empty input.
 
+## evolution/core/lm_integrity.py — completion state and served-model identity
+
+**Owns:** classifying every in-process LM response and the per-role policy for an incomplete one. Imports stdlib only.
+
+**Public surface:**
+- `response_facts(response)` — `ResponseFacts(state, reason, served_model)` for a chat `ModelResponse` (worst of its choices: `truncated` over `unknown` over `complete`) or a Responses-API response (`status`, `incomplete_details.reason`).
+- `lm_role(role)` — context manager scoping the calls inside it to one of `ROLES` (`task`, `judge`, `reflection`, `dataset_gen`, `relevance`); the innermost scope receives each response. `LMCallScope.raise_if_incomplete()` raises `LMOutputTruncated` or `LMOutputUnverified` (both `LMOutputIncomplete`, an `Exception`, picklable) when the last response is not complete. An `Exception` leaving the block after an incomplete last response is replaced by that response's incomplete error, chained from it. Entering a scope raises `RuntimeError` when the `BaseLM` guard was never installed (`mark_guard_installed`, called by `lm_timing_callback` at import), since no scope would see a response.
+- `normalize_model_id`, `same_model` — last `/` segment, casefolded, trailing `-YYYY-MM-DD` / `-YYYYMMDD` stripped.
+- `validate_integrity_block` — shape check `write_gate_decision` applies to a caller-supplied `lm_integrity`.
+
+**Policy.** The guard never raises on completion state; each call site does. Reflection skips the proposal, task and judge leave the example unscored, dataset generation stops, relevance drops the candidate, `SaveCallJudge` abstains the rep, `PromptModule` passthrough records only, and unscoped calls (MIPROv2 fallback, Tier 4) record and warn only. In every scoped role, a reply that is incomplete and also fails to parse raises the incomplete error from the parse error. A native finish reason that is itself a complete chat reason (`stop`, `tool_calls`, as OpenRouter sends on every reply) is complete. The guard never breaks an LM call: a response it cannot classify is `unknown` (`facts_error`), and a failure to record is logged. Each incomplete state is warned once per role and model, with cost recording on or off. A missing `finish_reason` is invisible (litellm defaults it to `stop`), as are Anthropic/Bedrock stop reasons litellm does not map.
+
+**Served model.** Recorded per role and requested model; a mismatch after `normalize_model_id` is counted, and warned once, only at a non-local endpoint. It never aborts.
+
 ## evolution/core/lm_timing_callback.py — LM observability
 
 **Owns:** per-LM-call timing, heartbeat warnings, and per-attempt litellm failure logging.
@@ -282,6 +298,8 @@ Score is **never** modified by `pred_trace` enrichment — GEPA enforces score e
 - `register_litellm_failure_callback()` — installs `_log_litellm_failure` into `litellm.failure_callback`. Idempotent + lock-guarded against TOCTOU on concurrent first-import.
 
 **Cost accounting:** `CostLedger` / `COST_LEDGER` aggregate per-model cost. `_install_cost_ceiling_lm_guard()` wraps `BaseLM.__call__`, `acall` and `_process_lm_response` so each call's cost is recorded from its response before it returns and the ceiling raises `CostCeilingExceeded` (`reason` `cost_ceiling_exceeded` or `unpriced_model`) at call start; litellm's success callback covers only direct litellm calls. Unpriced calls count in `n_lm_cost_uncaptured`. `is_local_endpoint`, `unpriced_remote_models` and `enforce_unpriced_model_policy` implement the unpriced-model policy (raising `UnpricedModelRefused` at preflight); `uncaptured_cost_note` renders the lower-bound note. `ResolvedLM.effective_api_base` (in `evolution/core/hermes_provider.py`) gives the endpoint a preflight classifies, including for factory-built Codex and Nous LMs. The orchestrator's phase adapters carry `cost_flags` / `cost_flag_note` (`evolution/orchestrator/adapters.py`): a phase with `create_pr` under `--allow-pr` must set `max_cost_usd` or `max_total_cost_usd`, and the run-spec check names the key.
+
+**LM output integrity:** the same guard hands each response's completion state, served model and effective output cap to `CostLedger.record_response_facts`, summarised by `integrity_summary()` as the `lm_integrity` block (see `lm_integrity.py` below and `data_models.md`). Each metered call also records a cost status per role and model: `priced`, `unpriced` (litellm cannot price it), or `malformed_usage` (a negative, boolean, fractional or non-finite counter, an unreported prompt or completion count, or cached above prompted tokens; read from `input_tokens` / `output_tokens` for Responses-API usage). Malformed usage adds $0, counts in `malformed_usage_calls` and `n_lm_malformed_usage`, is named a lower bound in the cost note, and never trips `unpriced_model` or aborts; litellm's `Usage` coerces a missing count to 0, so this mostly guards non-litellm response objects. `_neutralise_dspy_truncation_check` replaces dspy's `LM._check_truncation` with a no-op once `_verify_dspy_truncation_seam` has confirmed the method signature and its `forward` / `aforward` call sites; a mismatch raises `RuntimeError` at import (see `dependencies.md`, dspy section). The `uncaptured` status of `record_agent_cost(..., partial=)` is agent-side and separate.
 
 **Heartbeat tiers** (`_HEARTBEAT_TIERS`):
 - 60s → DEBUG (cold-cache calls cross this legitimately; WARNING here would train the user to ignore heartbeats)

@@ -7,6 +7,7 @@ downstream calibration scripts can use the same parsers.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import subprocess
@@ -19,7 +20,10 @@ from rich.console import Console
 from rich.table import Table
 
 from evolution.core.abstention import abstained_reps, abstained_task_reps
+from evolution.core.lm_integrity import LMOutputIncomplete
 from evolution.validation.agent_runner import CANDIDATE_PLUGIN_NAME, AgentRunResult
+
+logger = logging.getLogger(__name__)
 
 INVALID_SKILL = "<invalid>"
 
@@ -42,6 +46,10 @@ class TaskResult:
     # abstained-rep count (reps - n_scored), None outside the validator's rep loop.
     skill_calls_per_rep: list[list[str]] = field(default_factory=list)
     n_abstained: Optional[int] = None
+    # The primary agent model names seen across all reps, compared between
+    # arms; and every model the reps billed, recorded but never compared.
+    model_names: tuple[str, ...] = ()
+    observed_models: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Single-run (reps=1) callers construct with `passed` only; derive
@@ -127,7 +135,8 @@ def score_task(
     ``run.tool_calls_with_args`` whose name is ``memory`` (each item the
     call's ``arguments`` dict). Layer 2 is short-circuited when Layer 1
     fails — the judge is never called, so no LLM cost is spent on a task
-    that already failed the trigger test. ``test_command`` mode ignores
+    that already failed the trigger test. An incomplete judge reply
+    (``LMOutputIncomplete``) abstains the rep. ``test_command`` mode ignores
     Layer 2.
     """
     if run.error is not None:
@@ -163,7 +172,14 @@ def score_task(
             for c in run.tool_calls_with_args
             if c.get("name") == "memory"
         ]
-        if layer2_judge_fn(memory_calls) < layer2_threshold:
+        try:
+            layer2_score = layer2_judge_fn(memory_calls)
+        except LMOutputIncomplete as exc:
+            logger.info(
+                "Layer 2 %s reply %s (%s); the rep abstains", exc.role, exc.state, exc.reason,
+            )
+            return False, True
+        if layer2_score < layer2_threshold:
             return False, False
     return True, False
 

@@ -25,7 +25,7 @@ The primary user-facing interface.
 | Flag | Default | Notes |
 |---|---|---|
 | `--optimizer-model <name>` | `openai/gpt-4.1` | Default LM bound to `dspy.configure` (eval LM). |
-| `--reflection-model <name>` | `openai/gpt-5-mini` | Drives the GEPA instruction proposer. Reasoning models require `max_tokens >= 16000` (we set 32000). |
+| `--reflection-model <name>` | `openai/gpt-5-mini` | Drives the GEPA instruction proposer. Reasoning models require `max_tokens >= 16000` (`REFLECTION_MAX_TOKENS` in `evolution/core/config.py`, value 32000). |
 | `--eval-model <name>` | `openai/gpt-4.1-mini` | Judge model for scoring + dataset gen. |
 
 ### Dataset

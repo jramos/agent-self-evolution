@@ -7,14 +7,23 @@ exercise the counter-increment + re-raise contract on SentinelParseError.
 
 from pathlib import Path
 
+import dspy
 import pytest
+from dspy.utils.exceptions import AdapterParseError
 
+from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.tools.tool_module import _render_manifest_for_prompt
 from evolution.tools.tool_proposer import (
     BudgetAwareToolProposer,
     extract_and_rebuild,
 )
 from evolution.tools.tool_source import SentinelParseError, ToolManifest
+from tests.skills.test_budget_aware_proposer import (  # noqa: F401 — fixture used by name
+    _cut_reflection_lm,
+    _reflection_lm,
+    reflection_seam,
+)
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 
@@ -118,6 +127,70 @@ class TestBudgetAwareToolProposerErrorHandling:
         assert proposer.component_name in updated
         expected = _render_manifest_for_prompt(manifest, "search_files", new_description)
         assert updated[proposer.component_name] == expected
+
+
+def _tool_proposer() -> tuple[BudgetAwareToolProposer, ToolManifest]:
+    manifest = ToolManifest.from_json_file(FIXTURES / "multiple_tools.json")
+    proposer = BudgetAwareToolProposer(
+        target_tool_name="search_files",
+        manifest=manifest,
+        target_description="Find things.",
+        baseline_chars=len("Find things."),
+    )
+    return proposer, manifest
+
+
+def _call_tool_proposer(proposer: BudgetAwareToolProposer) -> dict[str, str]:
+    return proposer(
+        candidate={proposer.component_name: "current"},
+        reflective_dataset={proposer.component_name: [{"Feedback": "f"}]},
+        components_to_update=[proposer.component_name],
+    )
+
+
+@pytest.mark.usefixtures("reflection_seam")
+class TestToolReflectionIntegrity:
+    def test_truncated_reflection_raises_and_counts(self):
+        """The sentinel region closed before the cut, and the reply is still
+        refused: a cut reply is never trusted on its sentinels."""
+        proposer, manifest = _tool_proposer()
+        closed = _render_manifest_for_prompt(manifest, "search_files", "Find files.")
+        with dspy.context(lm=_reflection_lm("length", closed)):
+            with pytest.raises(LMOutputTruncated) as excinfo:
+                _call_tool_proposer(proposer)
+        assert excinfo.value.role == "reflection"
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 1, "unverified": 0}
+        assert proposer.sentinel_failures == 0
+        assert COST_LEDGER.summary()["by_model"]["gpt-4.1"]["calls"] == 1
+
+    def test_content_filter_reflection_raises_unverified(self):
+        proposer, manifest = _tool_proposer()
+        closed = _render_manifest_for_prompt(manifest, "search_files", "Find files.")
+        with dspy.context(lm=_reflection_lm("content_filter", closed)):
+            with pytest.raises(LMOutputUnverified):
+                _call_tool_proposer(proposer)
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 0, "unverified": 1}
+        assert COST_LEDGER.summary()["by_model"]["gpt-4.1"]["calls"] == 1
+
+    def test_unparseable_truncated_reflection_counts(self):
+        proposer, _ = _tool_proposer()
+        with dspy.context(lm=_cut_reflection_lm()):
+            with pytest.raises(LMOutputTruncated) as excinfo:
+                _call_tool_proposer(proposer)
+        assert isinstance(excinfo.value.__cause__, AdapterParseError)
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 1, "unverified": 0}
+        assert proposer.all_proposals_incomplete() is True
+
+    def test_complete_reflection_unchanged(self):
+        proposer, manifest = _tool_proposer()
+        improved = _render_manifest_for_prompt(
+            manifest, "search_files", "Find files in the repo by name."
+        )
+        with dspy.context(lm=_reflection_lm("stop", improved)):
+            updated = _call_tool_proposer(proposer)
+        assert updated == {proposer.component_name: improved}
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 0, "unverified": 0}
+        assert COST_LEDGER.summary()["by_model"]["gpt-4.1"]["calls"] == 1
 
 
 class TestBudgetAwareToolProposerTemplate:

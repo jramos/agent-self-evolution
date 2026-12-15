@@ -8,12 +8,17 @@ from types import SimpleNamespace
 from typing import Callable
 
 import dspy
+import litellm
 import pytest
 from dspy.utils.exceptions import AdapterParseError
 from dspy.utils.parallelizer import ParallelExecutor
 
+import evolution.core.lm_timing_callback as ltc
 from evolution.core import holdout_eval
 from evolution.core.holdout_eval import HoldoutIncomplete, score_holdout, score_holdout_rows
+from evolution.skills.skill_module import SkillModule
+from tests.core.test_lm_cost_seam import _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 
 def examples(n: int) -> list:
@@ -585,3 +590,68 @@ class TestRowDetails:
                 Echo(), examples(3), half, None,
                 on_unscored="score_zero", num_threads=num_threads, detail=detail,
             )
+
+
+_SKILL_REPLY = "[[ ## reasoning ## ]]\nr\n\n[[ ## output ## ]]\nanswer"
+
+
+class TestTruncationIsUnscored:
+    """A real SkillModule over a mock LM that truncates on chosen rows."""
+
+    @pytest.fixture(autouse=True)
+    def _passthrough(self, monkeypatch):
+        monkeypatch.setattr(litellm, "completion", _mock_only)
+        monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+
+    @staticmethod
+    def _run(
+        monkeypatch: pytest.MonkeyPatch,
+        n: int,
+        truncate_rows: set[int],
+        num_threads: int = 4,
+        truncated_content: str = _SKILL_REPLY,
+    ):
+        real = litellm.completion
+
+        def completion(*args, **kwargs):
+            text = str(kwargs.get("messages"))
+            row = next((i for i in range(n) if f"row-{i}-end" in text), None)
+            if row in truncate_rows:
+                body = _body("gpt-4.1-2025-04-14", "length", truncated_content)
+            else:
+                body = _body("gpt-4.1-2025-04-14", "stop", _SKILL_REPLY)
+            return real(*args, **{**kwargs, "mock_response": body})
+
+        monkeypatch.setattr(litellm, "completion", completion)
+        lm = dspy.LM("openai/gpt-4.1", max_tokens=50, api_key="sk-fake", cache=False)
+        exs = [
+            dspy.Example(task_input=f"row-{i}-end").with_inputs("task_input")
+            for i in range(n)
+        ]
+        return score_holdout(
+            SkillModule("Do it."), exs, lambda e, p: 1.0, lm,
+            on_unscored="raise", num_threads=num_threads,
+        )
+
+    def test_truncated_row_is_unscored(self, monkeypatch):
+        with pytest.raises(HoldoutIncomplete) as excinfo:
+            self._run(monkeypatch, 3, {1})
+        record = excinfo.value.as_record()
+        assert record["exception_types"] == {"LMOutputTruncated": 1}
+        assert record["failed_indices"] == [1]
+
+    def test_unparseable_truncated_row_is_unscored_as_truncated(self, monkeypatch):
+        with pytest.raises(HoldoutIncomplete) as excinfo:
+            self._run(monkeypatch, 3, {1}, truncated_content="[[ ## reasoning ## ]]\ncut")
+        record = excinfo.value.as_record()
+        assert record["exception_types"] == {"LMOutputTruncated": 1}
+        assert record["failed_indices"] == [1]
+
+    def test_scopes_isolated_across_threads(self, monkeypatch):
+        with pytest.raises(HoldoutIncomplete) as excinfo:
+            self._run(monkeypatch, 8, {5}, num_threads=4)
+        assert excinfo.value.as_record()["failed_indices"] == [5]
+
+    def test_complete_rows_score(self, monkeypatch):
+        mean, per_example = self._run(monkeypatch, 4, set())
+        assert per_example == [1.0] * 4

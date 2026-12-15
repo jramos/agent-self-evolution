@@ -176,7 +176,7 @@ class BudgetAwareToolProposer(BudgetAwareProposer):
             reflective_dataset.get(self.component_name, [])
         )
 
-        prediction = self.propose(
+        prediction = self._propose_checked(
             current_instruction=current_instruction,
             examples_with_feedback=feedback,
         )

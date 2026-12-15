@@ -21,6 +21,8 @@ from typing import Any, Literal, Mapping, Sequence
 
 import dspy
 
+from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified, lm_role
+
 logger = logging.getLogger(__name__)
 
 ProposerMode = Literal["compression", "balanced", "growth"]
@@ -220,6 +222,9 @@ class BudgetAwareProposer:
             )
         self.baseline_chars = baseline_chars
         self.mode = mode
+        self.proposals_attempted = 0
+        self.proposals_truncated = 0
+        self.proposals_unverified = 0
         prompt_growth = max(0.0, max_growth - safety_margin)
         # Floor at 1 so the LM never gets handed a literal 0; baseline_chars=0
         # is the documented "disable the budget" case anyway.
@@ -259,7 +264,7 @@ class BudgetAwareProposer:
             if name not in candidate or name not in reflective_dataset:
                 continue
             examples_text = self._format_examples(reflective_dataset[name])
-            result = self.propose(
+            result = self._propose_checked(
                 current_instruction=candidate[name],
                 examples_with_feedback=examples_text,
             )
@@ -281,6 +286,57 @@ class BudgetAwareProposer:
                 )
             updated[name] = new_text
         return updated
+
+    def _propose_checked(self, **inputs: Any) -> dspy.Prediction:
+        """Run the reflection predictor and refuse a reply whose final
+        response was cut at its output cap or whose completion is unknown.
+
+        The raise is an ``Exception``, so GEPA logs it and skips the proposal
+        instead of scoring a fragment as a candidate.
+        """
+        self.proposals_attempted += 1
+        try:
+            with lm_role("reflection") as scope:
+                result = self.propose(**inputs)
+                scope.raise_if_incomplete()
+        except LMOutputTruncated:
+            self.proposals_truncated += 1
+            raise
+        except LMOutputUnverified:
+            self.proposals_unverified += 1
+            raise
+        return result
+
+    def reflection_counts(self) -> dict[str, int]:
+        """The ``reflection_proposals`` block of a gate decision."""
+        return {
+            "attempted": self.proposals_attempted,
+            "truncated": self.proposals_truncated,
+            "unverified": self.proposals_unverified,
+        }
+
+    @staticmethod
+    def incomplete_notice(model_flag: str | None = None) -> str:
+        """The console line for a search whose every reflection proposal was
+        incomplete. ``model_flag`` names the CLI flag that picks the
+        reflection model, when the entry point has one."""
+        flag = f" ({model_flag})" if model_flag else ""
+        return (
+            "✗ Optimizer returned the baseline unchanged because every reflection "
+            "proposal was truncated or unverified — nothing to deploy. See "
+            "lm_integrity.by_role.reflection in gate_decision.json and use a "
+            f"reflection model with a larger output budget{flag}."
+        )
+
+    def all_proposals_incomplete(self) -> bool:
+        """Whether the search attempted at least one proposal and every one
+        came back truncated or unverified, so the optimizer never saw a
+        reflection product."""
+        return (
+            self.proposals_attempted >= 1
+            and self.proposals_truncated + self.proposals_unverified
+            == self.proposals_attempted
+        )
 
     @staticmethod
     def _format_examples(reflective_examples: Sequence[Mapping[str, Any]]) -> str:

@@ -1,13 +1,20 @@
 """Tests for skill module loading and parsing."""
 
+import dspy
+import litellm
 import pytest
 
+import evolution.core.lm_timing_callback as ltc
+from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.skills.skill_module import (
     SkillModule,
     load_skill,
     reassemble_skill,
     split_frontmatter,
 )
+from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 
 SAMPLE_SKILL = """---
@@ -223,3 +230,56 @@ class TestSkillModuleGEPAContract:
         assert any(
             instructions == "REACHABLE" for _, instructions in names_and_instructions
         ), names_and_instructions
+
+
+def _mock_lm(finish_reason: str, content: str, **kwargs) -> dspy.LM:
+    return dspy.LM(
+        "openai/gpt-4.1",
+        max_tokens=50,
+        api_key="sk-fake",
+        cache=False,
+        mock_response=_body("gpt-4.1-2025-04-14", finish_reason, content),
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def lm_seam(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "completion", _mock_only)
+    monkeypatch.setattr(litellm, "acompletion", _amock_only)
+    monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback or []))
+    COST_LEDGER.reset()
+    yield
+    COST_LEDGER.reset()
+
+
+SKILL_CONTENT = "[[ ## reasoning ## ]]\nr\n\n[[ ## output ## ]]\ncut off"
+
+
+@pytest.mark.usefixtures("lm_seam")
+class TestSkillModuleIntegrity:
+    def test_truncated_task_output_raises(self):
+        module = SkillModule("Do the thing.")
+        with dspy.context(lm=_mock_lm("length", SKILL_CONTENT)):
+            with pytest.raises(LMOutputTruncated) as excinfo:
+                module(task_input="x")
+        assert excinfo.value.role == "task"
+
+    def test_content_filter_task_raises_unverified(self):
+        module = SkillModule("Do the thing.")
+        with dspy.context(lm=_mock_lm("content_filter", SKILL_CONTENT)):
+            with pytest.raises(LMOutputUnverified):
+                module(task_input="x")
+
+    def test_complete_task_output_returns(self):
+        module = SkillModule("Do the thing.")
+        with dspy.context(lm=_mock_lm("stop", SKILL_CONTENT)):
+            assert module(task_input="x").output == "cut off"
+        assert COST_LEDGER.integrity_summary()["by_role"]["task"]["gpt-4.1"]["responses"] == 1
+
+    def test_behavioral_branch_makes_no_lm_call(self):
+        module = SkillModule("Do the thing.")
+        with dspy.context(lm=_mock_lm("length", SKILL_CONTENT)):
+            module(task_input="x", closed_loop_task_id="t")
+        assert COST_LEDGER.integrity_summary()["by_role"] == {}

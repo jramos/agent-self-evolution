@@ -1,7 +1,15 @@
 """PromptModule — DSPy wrapper exposing the candidate section as predictor instructions."""
 from __future__ import annotations
 
+import dspy
+import litellm
+import pytest
+
+import evolution.core.lm_timing_callback as ltc
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.prompts.prompt_module import PromptModule
+from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 
 def test_stores_candidate_in_predictor_instructions():
@@ -49,3 +57,36 @@ def test_named_predictors_exposes_target():
     module = PromptModule(section_name="MEMORY_GUIDANCE", candidate_text="x")
     names = [name for name, _ in module.named_predictors()]
     assert any("passthrough" in n for n in names)
+
+
+def _mock_lm(finish_reason: str, content: str, **kwargs) -> dspy.LM:
+    return dspy.LM(
+        "openai/gpt-4.1",
+        max_tokens=50,
+        api_key="sk-fake",
+        cache=False,
+        mock_response=_body("gpt-4.1-2025-04-14", finish_reason, content),
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def lm_seam(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "completion", _mock_only)
+    monkeypatch.setattr(litellm, "acompletion", _amock_only)
+    monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback or []))
+    COST_LEDGER.reset()
+    yield
+    COST_LEDGER.reset()
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_prompt_passthrough_records_without_raising():
+    module = PromptModule(section_name="MEMORY_GUIDANCE", candidate_text="body")
+    content = "[[ ## reasoning ## ]]\nr\n\n[[ ## response ## ]]\ncut"
+    with dspy.context(lm=_mock_lm("length", content)):
+        pred = module(task="anything", closed_loop_task_id="t")
+    assert pred._candidate_text == "body"
+    row = COST_LEDGER.integrity_summary()["by_role"]["task"]["gpt-4.1"]
+    assert row["truncated"] == 1

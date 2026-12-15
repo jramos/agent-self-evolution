@@ -271,6 +271,8 @@ class TaskResult:
     tool_calls_seq: list[str]
     duration_seconds: float
     model_name: Optional[str] = None
+    model_names: tuple[str, ...] = ()       # distinct primary models across all reps
+    observed_models: tuple[str, ...] = ()   # union of every model the agent billed; telemetry only
     error: Optional[str] = None
     pass_rate: Optional[float] = None
     n_passed: Optional[int] = None
@@ -280,6 +282,8 @@ class TaskResult:
 ```
 
 `pass_rate` is `n_passed / n_scored` over the validator's reps. Abstained reps are excluded and counted in `n_abstained` (`reps − n_scored`). `skill_calls_per_rep` records, for every task and every scored rep, the skills the agent invoked in order, as the agent named them (the `cl-candidate:` prefix kept, ignored skills included, `<invalid>` for a non-string argument; empty lists when it invoked none). `abstained` is true only when every rep abstained. The counts are `None` on a result that didn't come from the validator's rep loop.
+
+`model_names` feeds the model-mismatch rule: when the baseline and evolved arms of a task both recorded `model_names` and the two sets differ after `normalize_model_id`, both arms abstain (`n_abstained = reps`, `n_scored = 0`, `skill_calls_per_rep = []`, `error: "agent model mismatch: ..."`), a warning is logged and the report's `decision_reasons` gains `"agent model mismatch on <task>: baseline [...] vs evolved [...]; task abstained"`. An arm with no model evidence is not a mismatch. `observed_models` is never compared, because Claude Code legitimately bills a smaller model for side calls.
 
 `tool_calls_seq` is the ordered list of tool names invoked during the agent's response. The behavioral-example metric in `_score_behavioral_example` reads `passed` directly to produce a binary score; `tool_calls_seq` lands in `render_feedback_block` for the reflection LM.
 
@@ -449,6 +453,7 @@ When the ceiling trips after the search has produced a candidate, the CLI also w
     "n_agent_runs": 0,
     "n_cost_uncaptured": 0,                      // agent runs with no, or only partly, priceable cost
     "n_lm_cost_uncaptured": 0,                   // in-process LM calls litellm could not price
+    "n_lm_malformed_usage": 0,                   // in-process LM calls whose usage could not be trusted; adds $0 (not priced)
     "n_stale_records_dropped": 0,                // records from an overlapping earlier run, discarded
     "total_cost_usd": 0.524,                     // total_usd + agent_cost_usd: what the ceiling meters
     "by_model": {
@@ -460,6 +465,7 @@ When the ceiling trips after the search has produced a candidate, the CLI also w
         "cost_usd": 0.524,
         "calls": 28,
         "cost_uncaptured_calls": 0,
+        "malformed_usage_calls": 0,
         "cache_hit_rate": 0.0
       }
     }
@@ -744,9 +750,41 @@ Which holdout rows the candidate took from, or recovered for, the other tools in
 - The console prints a one-line summary, and a deploy PR body gets a "Neighbor routing (report only)" section when the block is available and rows were lost or captured.
 - It's an additive key, so `schema_version` stays `"5"`.
 
+### `lm_integrity` block (every gate decision)
+
+Written by `write_gate_decision` from `COST_LEDGER.integrity_summary()` unless the caller supplies a well-formed one, on every outcome of the skill, tool, prompt-section and code paths, aborts included. Additive: no `schema_version` changes (the code path is at `"2"`).
+
+```jsonc
+"lm_integrity": {
+  "n_truncated": 0,                    // responses whose final state was truncated
+  "n_unknown_completion": 0,           // responses whose completion could not be verified
+  "n_served_model_mismatch": 0,        // remote-endpoint calls served by a different model
+  "by_role": {                         // role: task, judge, reflection, dataset_gen, relevance, unscoped
+    "reflection": {
+      "gpt-5-mini": {                  // requested model, provider prefix dropped
+        "responses": 40, "cache_hits": 0, "truncated": 0, "unknown_completion": 0,
+        "unknown_reasons": {},         // reason -> count
+        "max_output_tokens": [32000],  // effective caps seen (null when none was set)
+        "served_models": {"gpt-5-mini-2025-08-07": 40},   // "<unreported>" when absent
+        "served_model_mismatch": 0,
+        "cost_status": {"priced": 40, "unpriced": 0, "malformed_usage": 0}
+      }
+    }
+  }
+}
+```
+
+`cost_status` counts metered calls; a cache hit is not metered. A Tier 4 repair LM runs unscoped, so its effective cap appears under `by_role.unscoped`, not in `run_inputs`. The cost-ceiling-abort variant carries it too.
+
+### `reflection_proposals` and `reflection_incomplete`
+
+The skill, tool and prompt-section gate decisions written after a GEPA search carry `reflection_proposals: {"attempted", "truncated", "unverified"}`, the counts the proposer saw. `reason: "reflection_incomplete"` replaces `unchanged_candidate` only when GEPA produced the result and every attempted proposal (at least one) was truncated or unverified. On the skill MIPROv2 fallback the reason stays `unchanged_candidate` and `reflection_proposals` reports the counts GEPA observed before failing.
+
+`holdout_failure.exception_types` and `band_holdout.json` entries may name `LMOutputTruncated` or `LMOutputUnverified`: a task or judge reply that was cut off or unverifiable leaves its row unscored.
+
 ### `run_inputs` block
 
-Records the inputs to the run so a third party with the artifact alone can reproduce the result: seed, iterations, model versions (optimizer/reflection/eval), dataset size + holdout ratio, the resolved `--quality-gate` preset name, and the eval source.
+Records the inputs to the run so a third party with the artifact alone can reproduce the result: seed, iterations, model versions (optimizer/reflection/eval), `reflection_max_tokens` (the `REFLECTION_MAX_TOKENS` output cap of the GEPA reflection LM), dataset size + holdout ratio, the resolved `--quality-gate` preset name, and the eval source.
 
 ### Decision rule mapping
 - `decision_rule_used == "no_regression_only"` ⟺ `required_improvement == 0.0` AND `gate_mode == "no_regression"` (default). Pass requires `bootstrap.mean >= 0` within 1e-12 (`SCORE_TIE_TOLERANCE`), so a passing run can record a `bootstrap.mean` just below 0 (down to -1e-12).

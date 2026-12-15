@@ -39,6 +39,7 @@ from rich.panel import Panel
 
 from evolution.core.abstention import abstained_reps, abstained_task_reps
 from evolution.core.config import EvolutionConfig
+from evolution.core import config as core_config
 from evolution.core.deploy_target import (
     EXIT_DEPLOY_TARGET_CHANGED,
     DeployRefused,
@@ -718,7 +719,7 @@ def evolve_prompt_section(
     )
     reflection_lm = instantiate_lm(
         _reflection_rlm,
-        temperature=1.0, max_tokens=32000, cache=False,
+        temperature=1.0, max_tokens=core_config.REFLECTION_MAX_TOKENS, cache=False,
         request_timeout=300, num_retries=2,
     )
 
@@ -978,14 +979,24 @@ def evolve_prompt_section(
         # measured would be noise. With no usable floor to deploy instead (not
         # requested, or compiled empty), reject before spending a closed-loop run.
         if candidate_unchanged and floor_probe is None:
-            console.print(
-                "[yellow]✗ Optimizer returned the baseline section unchanged — "
-                "nothing to deploy[/yellow]"
+            unchanged_reason = (
+                "reflection_incomplete"
+                if proposer.all_proposals_incomplete()
+                else "unchanged_candidate"
             )
+            if unchanged_reason == "reflection_incomplete":
+                console.print(
+                    f"[yellow]{proposer.incomplete_notice('--reflection-model')}[/yellow]"
+                )
+            else:
+                console.print(
+                    "[yellow]✗ Optimizer returned the baseline section unchanged — "
+                    "nothing to deploy[/yellow]"
+                )
             write_gate_decision(output_dir, {
                 "schema_version": _GATE_SCHEMA_VERSION,
                 "decision": "reject",
-                "reason": "unchanged_candidate",
+                "reason": unchanged_reason,
                 "decision_signal": "closed_loop",
                 "baseline_chars": baseline_chars,
                 "evolved_chars": len(evolved_text),
@@ -995,6 +1006,7 @@ def evolve_prompt_section(
                 **({"saturation_preflight": preflight_block} if preflight_block is not None else {}),
                 "pr_created": _prompt_pr_block(create_pr_flag),
                 "sentinel_failures": proposer.sentinel_failures,
+                "reflection_proposals": proposer.reflection_counts(),
                 "val_aggregate_scores": val_aggregate_scores,
                 **({"val_signal_warning": val_warning} if val_warning is not None else {}),
                 **section_payload,
@@ -1008,8 +1020,8 @@ def evolve_prompt_section(
                     best_idx=best_candidate_idx,
                     decision="reject",
                 )
-            print_skipped_output_notices("unchanged_candidate", apply_in_place=apply)
-            return {"decision": "reject", "reason": "unchanged_candidate"}
+            print_skipped_output_notices(unchanged_reason, apply_in_place=apply)
+            return {"decision": "reject", "reason": unchanged_reason}
 
         # --- Deploy gate: closed-loop baseline vs evolved on the holdout suite ---
         console.print(
@@ -1183,6 +1195,7 @@ def evolve_prompt_section(
             "noise_aware": noise_aware_gate,
         },
         "sentinel_failures": proposer.sentinel_failures,
+        "reflection_proposals": proposer.reflection_counts(),
         "elapsed_seconds": elapsed,
         "cost": COST_LEDGER.summary(),
         "run_inputs": run_inputs,

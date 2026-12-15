@@ -16,6 +16,7 @@ import dspy
 from evolution.core.config import EvolutionConfig
 from evolution.core.fitness import _clamp_to_unit
 from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
+from evolution.core.lm_integrity import lm_role
 
 logger = logging.getLogger(__name__)
 
@@ -82,12 +83,13 @@ class SaveCallJudge:
                 num_retries=5,
             ),
         )
-        with dspy.context(lm=lm):
+        with dspy.context(lm=lm), lm_role("judge") as scope:
             result = self.judge(
                 task=task,
                 expected_content=expected_content,
                 saved_content=saved_content,
             )
+        scope.raise_if_incomplete()
         # _clamp_to_unit returns a neutral 0.5 on unparseable output. A 0.5 is
         # below the default 0.7 threshold, so a garbled judge response silently
         # fails an otherwise-good save — log the raw value so that's debuggable

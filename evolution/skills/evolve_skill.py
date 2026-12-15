@@ -32,6 +32,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from evolution.core.config import EvolutionConfig
+from evolution.core import config as core_config
 from evolution.core.auth_check import preflight as _preflight_lm_credentials
 from evolution.core.abstention import abstained_task_reps
 from evolution.core.saturation_check import (
@@ -389,8 +390,8 @@ def _default_gepa_runner(
     reflection_minibatch_size: int = 3,
     gepa_acceptance: str = "improvement_or_equal",
 ):
-    # max_tokens=32000 satisfies DSPy's reasoning-model floor of 16000
-    # (DSPy raises ValueError below that).
+    # core_config.REFLECTION_MAX_TOKENS must stay at or above DSPy's
+    # reasoning-model floor of 16000 (DSPy raises ValueError below that).
     reflection_lm_model = reflection_model or optimizer_model
     _reflection_lm = resolve_default_lm(role="reflection", explicit_model=reflection_lm_model)
     optimizer = dspy.GEPA(
@@ -401,7 +402,7 @@ def _default_gepa_runner(
         reflection_lm=instantiate_lm(
             _reflection_lm,
             temperature=1.0,
-            max_tokens=32000,
+            max_tokens=core_config.REFLECTION_MAX_TOKENS,
             cache=False,
             # 300s ≈ 3x the longest observed legitimate gpt-5-mini call.
             # num_retries=2 caps worst-case wall at 10min — preferable to
@@ -1592,19 +1593,31 @@ def evolve(
             # only short-circuit when no floor exists; otherwise the unchanged
             # candidate is barred from shipping at the fallback decision below.
             if candidate_unchanged and floor_text is None:
-                console.print(
-                    "[yellow]✗ Optimizer returned the baseline unchanged — "
-                    "nothing to deploy[/yellow]"
+                # A fallback optimizer's seed says nothing about the reflection.
+                unchanged_reason = (
+                    "reflection_incomplete"
+                    if optimizer_name == "GEPA" and proposer.all_proposals_incomplete()
+                    else "unchanged_candidate"
                 )
+                if unchanged_reason == "reflection_incomplete":
+                    console.print(
+                        f"[yellow]{proposer.incomplete_notice('--reflection-model')}[/yellow]"
+                    )
+                else:
+                    console.print(
+                        "[yellow]✗ Optimizer returned the baseline unchanged — "
+                        "nothing to deploy[/yellow]"
+                    )
                 write_gate_decision(output_dir, {
                     "schema_version": "5",
                     "decision": "reject",
-                    "reason": "unchanged_candidate",
+                    "reason": unchanged_reason,
                     "decision_signal": "synthetic",
                     "baseline_chars": len(skill["raw"]),
                     "evolved_chars": len(evolved_full),
                     "val_aggregate_scores": val_aggregate_scores,
                     "knee_point": knee_payload,
+                    "reflection_proposals": proposer.reflection_counts(),
                     "dataset": _dataset_payload(dataset),
                     "run_inputs": _build_run_inputs(),
                     "pr_created": disabled_pr_block(),
@@ -1619,7 +1632,7 @@ def evolve(
                         decision="reject",
                     )
                 print_skipped_output_notices(
-                    "unchanged_candidate",
+                    unchanged_reason,
                     apply_in_place=apply_in_place,
                     emit_patch=emit_patch,
                 )
@@ -1649,6 +1662,7 @@ def evolve(
                     "failed_constraints": [c.constraint_name for c in static_constraints if not c.passed],
                     "messages": [c.message for c in static_constraints if not c.passed],
                     "knee_point": knee_payload,
+                    "reflection_proposals": proposer.reflection_counts(),
                     "dataset": _dataset_payload(dataset),
                     "run_inputs": _build_run_inputs(),
                 })
@@ -1692,6 +1706,7 @@ def evolve(
                         "evolved_chars": evolved_chars,
                         "growth_pct": growth_pct,
                         "knee_point": knee_payload,
+                        "reflection_proposals": proposer.reflection_counts(),
                         "dataset": _dataset_payload(dataset),
                     },
                 )
@@ -1808,6 +1823,7 @@ def evolve(
                         "evolved_chars": evolved_chars,
                         "growth_pct": growth_pct,
                         "knee_point": knee_payload,
+                        "reflection_proposals": proposer.reflection_counts(),
                         "dataset": _dataset_payload(dataset),
                         "run_inputs": run_inputs,
                     })
@@ -1865,6 +1881,7 @@ def evolve(
                         "evolved_chars": evolved_chars,
                         "growth_pct": growth_pct,
                         "knee_point": knee_payload,
+                        "reflection_proposals": proposer.reflection_counts(),
                         "dataset": _dataset_payload(dataset),
                         "run_inputs": run_inputs,
                     })
@@ -2109,6 +2126,7 @@ def evolve(
                             "evolved_chars": evolved_chars,
                             "growth_pct": growth_pct,
                             "knee_point": knee_payload,
+                            "reflection_proposals": proposer.reflection_counts(),
                             "dataset": _dataset_payload(dataset),
                             "run_inputs": run_inputs,
                         })
@@ -2153,6 +2171,7 @@ def evolve(
                             "evolved_chars": evolved_chars,
                             "growth_pct": growth_pct,
                             "knee_point": knee_payload,
+                            "reflection_proposals": proposer.reflection_counts(),
                             "dataset": _dataset_payload(dataset),
                             "run_inputs": run_inputs,
                         })
@@ -2271,6 +2290,7 @@ def evolve(
                 "failed_constraints": [c.constraint_name for c in growth_constraints if not c.passed],
                 "messages": [c.message for c in growth_constraints if not c.passed],
                 "knee_point": knee_payload,
+                "reflection_proposals": proposer.reflection_counts(),
                 "dataset": _dataset_payload(dataset),
                 "run_inputs": run_inputs,
                 # Persist the val distribution so the discrimination signal
@@ -2709,7 +2729,7 @@ def evolve(
     default=None,
     help="Model for the GEPA reflection LM (the LM the instruction proposer "
     "calls). DSPy's GEPA docstring recommends gpt-5-class reasoning models. "
-    "Reasoning models require max_tokens >= 16000 (we set 32000). "
+    f"Reasoning models require max_tokens >= 16000 (we set {core_config.REFLECTION_MAX_TOKENS}). "
     "When unset, falls back to --optimizer-model.",
 )
 @click.option(

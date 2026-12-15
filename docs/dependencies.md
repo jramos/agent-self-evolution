@@ -25,6 +25,10 @@ The optimization engine. DSPy 3.2.0 is the floor; in practice the lock pins it a
 | `dspy.utils.parallelizer.ParallelExecutor` | Holdout scoring (`evolution/core/holdout_eval.py`), `num_threads=4`. **Internal API.** |
 | `dspy.utils.callback.BaseCallback` | Subclassed by `LMTimingCallback`. **Internal-ish API.** |
 
+**Truncation seam.** `evolution/core/lm_timing_callback.py` replaces `dspy.clients.lm.LM._check_truncation` with a no-op at import, because dspy's check reads `kwargs["max_tokens"]` (never stored for OpenAI reasoning models, so a truncated reply raised `KeyError` before the cost guard saw it) and does nothing for the Responses API; the `BaseLM` guard classifies every response instead. Before replacing it, `_verify_dspy_truncation_seam` checks that `LM._check_truncation` takes `(self, results)` and that `LM.forward` and `LM.aforward` call `self._check_truncation(results)`. Any mismatch, including a missing method or unreadable source, raises `RuntimeError` at import naming the dspy version and the check that failed, and pointing here. Verified on 3.2.0 (locked and tested) and 3.2.1 (seam source-identical, checked against the PyPI wheel).
+
+When it fires after a dspy bump: read the new `LM.forward` / `aforward` / `_check_truncation`, decide whether the neutralisation is still needed and still correct (a truncated reply must reach the guard and must not raise inside dspy), update `_verify_dspy_truncation_seam` and `_neutralise_dspy_truncation_check` to match, and re-run `tests/core/test_lm_integrity_seam.py` and `tests/core/test_lm_cost_seam.py`. Do not bypass the check.
+
 **Why pinned to `<3.3`:** `BaseCallback` lives at `dspy.utils.callback.BaseCallback` and is not in `dspy.__all__`. A 3.3 minor bump could move or rename it. Same for the `DspyAdapter` / `propose_new_texts` interaction in `gepa/api.py:317-321` that forces our use of `instruction_proposer` instead of `reflection_prompt_template`. The larger risk is a silent behavior change the mocked suite doesn't catch; see [Updating dspy and gepa](#updating-dspy-and-gepa).
 
 ### `gepa @ git+https://github.com/gepa-ai/gepa.git@5e24ee5c8e1857a62a1ba19731de9da45ffb6f1b`
@@ -71,6 +75,12 @@ The provider-agnostic LLM client that DSPy wraps. Used directly only in `evoluti
 
 - `litellm.success_callback` — records cost for direct litellm calls. It relies on `contextvars.copy_context()` propagating the guard's marker into litellm's callback thread so that guarded calls are skipped; `test_guarded_call_is_recorded_once` is the double-count tripwire.
 - `litellm.get_llm_provider` — derives the ledger's `by_model` key for guarded calls, matching the callback's key.
+
+Completion state and served model come from the response objects litellm returns, whose shape the integrity guard (`evolution/core/lm_integrity.py`) depends on:
+
+- Chat `Choices` normalises `finish_reason` before the guard sees it: a missing or `null` value becomes `"stop"` (indistinguishable from a complete reply), a reason `map_finish_reason` knows is mapped (`max_tokens` becomes `"length"`), and an unmapped reason on the OpenAI wire becomes `"stop"` with the original kept in `provider_specific_fields["native_finish_reason"]`, which the guard reads to classify the reply `unknown`. A native reason that is itself a complete chat reason is complete: OpenRouter-style gateways send `native_finish_reason: "stop"` (or `"tool_calls"`) on every normal reply. Anthropic and Bedrock reasons litellm does not map arrive as plain `"stop"` and are not detectable.
+- The Responses API (`CodexLM`) returns `status` (`completed` or `incomplete`) and `incomplete_details.reason` instead of choices; `max_output_tokens` is `truncated`, anything else is `unknown`. Usage is read from `input_tokens` / `output_tokens` when the chat names are absent.
+- `response.model` is the served model, a plain string; anything else is recorded as `<unreported>`. A chat request for a gpt-5-family model carries `max_completion_tokens`, not `max_tokens`, so the cap reader checks both.
 
 **Why pinned:** `failure_callback` is stable at 1.82 but not marked public. A future minor bump could move or change its protocol. The pin protects observability without rolling our own retry layer.
 

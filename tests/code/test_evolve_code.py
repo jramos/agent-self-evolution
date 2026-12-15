@@ -59,7 +59,10 @@ def _reject_gate(*_args, **_kwargs):
 
 
 def _spend(usd: float) -> None:
-    resp = SimpleNamespace(model="gpt-4o-mini", usage=None)
+    resp = SimpleNamespace(
+        model="gpt-4o-mini",
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+    )
     with patch("evolution.core.lm_timing_callback.litellm.completion_cost",
                return_value=usd):
         _log_litellm_cost({"model": "gpt-4o-mini"}, resp, None, None)

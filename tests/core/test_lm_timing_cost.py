@@ -18,12 +18,15 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import dspy
 import litellm
 import pytest
 from dspy.clients.base_lm import BaseLM
 from litellm import ModelResponse, Usage
+from litellm.types.llms.openai import ResponsesAPIResponse
 
 import evolution.core.lm_timing_callback as ltc
+from evolution.core.lm_integrity import lm_role
 from evolution.core.lm_timing_callback import (
     _CALL_CONTEXT,
     COST_LEDGER,
@@ -38,6 +41,8 @@ from evolution.core.lm_timing_callback import (
     uncaptured_cost_note,
     unpriced_remote_models,
 )
+from tests.core.test_lm_integrity_roles import lm_seam  # noqa: F401 — fixture
+from tests.core.test_lm_integrity_seam import _body
 
 
 def _make_response(
@@ -1185,3 +1190,301 @@ class TestPreflight:
                 models, ceiling_usd=ceiling, allow_unpriced=allow, ledger=ledger,
             )
         assert ledger._allow_unpriced is allow
+
+
+def _usage_response(usage: dict | None, *, model: str = "openai/gpt-4.1-mini"):
+    """A response whose ``usage`` carries exactly ``usage`` (nested dicts become
+    detail objects); ``None`` means no usage object at all."""
+    if usage is None:
+        return SimpleNamespace(model=model)
+    fields = {
+        k: SimpleNamespace(**v) if isinstance(v, dict) else v for k, v in usage.items()
+    }
+    return SimpleNamespace(model=model, usage=SimpleNamespace(**fields))
+
+
+def _record_with_cost(
+    ledger: CostLedger, usage: dict | None, *, model: str = "openai/gpt-4.1-mini",
+    cost=0.01, local_endpoint: bool = False,
+):
+    """Record one response through ``_record_response`` with ``completion_cost``
+    spied; ``cost`` is its return value, or an exception it raises."""
+    kwargs = (
+        {"side_effect": cost} if isinstance(cost, BaseException) else {"return_value": cost}
+    )
+    with patch(
+        "evolution.core.lm_timing_callback.litellm.completion_cost", **kwargs,
+    ) as spy:
+        status = _record_response(
+            ledger, model=model, response=_usage_response(usage, model=model),
+            generation=None, local_endpoint=local_endpoint,
+        )
+    return status, spy
+
+
+_VALID = {"prompt_tokens": 10, "completion_tokens": 5}
+
+
+def _malformed_warnings(caplog) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "malformed usage" in r.getMessage()
+    ]
+
+
+class TestCostStatus:
+    """Usage counters are validated, not coerced: a call whose usage is
+    malformed is never priced, adds nothing to the total, and is reported as
+    a lower bound without tripping the unpriced-model abort."""
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            {"prompt_tokens": True, "completion_tokens": 5},
+            {"prompt_tokens": 5.5, "completion_tokens": 5},
+            {"prompt_tokens": -1, "completion_tokens": 5},
+            None,
+            {"prompt_tokens": None, "completion_tokens": 5},
+            {"prompt_tokens": 10, "completion_tokens": None},
+            {**_VALID, "prompt_tokens_details": {"cached_tokens": 50}},
+            {"prompt_tokens": float("nan"), "completion_tokens": 5},
+            {"prompt_tokens": float("inf"), "completion_tokens": 5},
+            {"prompt_tokens": float("-inf"), "completion_tokens": 5},
+            {"prompt_tokens": "7", "completion_tokens": 5},
+            {**_VALID, "completion_tokens_details": {"reasoning_tokens": -3}},
+            {**_VALID, "prompt_tokens_details": {"cached_tokens": 2.5}},
+        ],
+        ids=[
+            "bool", "fractional", "negative", "no-usage", "prompt-none",
+            "completion-none", "cached-gt-prompt", "nan", "inf", "-inf", "str",
+            "negative-reasoning", "fractional-cached",
+        ],
+    )
+    def test_malformed_usage_not_priced(self, usage):
+        ledger = CostLedger()
+        status, spy = _record_with_cost(ledger, usage)
+        s = ledger.summary()
+        assert status == "malformed_usage"
+        assert s["n_lm_malformed_usage"] == 1
+        assert s["n_lm_cost_uncaptured"] == 0
+        assert spy.call_count == 0
+        assert s["total_usd"] == 0.0
+        row = s["by_model"]["openai/gpt-4.1-mini"]
+        assert (row["calls"], row["malformed_usage_calls"]) == (1, 1)
+
+    @pytest.mark.parametrize("prompt_tokens", [5.0, 0, 5], ids=["integral-float", "zero", "int"])
+    def test_valid_counters(self, prompt_tokens):
+        ledger = CostLedger()
+        status, spy = _record_with_cost(
+            ledger, {"prompt_tokens": prompt_tokens, "completion_tokens": 3},
+        )
+        s = ledger.summary()
+        assert status == "priced"
+        assert spy.call_count == 1
+        assert s["n_lm_malformed_usage"] == 0
+        assert s["total_usd"] == 0.01
+        row = s["by_model"]["openai/gpt-4.1-mini"]
+        assert row["tokens_in_uncached"] == int(prompt_tokens)
+        assert type(row["tokens_in_uncached"]) is int
+
+    @pytest.mark.parametrize(
+        ("cost_usd", "total_usd", "n_uncaptured"),
+        [(0.01, 0.01, 0), (None, 0.0, 1)],
+        ids=["priced", "unpriced"],
+    )
+    def test_record_derives_status_when_omitted(self, cost_usd, total_usd, n_uncaptured):
+        ledger = CostLedger()
+        ledger.record(
+            model="m", prompt_tokens=10, cached_tokens=0, completion_tokens=5,
+            reasoning_tokens=0, cost_usd=cost_usd,
+        )
+        s = ledger.summary()
+        assert s["total_usd"] == total_usd
+        assert s["n_lm_cost_uncaptured"] == n_uncaptured
+        assert s["n_lm_malformed_usage"] == 0
+
+    def test_cached_above_prompt_adds_no_cached_tokens(self):
+        """More cached than prompted: the cached counter is the inconsistent
+        one, so it adds 0; the valid prompt and completion counts still add."""
+        ledger = CostLedger()
+        status, _ = _record_with_cost(
+            ledger, {**_VALID, "prompt_tokens_details": {"cached_tokens": 50}},
+        )
+        row = ledger.summary()["by_model"]["openai/gpt-4.1-mini"]
+        assert status == "malformed_usage"
+        assert row["tokens_in_cached"] == 0
+        assert row["tokens_in_uncached"] == 10
+        assert row["tokens_out"] == 5
+
+    def test_absent_detail_objects_are_valid_zero(self):
+        ledger = CostLedger()
+        status, spy = _record_with_cost(
+            ledger, {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        )
+        s = ledger.summary()
+        row = s["by_model"]["openai/gpt-4.1-mini"]
+        assert status == "priced"
+        assert spy.call_count == 1
+        assert row["tokens_in_cached"] == 0
+        assert row["reasoning_tokens"] == 0
+        assert s["n_lm_malformed_usage"] == 0
+
+    def test_absent_detail_counters_are_valid_zero(self):
+        ledger = CostLedger()
+        status, _ = _record_with_cost(
+            ledger,
+            {**_VALID, "prompt_tokens_details": {}, "completion_tokens_details": {}},
+        )
+        assert status == "priced"
+        assert ledger.summary()["n_lm_malformed_usage"] == 0
+
+    def test_only_valid_counters_summed(self):
+        ledger = CostLedger()
+        status, _ = _record_with_cost(
+            ledger,
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": -1,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
+        )
+        row = ledger.summary()["by_model"]["openai/gpt-4.1-mini"]
+        assert status == "malformed_usage"
+        assert row["tokens_in_uncached"] + row["tokens_in_cached"] == 10
+        assert row["tokens_in_cached"] == 4
+        assert row["tokens_out"] == 0
+
+    def test_responses_api_usage_is_priced(self):
+        response = ResponsesAPIResponse(
+            id="r", object="response", created_at=1, model="gpt-5-codex",
+            status="completed", output=[], parallel_tool_calls=False,
+            tool_choice="auto", tools=[],
+            usage={
+                "input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+                "input_tokens_details": {"cached_tokens": 4},
+                "output_tokens_details": {"reasoning_tokens": 2},
+            },
+        )
+        ledger = CostLedger()
+        with patch(
+            "evolution.core.lm_timing_callback.litellm.completion_cost",
+            return_value=0.02,
+        ) as spy:
+            status = _record_response(
+                ledger, model="gpt-5-codex", response=response, generation=None,
+            )
+        row = ledger.summary()["by_model"]["gpt-5-codex"]
+        assert status == "priced"
+        assert spy.call_count == 1
+        assert (row["tokens_in_uncached"], row["tokens_in_cached"]) == (6, 4)
+        assert (row["tokens_out"], row["reasoning_tokens"]) == (5, 2)
+
+    def test_malformed_warns_once_per_model(self, caplog):
+        caplog.set_level(logging.WARNING, logger="evolution.core.lm_timing_callback")
+        ledger = CostLedger()
+        bad = {"prompt_tokens": -1, "completion_tokens": 5}
+        for _ in range(3):
+            _record_with_cost(ledger, bad, model="model-a")
+        _record_with_cost(ledger, bad, model="model-b")
+        warnings = _malformed_warnings(caplog)
+        assert len(warnings) == 2
+        assert "'model-a'" in warnings[0].getMessage()
+        assert "'model-b'" in warnings[1].getMessage()
+
+        caplog.clear()
+        ledger.reset()
+        _record_with_cost(ledger, bad, model="model-a")
+        assert len(_malformed_warnings(caplog)) == 1
+
+    @pytest.mark.usefixtures("lm_seam")
+    def test_cost_status_per_role_all_three(self):
+        def lm(model: str, body: dict) -> dspy.LM:
+            return dspy.LM(model, api_key="sk-fake", cache=False, mock_response=body)
+
+        priced = _body("gpt-4.1-2025-04-14", "stop", "ok")
+        malformed = _body("gpt-4.1-2025-04-14", "stop", "ok")
+        malformed["usage"] = {"prompt_tokens": 3, "completion_tokens": -1, "total_tokens": 2}
+        COST_LEDGER.set_allow_unpriced(True)
+        with lm_role("judge"):
+            lm("openai/gpt-4.1", priced)("x")
+            lm("openai/gpt-4.1", malformed)("x")
+            lm("openai/not-a-real-model", _body("not-a-real-model", "stop", "ok"))("x")
+        by_role = COST_LEDGER.integrity_summary()["by_role"]
+        assert by_role["judge"]["gpt-4.1"]["cost_status"] == {
+            "priced": 1, "unpriced": 0, "malformed_usage": 1,
+        }
+        assert by_role["judge"]["not-a-real-model"]["cost_status"] == {
+            "priced": 0, "unpriced": 1, "malformed_usage": 0,
+        }
+        assert COST_LEDGER.summary()["n_lm_malformed_usage"] == 1
+
+    @pytest.mark.parametrize(
+        "cost", [-0.01, float("nan"), float("inf")], ids=["negative", "nan", "inf"],
+    )
+    def test_non_finite_or_negative_cost_is_malformed(self, cost):
+        ledger = CostLedger()
+        status, spy = _record_with_cost(ledger, _VALID, cost=cost)
+        s = ledger.summary()
+        assert status == "malformed_usage"
+        assert spy.call_count == 1
+        assert s["n_lm_malformed_usage"] == 1
+        assert s["n_lm_cost_uncaptured"] == 0
+        assert s["total_usd"] == 0.0
+
+    def test_unpriced_unchanged(self):
+        ledger = CostLedger()
+        status, _ = _record_with_cost(ledger, _VALID, cost=RuntimeError("unmapped"))
+        s = ledger.summary()
+        assert status == "unpriced"
+        assert s["n_lm_cost_uncaptured"] == 1
+        assert s["n_lm_malformed_usage"] == 0
+
+    def test_malformed_does_not_trip_unpriced_abort(self):
+        ledger = CostLedger()
+        ledger.set_ceiling(1.0)
+        ledger.set_allow_unpriced(False)
+        _record_with_cost(ledger, {"prompt_tokens": -1, "completion_tokens": 5})
+        _record_with_cost(ledger, _VALID, cost=float("nan"))
+        assert ledger.abort_exception() is None
+
+        _record_with_cost(ledger, _VALID, model="openai/qwen3-8b", cost=RuntimeError("x"))
+        exc = ledger.abort_exception()
+        assert exc is not None
+        assert exc.reason == "unpriced_model"
+
+    @pytest.mark.parametrize(
+        ("cost_status", "cost_usd"),
+        [("priced", None), ("unpriced", 0.1), ("malformed_usage", 0.1)],
+    )
+    def test_record_status_invariant(self, cost_status, cost_usd):
+        ledger = CostLedger()
+        with pytest.raises(
+            ValueError, match="cost_usd must be set iff cost_status == 'priced'",
+        ):
+            ledger.record(
+                model="m", prompt_tokens=1, cached_tokens=0, completion_tokens=1,
+                reasoning_tokens=0, cost_usd=cost_usd, cost_status=cost_status,
+            )
+        assert ledger.summary()["by_model"] == {}
+
+    def test_note_mentions_malformed(self):
+        ledger = CostLedger()
+        _record_with_cost(ledger, _VALID)
+        _record_with_cost(ledger, {"prompt_tokens": -1, "completion_tokens": 5})
+        note = uncaptured_cost_note(ledger.summary())
+        assert note is not None
+        assert "had malformed usage" in note
+        assert note == (
+            "1 of 2 in-process LM calls had malformed usage; "
+            "the recorded total is a lower bound."
+        )
+
+    def test_note_combines_uncaptured_and_malformed(self):
+        ledger = CostLedger()
+        _record_with_cost(ledger, _VALID, cost=RuntimeError("unmapped"))
+        _record_with_cost(ledger, {"prompt_tokens": -1, "completion_tokens": 5})
+        assert uncaptured_cost_note(ledger.summary()) == (
+            "1 of 2 in-process LM calls had uncaptured cost; "
+            "1 of 2 in-process LM calls had malformed usage; "
+            "the recorded total is a lower bound."
+        )

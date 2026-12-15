@@ -43,6 +43,9 @@ from rich.console import Console
 from rich.markup import escape
 from rich.progress import Progress
 
+# Installs the BaseLM guard that feeds lm_role scopes; without it a standalone
+# run would accept an incomplete relevance verdict as complete.
+import evolution.core.lm_timing_callback  # noqa: F401
 from evolution.core.dataset_builder import (
     VALID_DIFFICULTIES,
     EvalDataset,
@@ -58,6 +61,7 @@ from evolution.core.dataset_builder import (
 from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX, mined_turn_text
 from evolution.core.hermes_home import HermesHomeError, get_hermes_home
 from evolution.core.hermes_provider import HermesProviderError, instantiate_lm, resolve_default_lm
+from evolution.core.lm_integrity import lm_role
 from evolution.core.split_snapshot import SplitDriftError, accepted_drift_notice, save_mined_split
 
 console = Console()
@@ -908,13 +912,14 @@ class RelevanceFilter:
             for msg in candidates:
                 scored += 1
                 try:
-                    with dspy.context(lm=lm):
+                    with dspy.context(lm=lm), lm_role("relevance") as scope:
                         result = self.scorer(
                             skill_name=skill_name,
                             skill_description=skill_desc,
                             user_message=msg["task_input"][:1000],
                             assistant_response=msg.get("assistant_response", "")[:1000],
                         )
+                    scope.raise_if_incomplete()
 
                     scoring = parse_scoring_json(result.scoring)
                     relevant = None if scoring is None else _relevance_flag(scoring.get("relevant"))

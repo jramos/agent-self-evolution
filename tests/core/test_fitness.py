@@ -5,8 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import dspy
+import litellm
 import pytest
 
+import evolution.core.lm_timing_callback as ltc
 from evolution.core.config import EvolutionConfig
 from evolution.core.fitness import (
     FitnessScore,
@@ -15,6 +17,10 @@ from evolution.core.fitness import (
     _clamp_to_unit,
     make_skill_fitness_metric,
 )
+from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.core.lm_timing_callback import COST_LEDGER
+from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 
 def _stub_judge(score: float = 0.7, feedback: str = "explanatory feedback") -> Mock:
@@ -344,3 +350,53 @@ class TestClampToUnit:
         assert _clamp_to_unit("not a number") == 0.5
         assert _clamp_to_unit("") == 0.5
         assert _clamp_to_unit(None) == 0.5
+
+
+@pytest.fixture
+def lm_seam(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "completion", _mock_only)
+    monkeypatch.setattr(litellm, "acompletion", _amock_only)
+    monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback or []))
+    COST_LEDGER.reset()
+    yield
+    COST_LEDGER.reset()
+
+
+JUDGE_CONTENT = (
+    "[[ ## reasoning ## ]]\nr\n\n[[ ## correctness ## ]]\n0.9\n\n"
+    "[[ ## procedure_following ## ]]\n0.8\n\n[[ ## conciseness ## ]]\n0.7\n\n"
+    "[[ ## feedback ## ]]\nok"
+)
+
+
+def _judge_config(finish_reason: str):
+    config = EvolutionConfig()
+    config.get_lm = lambda role: SimpleNamespace(
+        model="openai/gpt-4.1",
+        lm_kwargs={
+            "api_key": "sk-fake",
+            "cache": False,
+            "mock_response": _body("gpt-4.1-2025-04-14", finish_reason, JUDGE_CONTENT),
+        },
+    )
+    return config
+
+
+@pytest.mark.usefixtures("lm_seam")
+class TestLLMJudgeIntegrity:
+    def test_truncated_judge_raises(self):
+        judge = LLMJudge(_judge_config("length"))
+        with pytest.raises(LMOutputTruncated) as excinfo:
+            judge.score("t", "e", "a")
+        assert excinfo.value.role == "judge"
+
+    def test_content_filter_judge_raises_unverified(self):
+        judge = LLMJudge(_judge_config("content_filter"))
+        with pytest.raises(LMOutputUnverified):
+            judge.score("t", "e", "a")
+
+    def test_complete_judge_scores(self):
+        score = LLMJudge(_judge_config("stop")).score("t", "e", "a")
+        assert score.correctness == 0.9
+        assert COST_LEDGER.integrity_summary()["by_role"]["judge"]["gpt-4.1"]["responses"] == 1

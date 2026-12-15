@@ -14,6 +14,12 @@ from evolution.core.hermes_provider import ResolvedLM, Role, resolve_default_lm
 from evolution.core.skill_sources import SkillSource, discover_skill_sources
 
 
+# Output cap for the GEPA reflection LM, shared by the skill, tool and
+# prompt-section entrypoints. 32000 clears DSPy's 16000 floor for reasoning
+# models with room for a long rewritten artifact plus reasoning tokens.
+REFLECTION_MAX_TOKENS = 32000
+
+
 @dataclass
 class EvolutionConfig:
     """Configuration for a self-evolution optimization run."""

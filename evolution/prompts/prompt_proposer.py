@@ -138,7 +138,7 @@ class PromptSectionProposer(BudgetAwareProposer):
         feedback = self._format_examples(
             reflective_dataset.get(self.component_name, [])
         )
-        prediction = self.propose(
+        prediction = self._propose_checked(
             current_instruction=current_instruction,
             examples_with_feedback=feedback,
         )

@@ -12,6 +12,7 @@ import dspy
 
 from evolution.core.config import EvolutionConfig
 from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
+from evolution.core.lm_integrity import lm_role
 
 logger = logging.getLogger(__name__)
 
@@ -104,12 +105,13 @@ class LLMJudge:
             ),
         )
 
-        with dspy.context(lm=lm):
+        with dspy.context(lm=lm), lm_role("judge") as scope:
             result = self.judge(
                 task_input=task_input,
                 expected_behavior=expected_behavior,
                 agent_output=agent_output,
             )
+        scope.raise_if_incomplete()
 
         correctness = _clamp_to_unit(result.correctness)
         procedure_following = _clamp_to_unit(result.procedure_following)

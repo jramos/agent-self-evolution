@@ -1,11 +1,19 @@
 """Tests for the SaveCallJudge — scores memory-save args against MEMORY_GUIDANCE rules."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import litellm
 import pytest
 
+import evolution.core.lm_timing_callback as ltc
+from evolution.core.config import EvolutionConfig
+from evolution.core.lm_integrity import LMOutputTruncated
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.prompts.prompt_judge import SaveCallJudge, ScoreResult, judge_save_calls
+from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 
 def test_no_save_calls_yields_default():
@@ -314,3 +322,44 @@ def test_metric_task_id_none_degenerate_path_unchanged():
     result = metric(gold=object(), pred=pred)
     assert result.score == 0.0
     assert "behavioral" in result.feedback.lower()
+
+
+@pytest.fixture
+def lm_seam(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "completion", _mock_only)
+    monkeypatch.setattr(litellm, "acompletion", _amock_only)
+    monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback or []))
+    COST_LEDGER.reset()
+    yield
+    COST_LEDGER.reset()
+
+
+def _save_judge_config(finish_reason: str):
+    content = (
+        "[[ ## reasoning ## ]]\nr\n\n[[ ## quality ## ]]\n0.9\n\n"
+        "[[ ## feedback ## ]]\nok"
+    )
+    config = EvolutionConfig()
+    config.get_lm = lambda role: SimpleNamespace(
+        model="openai/gpt-4.1",
+        lm_kwargs={
+            "api_key": "sk-fake",
+            "cache": False,
+            "mock_response": _body("gpt-4.1-2025-04-14", finish_reason, content),
+        },
+    )
+    return config
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_truncated_save_judgement_raises():
+    judge = SaveCallJudge(_save_judge_config("length"))
+    with pytest.raises(LMOutputTruncated):
+        judge.score(task="t", expected_content="e", saved_content="s")
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_complete_save_judgement_scores():
+    judge = SaveCallJudge(_save_judge_config("stop"))
+    assert judge.score(task="t", expected_content="e", saved_content="s") == 0.9

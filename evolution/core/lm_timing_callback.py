@@ -33,16 +33,31 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import inspect
 import ipaddress
 import logging
+import math
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Optional
 
 import litellm
 from dspy.utils.callback import BaseCallback
+
+from evolution.core.lm_integrity import (
+    COST_STATUSES,
+    ROLE_CONSEQUENCES,
+    UNREPORTED,
+    UNSCOPED,
+    CostStatus,
+    ResponseFacts,
+    active_scope,
+    mark_guard_installed,
+    response_facts,
+    same_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +293,7 @@ class _ModelCostRow:
     cost_usd: float = 0.0
     calls: int = 0
     cost_uncaptured_calls: int = 0
+    malformed_usage_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         prompt_total = self.tokens_in_uncached + self.tokens_in_cached
@@ -289,9 +305,53 @@ class _ModelCostRow:
             "cost_usd": round(self.cost_usd, 6),
             "calls": self.calls,
             "cost_uncaptured_calls": self.cost_uncaptured_calls,
+            "malformed_usage_calls": self.malformed_usage_calls,
             "cache_hit_rate": (
                 self.tokens_in_cached / prompt_total if prompt_total > 0 else 0.0
             ),
+        }
+
+
+def _log_incomplete(
+    role_key: str, model: str, facts: ResponseFacts, max_output_tokens: int | None
+) -> None:
+    if role_key in ROLE_CONSEQUENCES and role_key != UNSCOPED:
+        consequence = f"if this is the call's final response, {ROLE_CONSEQUENCES[role_key]}"
+    else:
+        consequence = f"outside a role scope it is {ROLE_CONSEQUENCES[UNSCOPED]}"
+    logger.warning(
+        "%s LM output %s (%s) from model '%s' (max_output_tokens=%s); %s",
+        role_key, facts.state, facts.reason, model, max_output_tokens, consequence,
+    )
+
+
+@dataclass
+class _IntegrityRow:
+    responses: int = 0
+    cache_hits: int = 0
+    truncated: int = 0
+    unknown_completion: int = 0
+    unknown_reasons: dict[str, int] = field(default_factory=dict)
+    max_output_tokens: set[int | None] = field(default_factory=set)
+    served_models: dict[str, int] = field(default_factory=dict)
+    served_model_mismatch: int = 0
+    cost_status: dict[str, int] = field(
+        default_factory=lambda: {"priced": 0, "unpriced": 0, "malformed_usage": 0}
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "responses": self.responses,
+            "cache_hits": self.cache_hits,
+            "truncated": self.truncated,
+            "unknown_completion": self.unknown_completion,
+            "unknown_reasons": dict(self.unknown_reasons),
+            "max_output_tokens": sorted(
+                self.max_output_tokens, key=lambda v: (v is not None, v or 0)
+            ),
+            "served_models": dict(self.served_models),
+            "served_model_mismatch": self.served_model_mismatch,
+            "cost_status": dict(self.cost_status),
         }
 
 
@@ -325,10 +385,15 @@ class CostLedger:
         self._n_agent_runs: int = 0
         self._n_cost_uncaptured: int = 0
         self._n_lm_cost_uncaptured: int = 0
+        self._n_lm_malformed_usage: int = 0
         self._warned_unpriced: set[str] = set()
+        self._warned_malformed: set[str] = set()
         self._generation: int = 0
         self._inflight: int = 0
         self._n_stale_records_dropped: int = 0
+        self._integrity: dict[str, dict[str, _IntegrityRow]] = {}
+        self._warned_incomplete: set[tuple[str, str, str]] = set()
+        self._warned_mismatch: set[tuple[str, str]] = set()
 
     @property
     def generation(self) -> int:
@@ -363,8 +428,13 @@ class CostLedger:
             self._n_agent_runs = 0
             self._n_cost_uncaptured = 0
             self._n_lm_cost_uncaptured = 0
+            self._n_lm_malformed_usage = 0
             self._warned_unpriced.clear()
+            self._warned_malformed.clear()
             self._n_stale_records_dropped = 0
+            self._integrity.clear()
+            self._warned_incomplete.clear()
+            self._warned_mismatch.clear()
             self._generation += 1
             inflight = self._inflight
         if inflight > 0:
@@ -420,22 +490,38 @@ class CostLedger:
         completion_tokens: int,
         reasoning_tokens: int,
         cost_usd: float | None,
+        cost_status: CostStatus | None = None,
         generation: int | None = None,
         local_endpoint: bool = False,
     ) -> None:
         """Record one in-process LM call.
 
-        ``cost_usd is None`` means the call happened but litellm has no price
-        for the model: tokens and the call still count, nothing is added to
-        the total, and the call is tallied as uncaptured (the recorded total
+        ``cost_status`` defaults to ``"priced"`` when ``cost_usd`` is set and
+        ``"unpriced"`` otherwise; an explicit status must agree with
+        ``cost_usd`` (set iff ``"priced"``) or ``ValueError`` is raised.
+
+        ``"unpriced"`` means the call happened but litellm has no price for
+        the model: tokens and the call still count, nothing is added to the
+        total, and the call is tallied as uncaptured (the recorded total
         becomes a lower bound). The first such call per model logs a warning.
         With a ceiling armed and unpriced models disallowed, such a call trips
         the abort unless ``local_endpoint`` says it went to a local server.
+
+        ``"malformed_usage"`` means the response's usage could not be trusted
+        for pricing: the call counts, adds nothing to the total, is tallied as
+        malformed (the recorded total becomes a lower bound) and warns once
+        per model. It never trips the unpriced-model abort.
 
         ``generation`` is the run generation the call started in; a record
         from an earlier generation is dropped and counted as stale. ``None``
         records into the current generation.
         """
+        if cost_status is None:
+            cost_status = "priced" if cost_usd is not None else "unpriced"
+        elif cost_status not in ("priced", "unpriced", "malformed_usage"):
+            raise ValueError(f"unknown cost_status {cost_status!r}")
+        elif (cost_usd is not None) != (cost_status == "priced"):
+            raise ValueError("cost_usd must be set iff cost_status == 'priced'")
         # Single critical section over the generation check, the dict insert
         # and the ceiling check, so a concurrent reset() can't land between
         # them and concurrent dspy.Evaluate threads can't observe a
@@ -451,7 +537,10 @@ class CostLedger:
                 row.tokens_out += completion_tokens
                 row.reasoning_tokens += reasoning_tokens
                 row.calls += 1
-                if cost_usd is None:
+                if cost_status == "malformed_usage":
+                    row.malformed_usage_calls += 1
+                    self._n_lm_malformed_usage += 1
+                elif cost_usd is None:
                     row.cost_uncaptured_calls += 1
                     self._n_lm_cost_uncaptured += 1
                     if (
@@ -469,14 +558,29 @@ class CostLedger:
                     if self._combined_total() > self._ceiling_usd:
                         self._abort_requested = True
             should_warn = (
-                not stale and cost_usd is None and model not in self._warned_unpriced
+                not stale
+                and cost_status == "unpriced"
+                and model not in self._warned_unpriced
             )
             if should_warn:
                 self._warned_unpriced.add(model)
+            warn_malformed = (
+                not stale
+                and cost_status == "malformed_usage"
+                and model not in self._warned_malformed
+            )
+            if warn_malformed:
+                self._warned_malformed.add(model)
             ceiling = self._ceiling_usd
         if stale:
             logger.debug("dropped a cost record from an earlier run (model=%s)", model)
             return
+        if warn_malformed:
+            logger.warning(
+                "model '%s' returned malformed usage; such calls are not priced "
+                "and add nothing to the cost total (recorded total is a lower bound)",
+                model,
+            )
         if should_warn:
             if local_endpoint:
                 logger.warning(
@@ -497,6 +601,125 @@ class CostLedger:
                     "the $%.4f cost ceiling cannot meter it",
                     model, ceiling,
                 )
+
+    def record_response_facts(
+        self,
+        *,
+        role: str | None,
+        model: str,
+        facts: ResponseFacts,
+        max_output_tokens: int | None,
+        cache_hit: bool,
+        local_endpoint: bool,
+        generation: int | None,
+        cost_status: CostStatus | None,
+    ) -> None:
+        """Record one in-process LM response's completion state, served model
+        and effective output cap under ``role`` (``None`` records under
+        ``"unscoped"``) and the requested ``model``.
+
+        ``cost_status`` is ``None`` for a cache hit, which is not metered.
+        A served model is a mismatch only at a remote endpoint and only when
+        it is not ``model`` up to provider prefix, case and snapshot suffix.
+        A record from an earlier ``generation`` is dropped. An unknown
+        ``cost_status`` raises ``ValueError``.
+        """
+        if cost_status is not None and cost_status not in COST_STATUSES:
+            raise ValueError(f"unknown cost_status {cost_status!r}")
+        role_key = role if role is not None else UNSCOPED
+        served = facts.served_model
+        reported = isinstance(served, str) and bool(served)
+        mismatch = reported and not local_endpoint and not same_model(model, served)
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                stale = True
+            else:
+                stale = False
+                row = self._integrity.setdefault(role_key, {}).setdefault(
+                    model, _IntegrityRow()
+                )
+                row.responses += 1
+                if cache_hit:
+                    row.cache_hits += 1
+                if cost_status is not None:
+                    row.cost_status[cost_status] += 1
+                if facts.state == "truncated":
+                    row.truncated += 1
+                elif facts.state == "unknown":
+                    row.unknown_completion += 1
+                    row.unknown_reasons[facts.reason] = (
+                        row.unknown_reasons.get(facts.reason, 0) + 1
+                    )
+                row.max_output_tokens.add(max_output_tokens)
+                served_key = served if reported else UNREPORTED
+                row.served_models[served_key] = row.served_models.get(served_key, 0) + 1
+                if mismatch:
+                    row.served_model_mismatch += 1
+            incomplete_key = (role_key, model, facts.state)
+            warn_incomplete = (
+                not stale
+                and facts.state != "complete"
+                and incomplete_key not in self._warned_incomplete
+            )
+            if warn_incomplete:
+                self._warned_incomplete.add(incomplete_key)
+            warn_mismatch = (
+                not stale and mismatch and (model, served) not in self._warned_mismatch
+            )
+            if warn_mismatch:
+                self._warned_mismatch.add((model, served))
+        if stale:
+            logger.debug(
+                "dropped an LM integrity record from an earlier run (model=%s)", model
+            )
+            return
+        if warn_incomplete:
+            _log_incomplete(role_key, model, facts, max_output_tokens)
+        if warn_mismatch:
+            logger.warning(
+                "model '%s' was requested but '%s' served the call; recorded in "
+                "lm_integrity.by_role.%s",
+                model, served, role_key,
+            )
+
+    def warn_incomplete(
+        self,
+        *,
+        role: str | None,
+        model: str,
+        facts: ResponseFacts,
+        max_output_tokens: int | None,
+    ) -> None:
+        """Warn once per role, model and state about an incomplete response
+        without recording it, for calls made while cost recording is off.
+        Shares its once-only state with ``record_response_facts``.
+        """
+        if facts.state == "complete":
+            return
+        role_key = role if role is not None else UNSCOPED
+        key = (role_key, model, facts.state)
+        with self._lock:
+            if key in self._warned_incomplete:
+                return
+            self._warned_incomplete.add(key)
+        _log_incomplete(role_key, model, facts, max_output_tokens)
+
+    def integrity_summary(self) -> dict[str, Any]:
+        """Completion and served-model counters of in-process LM responses,
+        per role and requested model.
+        """
+        with self._lock:
+            by_role = {
+                role: {model: row.to_dict() for model, row in rows.items()}
+                for role, rows in self._integrity.items()
+            }
+        rows = [row for models in by_role.values() for row in models.values()]
+        return {
+            "n_truncated": sum(row["truncated"] for row in rows),
+            "n_unknown_completion": sum(row["unknown_completion"] for row in rows),
+            "n_served_model_mismatch": sum(row["served_model_mismatch"] for row in rows),
+            "by_role": by_role,
+        }
 
     def record_agent_cost(self, usd: Optional[float], *, partial: bool = False) -> None:
         """Record cost from an agent run captured out-of-process by an agent runner.
@@ -560,6 +783,7 @@ class CostLedger:
             n_agent_runs = self._n_agent_runs
             n_cost_uncaptured = self._n_cost_uncaptured
             n_lm_cost_uncaptured = self._n_lm_cost_uncaptured
+            n_lm_malformed_usage = self._n_lm_malformed_usage
             n_stale_records_dropped = self._n_stale_records_dropped
         inprocess_total = sum(row["cost_usd"] for row in by_model.values())
         total_usd = round(inprocess_total, 6)
@@ -571,6 +795,7 @@ class CostLedger:
             "n_agent_runs": n_agent_runs,
             "n_cost_uncaptured": n_cost_uncaptured,
             "n_lm_cost_uncaptured": n_lm_cost_uncaptured,
+            "n_lm_malformed_usage": n_lm_malformed_usage,
             "n_stale_records_dropped": n_stale_records_dropped,
             "total_cost_usd": total_cost_usd,
         }
@@ -578,24 +803,24 @@ class CostLedger:
 
 def uncaptured_cost_note(summary: dict[str, Any]) -> str | None:
     """One-line lower-bound note for a ``CostLedger.summary()``, or ``None``
-    when every agent run and in-process LM call was priced.
+    when every agent run and in-process LM call was priced and had valid
+    usage.
     """
+    n_calls = sum(r["calls"] for r in summary.get("by_model", {}).values())
+    n_runs_uncaptured = summary.get("n_cost_uncaptured", 0)
+    n_lm_uncaptured = summary.get("n_lm_cost_uncaptured", 0)
+    n_malformed = summary.get("n_lm_malformed_usage", 0)
     parts: list[str] = []
-    if summary["n_cost_uncaptured"] > 0:
-        parts.append(
-            f"{summary['n_cost_uncaptured']} of {summary['n_agent_runs']} agent runs"
-        )
-    if summary["n_lm_cost_uncaptured"] > 0:
-        n_calls = sum(r["calls"] for r in summary["by_model"].values())
-        parts.append(
-            f"{summary['n_lm_cost_uncaptured']} of {n_calls} in-process LM calls"
-        )
-    if not parts:
+    if n_runs_uncaptured > 0:
+        parts.append(f"{n_runs_uncaptured} of {summary.get('n_agent_runs', 0)} agent runs")
+    if n_lm_uncaptured > 0:
+        parts.append(f"{n_lm_uncaptured} of {n_calls} in-process LM calls")
+    clauses = [f"{' and '.join(parts)} had uncaptured cost"] if parts else []
+    if n_malformed > 0:
+        clauses.append(f"{n_malformed} of {n_calls} in-process LM calls had malformed usage")
+    if not clauses:
         return None
-    return (
-        f"{' and '.join(parts)} had uncaptured cost; "
-        "the recorded total is a lower bound."
-    )
+    return f"{'; '.join(clauses)}; the recorded total is a lower bound."
 
 
 # Module-level singleton so the litellm success callback (a free function,
@@ -605,25 +830,76 @@ def uncaptured_cost_note(summary: dict[str, Any]) -> str | None:
 COST_LEDGER = CostLedger()
 
 
+class _Invalid:
+    """Type of ``_INVALID``, the marker for a usage counter that is present
+    but not a count."""
+
+
+_INVALID = _Invalid()
+_ABSENT = object()
+
+
+def _counter(v: Any) -> int | None | _Invalid:
+    """A usage counter as a token count: ``None`` when unreported, the count
+    for a non-bool int >= 0 or a finite integral float >= 0, else ``_INVALID``.
+    """
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return _INVALID
+    if isinstance(v, int):
+        return v if v >= 0 else _INVALID
+    if isinstance(v, float) and math.isfinite(v) and v.is_integer() and v >= 0:
+        return int(v)
+    return _INVALID
+
+
+def _usage_field(usage: Any, name: str, responses_name: str) -> Any:
+    """``usage.<name>``, or the Responses API's ``usage.<responses_name>`` when
+    the usage object has no chat-completions field of that name."""
+    value = getattr(usage, name, _ABSENT)
+    if value is _ABSENT:
+        value = getattr(usage, responses_name, None)
+    return value
+
+
 def _extract_usage_fields(
     completion_response: Any,
-) -> tuple[int, int, int, int]:
-    """Extract (prompt, cached, completion, reasoning) tokens defensively.
+) -> tuple[int, int, int, int, bool]:
+    """Extract ``(prompt, cached, completion, reasoning, valid)`` from a
+    response's usage.
 
-    litellm normalizes `usage` to a Pydantic-ish object but fields are
-    `None` on streaming aggregates and on non-supporting providers.
-    Returns zeros for any missing field so the caller never sees None.
+    ``valid`` is False when any counter is invalid (see ``_counter``), when
+    the prompt or completion count is unreported or there is no usage at all,
+    or when more tokens are cached than prompted. An absent cache or
+    reasoning detail is a valid 0, since many providers don't report it.
+    Each returned count is the counter's value when it is valid, else 0; a
+    cached count above the prompt count is the inconsistent one and is 0.
     """
     usage = getattr(completion_response, "usage", None)
     if usage is None:
-        return 0, 0, 0, 0
-    prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
-    completion_tokens = getattr(usage, "completion_tokens", 0) or 0
-    pdt = getattr(usage, "prompt_tokens_details", None)
-    cached_tokens = (getattr(pdt, "cached_tokens", 0) or 0) if pdt else 0
-    cdt = getattr(usage, "completion_tokens_details", None)
-    reasoning_tokens = (getattr(cdt, "reasoning_tokens", 0) or 0) if cdt else 0
-    return int(prompt_tokens), int(cached_tokens), int(completion_tokens), int(reasoning_tokens)
+        return 0, 0, 0, 0, False
+    prompt = _counter(_usage_field(usage, "prompt_tokens", "input_tokens"))
+    completion = _counter(_usage_field(usage, "completion_tokens", "output_tokens"))
+    pdt = _usage_field(usage, "prompt_tokens_details", "input_tokens_details")
+    cached = _counter(getattr(pdt, "cached_tokens", None)) if pdt is not None else None
+    cdt = _usage_field(usage, "completion_tokens_details", "output_tokens_details")
+    reasoning = (
+        _counter(getattr(cdt, "reasoning_tokens", None)) if cdt is not None else None
+    )
+    counters = (prompt, cached, completion, reasoning)
+    valid = (
+        all(c is not _INVALID for c in counters)
+        and prompt is not None
+        and completion is not None
+        and (cached or 0) <= prompt
+    )
+    prompt_t, cached_t, completion_t, reasoning_t = (
+        c if isinstance(c, int) else 0 for c in counters
+    )
+    if isinstance(prompt, int) and cached_t > prompt:
+        cached_t = 0
+    return prompt_t, cached_t, completion_t, reasoning_t, valid
 
 
 @dataclass(frozen=True)
@@ -661,6 +937,18 @@ def _ledger_key(lm: Any) -> str:
         return str(lm.model)
 
 
+def _effective_cap(lm: Any) -> int | None:
+    """The output-token cap ``lm`` sends: ``max_tokens``, else
+    ``max_completion_tokens`` (what dspy stores for reasoning models).
+    """
+    kwargs = getattr(lm, "kwargs", None) or {}
+    for name in ("max_tokens", "max_completion_tokens"):
+        value = kwargs.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
 def _record_response(
     ledger: CostLedger,
     *,
@@ -668,18 +956,37 @@ def _record_response(
     response: Any,
     generation: int | None,
     local_endpoint: bool = False,
-) -> None:
-    """Record one LM response's usage + cost into ``ledger`` and log it."""
-    prompt_t, cached_t, completion_t, reasoning_t = _extract_usage_fields(response)
-    cost: float | None
-    try:
-        cost = float(litellm.completion_cost(completion_response=response))
-    except Exception as exc:  # noqa: BLE001 — litellm raises a wide range
-        logger.debug(
-            "litellm.completion_cost failed for model=%s: %s — recording as uncaptured",
-            model, exc,
-        )
-        cost = None
+) -> CostStatus:
+    """Record one LM response's usage + cost into ``ledger``, log it, and
+    return the cost status it recorded.
+
+    Malformed usage is never handed to ``litellm.completion_cost``; a price
+    that comes back negative or non-finite is malformed too.
+    """
+    prompt_t, cached_t, completion_t, reasoning_t, valid = _extract_usage_fields(response)
+    cost: float | None = None
+    status: CostStatus
+    if not valid:
+        status = "malformed_usage"
+    else:
+        try:
+            cost = float(litellm.completion_cost(completion_response=response))
+        except Exception as exc:  # noqa: BLE001 — litellm raises a wide range
+            logger.debug(
+                "litellm.completion_cost failed for model=%s: %s — recording as uncaptured",
+                model, exc,
+            )
+            status = "unpriced"
+        else:
+            if math.isfinite(cost) and cost >= 0:
+                status = "priced"
+            else:
+                logger.debug(
+                    "litellm.completion_cost returned %r for model=%s — recording "
+                    "as malformed usage", cost, model,
+                )
+                cost = None
+                status = "malformed_usage"
     ledger.record(
         model=model,
         prompt_tokens=prompt_t,
@@ -687,14 +994,18 @@ def _record_response(
         completion_tokens=completion_t,
         reasoning_tokens=reasoning_t,
         cost_usd=cost,
+        cost_status=status,
         generation=generation,
         local_endpoint=local_endpoint,
     )
     logger.info(
         "[LM cost] model=%s tokens=%d+%d(cached=%d)→%d cost=%s",
-        model, prompt_t - cached_t, cached_t, cached_t, completion_t,
-        "uncaptured" if cost is None else f"${cost:.6f}",
+        model, max(0, prompt_t - cached_t), cached_t, cached_t, completion_t,
+        f"${cost:.6f}" if cost is not None else (
+            "uncaptured" if status == "unpriced" else "malformed_usage"
+        ),
     )
+    return status
 
 
 def _log_litellm_cost(
@@ -823,14 +1134,85 @@ def _guarded_call(lm: Any) -> Iterator[None]:
         COST_LEDGER._call_finished()
 
 
+_ORIGINAL_CHECK_PARAMS: list[str] | None = None
+
+
+def _verify_dspy_truncation_seam(lm_cls: type | None = None) -> None:
+    """Raise ``RuntimeError`` unless ``lm_cls._check_truncation(self, results)``
+    exists and both ``forward`` and ``aforward`` call it as
+    ``self._check_truncation(results)``. ``lm_cls`` defaults to dspy's ``LM``.
+    """
+    import dspy
+
+    if lm_cls is None:
+        from dspy.clients.lm import LM
+
+        lm_cls = LM
+    detail = _truncation_seam_problem(lm_cls)
+    if detail is not None:
+        raise RuntimeError(
+            f"dspy {dspy.__version__}: LM._check_truncation seam changed ({detail}); "
+            "see docs/dependencies.md (dspy section)"
+        )
+
+
+def _truncation_seam_problem(lm_cls: type) -> str | None:
+    """Which seam check ``lm_cls`` fails, or ``None`` when it passes."""
+    check = getattr(lm_cls, "_check_truncation", None)
+    if check is None:
+        return "no LM._check_truncation"
+    try:
+        params = list(inspect.signature(check).parameters)
+    except (TypeError, ValueError):
+        return "LM._check_truncation signature unreadable"
+    if params != ["self", "results"]:
+        return f"LM._check_truncation parameters are {params}"
+    for name in ("forward", "aforward"):
+        try:
+            source = inspect.getsource(getattr(lm_cls, name))
+        except (AttributeError, OSError, TypeError):
+            return f"LM.{name} source unavailable"
+        if "self._check_truncation(results)" not in source:
+            return f"LM.{name} does not call self._check_truncation(results)"
+    return None
+
+
+def _no_dspy_truncation_check(self: Any, results: Any) -> None:
+    return None
+
+
+_no_dspy_truncation_check._lm_integrity_patched = True  # type: ignore[attr-defined]
+
+
+def _neutralise_dspy_truncation_check() -> None:
+    """Replace dspy's ``LM._check_truncation`` with a no-op after verifying
+    its seam. Idempotent.
+    """
+    global _ORIGINAL_CHECK_PARAMS
+    from dspy.clients.lm import LM
+
+    if getattr(getattr(LM, "_check_truncation", None), "_lm_integrity_patched", False):
+        return
+    _verify_dspy_truncation_seam(LM)
+    _ORIGINAL_CHECK_PARAMS = list(inspect.signature(LM._check_truncation).parameters)
+    # dspy's check reads kwargs["max_tokens"], which it never stores for
+    # OpenAI reasoning models, so a truncated reply raised KeyError before
+    # process_with_cost saw it. The guard classifies every response instead.
+    LM._check_truncation = _no_dspy_truncation_check
+
+
 def _install_cost_ceiling_lm_guard() -> None:
     """Patch ``BaseLM.__call__`` and ``BaseLM.acall`` to raise
     ``CostCeilingExceeded`` when the ledger has flagged an abort, and
     ``BaseLM._process_lm_response`` to record each call's cost. Callbacks
     can't raise — DSPy and litellm both swallow callback exceptions — so the
-    check has to live in the call path itself. Idempotent.
+    check has to live in the call path itself. Also neutralises dspy's own
+    truncation check so every truncated response reaches the guard.
+    Idempotent.
     """
     from dspy.clients.base_lm import BaseLM
+
+    _neutralise_dspy_truncation_check()
 
     if not getattr(BaseLM.__call__, "_cost_ceiling_guarded", False):
         original_call = BaseLM.__call__
@@ -863,19 +1245,63 @@ def _install_cost_ceiling_lm_guard() -> None:
         def process_with_cost(self, response, prompt, messages, **kwargs):
             # Recorded before processing: the provider has already billed the
             # call even if parsing its output raises.
-            if _COST_RECORDING and not getattr(response, "cache_hit", False):
-                ctx = _CALL_CONTEXT.get()
-                _record_response(
-                    COST_LEDGER,
-                    model=_ledger_key(self),
-                    response=response,
-                    generation=ctx.generation if ctx else None,
-                    local_endpoint=ctx.local_endpoint if ctx else False,
+            model = _ledger_key(self)
+            cap = _effective_cap(self)
+            try:
+                facts = response_facts(response)
+            except Exception:  # noqa: BLE001 — classifying must never break the call
+                logger.warning(
+                    "could not classify an LM response from model '%s'; its "
+                    "completion is unknown", model, exc_info=True,
                 )
+                facts = ResponseFacts(state="unknown", reason="facts_error", served_model=None)
+            scope = active_scope()
+            role = scope.role if scope is not None else None
+            if scope is not None:
+                scope.add(model, cap, facts)
+            if not _COST_RECORDING:
+                COST_LEDGER.warn_incomplete(
+                    role=role,
+                    model=model,
+                    facts=facts,
+                    max_output_tokens=cap,
+                )
+            else:
+                ctx = _CALL_CONTEXT.get()
+                generation = ctx.generation if ctx else None
+                local_endpoint = ctx.local_endpoint if ctx else False
+                cache_hit = bool(getattr(response, "cache_hit", False))
+                status: CostStatus | None = None
+                if not cache_hit:
+                    status = _record_response(
+                        COST_LEDGER,
+                        model=model,
+                        response=response,
+                        generation=generation,
+                        local_endpoint=local_endpoint,
+                    )
+                try:
+                    COST_LEDGER.record_response_facts(
+                        role=role,
+                        model=model,
+                        facts=facts,
+                        max_output_tokens=cap,
+                        cache_hit=cache_hit,
+                        local_endpoint=local_endpoint,
+                        generation=generation,
+                        cost_status=status,
+                    )
+                except Exception:  # noqa: BLE001 — recording must never break the call
+                    logger.warning(
+                        "could not record LM integrity facts for model '%s'", model,
+                        exc_info=True,
+                    )
             return original_process(self, response, prompt, messages, **kwargs)
 
         process_with_cost._cost_ceiling_guarded = True  # type: ignore[attr-defined]
         BaseLM._process_lm_response = process_with_cost
+
+    mark_guard_installed()
 
 
 _install_cost_ceiling_lm_guard()
