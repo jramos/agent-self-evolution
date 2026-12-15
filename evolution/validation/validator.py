@@ -23,6 +23,7 @@ import os
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
@@ -172,6 +173,14 @@ class ClosedLoopValidator:
                 f"neutralized {neutralized} within-noise movement(s)"
             )
         reasons.extend(noise_notes)
+        if self.reps > 1 and per_task_tol:
+            units_note = (
+                f"noise-aware: per-task tolerances are verdict flip rates applied to "
+                f"rep-rate movement at reps={self.reps}; miscalibrated "
+                "(see docs/components.md)"
+            )
+            logger.warning(units_note)
+            reasons.append(units_note)
         return ValidationReport(
             schema_version=_SCHEMA_VERSION,
             tool=inputs.tool_name,
@@ -186,15 +195,15 @@ class ClosedLoopValidator:
 
     def _resolve_noise_tolerances(
         self, suite: TaskSuite
-    ) -> tuple[dict[str, float], float, list[str]]:
+    ) -> tuple[dict[str, Fraction], Fraction | float, list[str]]:
         """Load A/A noise tolerances for ``suite`` when noise-aware gating is on.
 
-        Returns (per_task, aggregate, notes). The tolerances are ({}, 0.0) — a
-        no-op equal to the legacy gate — when disabled, when no sidecar exists,
-        or when the sidecar did not measure this suite at these reps with this
-        agent model; ``notes`` are decision-reason lines saying why, and which
-        gated tasks the floor never measured. Lazy import breaks the
-        validator↔noise_calibration cycle.
+        Returns (per_task, aggregate, notes). Measured tolerances are exact
+        ``Fraction``s; they are ({}, 0.0) — a no-op equal to the legacy gate —
+        when disabled, when no sidecar exists, or when the sidecar is unusable
+        for this gate (see ``noise_sidecar_unusable_reason``); ``notes`` are
+        decision-reason lines saying why, and which gated tasks the floor never
+        measured. Lazy import breaks the validator↔noise_calibration cycle.
         """
         if not self.noise_aware:
             return {}, 0.0, []

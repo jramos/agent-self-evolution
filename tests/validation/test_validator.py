@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -741,6 +742,50 @@ class TestNoiseAwareEndToEnd:
             "evolved pass_rate 0.75 < baseline 1.00 (tolerance 0.12)"
         )
 
+    _UNITS_LINE = (
+        "noise-aware: per-task tolerances are verdict flip rates applied to rep-rate "
+        "movement at reps={reps}; miscalibrated (see docs/components.md)"
+    )
+
+    def _reps_one_report(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        self._write_sidecar(tmp_path, full, reps=1)
+        return self._validate(
+            tmp_path, full, reps=1,
+            baseline={h: [True] for h in self._HOLDOUT},
+            evolved={h: [True] for h in self._HOLDOUT},
+        )
+
+    def test_reps_above_one_records_units_warning(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        self._write_sidecar(tmp_path, full)
+        report = self._validate(tmp_path, full)
+        assert self._UNITS_LINE.format(reps=3) in report.decision_reasons
+        assert report.decision == "regression"
+
+    def test_reps_one_has_no_units_warning(self, tmp_path):
+        report = self._reps_one_report(tmp_path)
+        assert not any(
+            r.startswith("noise-aware: per-task tolerances are verdict")
+            for r in report.decision_reasons
+        )
+
+    @pytest.mark.parametrize("reps, expected", [(3, 1), (1, 0)])
+    def test_units_warning_logged_once(self, tmp_path, caplog, reps, expected):
+        line = self._UNITS_LINE.format(reps=reps)
+        with caplog.at_level(logging.WARNING, logger="evolution.validation.validator"):
+            if reps == 1:
+                self._reps_one_report(tmp_path)
+            else:
+                full = self._full_suite(tmp_path)
+                self._write_sidecar(tmp_path, full)
+                self._validate(tmp_path, full)
+        assert sum(r.getMessage() == line for r in caplog.records) == expected
+        if reps == 1:
+            assert not any(
+                "per-task tolerances are verdict" in r.getMessage() for r in caplog.records
+            )
+
     def test_reps_mismatch_runs_legacy_gate_with_reason(self, tmp_path):
         full = self._full_suite(tmp_path)
         self._write_sidecar(tmp_path, full, reps=1)
@@ -753,6 +798,10 @@ class TestNoiseAwareEndToEnd:
         assert (
             "per-task regression: 1 losses, 0 wins (need wins >= 2 * losses)"
         ) in report.decision_reasons
+        assert not any(
+            r.startswith("noise-aware: per-task tolerances are verdict")
+            for r in report.decision_reasons
+        )
 
     def test_model_mismatch_runs_legacy_gate_with_reason(self, tmp_path):
         full = self._full_suite(tmp_path)
