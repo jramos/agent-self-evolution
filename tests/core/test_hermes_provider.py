@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import textwrap
 from pathlib import Path
+from unittest.mock import MagicMock
 
+import dspy
+import litellm
 import pytest
+from litellm.utils import get_optional_params
 
 from evolution.core import hermes_provider
 from evolution.core.hermes_provider import (
@@ -27,6 +32,9 @@ from evolution.core.hermes_provider import (
     _coerce_priority,
     _is_pool_entry_usable,
     _redact_lm,
+    accepts_only_default_temperature,
+    instantiate_lm,
+    reasoning_safe_lm_kwargs,
     resolve_default_lm,
     resolved_lms_dump,
 )
@@ -1210,3 +1218,75 @@ class TestDefaultHermesHome:
             and "~/.hermes" in node.value
         ]
         assert offenders == []
+
+
+FIXED = ["openai/gpt-5-mini", "openai/gpt-5", "openai/o3", "openai/o4-mini-2025-04-16", "o3-mini",
+         "azure/gpt-5-mini", "openrouter/openai/gpt-5-mini", "openai/gpt-5-codex", "openai/gpt-5.1",
+         "openai/gpt-5.4-mini", "openai/gpt-5.1-chat", "openai/o1-preview", "openai/gpt-6"]
+NOT_FIXED = ["openai/gpt-5-chat", "openai/gpt-5-chat-latest", "openai/gpt-4.1-mini", "openai/gpt-4o",
+             "anthropic/claude-sonnet-4-5", "ollama/qwen3:8b", "openai/Hermes-4-70B",
+             "azure/gpt-35-turbo", "openai/gpt-35-turbo-16k"]
+
+
+class TestReasoningSafeLmKwargs:
+    @pytest.fixture(autouse=True)
+    def _clear(self):
+        hermes_provider._log_default_temperature.cache_clear()
+
+    @pytest.mark.parametrize("model", FIXED)
+    def test_fixed_models_drop_temperature_and_floor_max_tokens(self, model):
+        assert accepts_only_default_temperature(model)
+        assert reasoning_safe_lm_kwargs(model, temperature=0.0, max_tokens=4000, request_timeout=60) == {
+            "max_tokens": 16000, "request_timeout": 60}
+        assert reasoning_safe_lm_kwargs(model, temperature=0.7, max_tokens=32000) == {"max_tokens": 32000}
+        assert reasoning_safe_lm_kwargs(model, temperature=0.0) == {}
+
+    @pytest.mark.parametrize("model", NOT_FIXED)
+    def test_other_models_are_untouched(self, model):
+        kw = {"temperature": 0.0, "max_tokens": 2000, "num_retries": 5}
+        assert not accepts_only_default_temperature(model)
+        assert reasoning_safe_lm_kwargs(model, **kw) == kw
+
+    def test_predicate_spelling_edges(self):
+        for m in ("OpenAI/GPT-5-Mini", "openrouter/openai/o3", "openai/gpt-5-2025-08-07"):
+            assert accepts_only_default_temperature(m)
+        for m in ("openai/gpt-5-chat-latest", "ollama/gpt-oss:20b", "openai/gpt-4o"):
+            assert not accepts_only_default_temperature(m)
+
+    def test_covers_every_model_dspy_rejects(self):
+        probe = [f"{p}{s}" for p in ("o1", "o3", "o4", "o5")
+                 for s in ("", "-mini", "-nano", "-pro", "-2025-01-31", "-mini-2025-01-31")]
+        probe += ["gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-codex", "gpt-5-2025-08-07"]
+        for m in probe:
+            with pytest.raises(ValueError):
+                dspy.LM("openai/" + m, max_tokens=1000)
+            assert accepts_only_default_temperature("openai/" + m), m
+
+    @pytest.mark.parametrize("model", ["openai/gpt-5-mini", "openai/o3", "azure/gpt-5-mini"])
+    def test_litellm_accepts_the_result(self, model):
+        lm = dspy.LM(model, **reasoning_safe_lm_kwargs(model, temperature=0.0, max_tokens=4000))
+        base, provider, _, _ = litellm.get_llm_provider(model)
+        get_optional_params(model=base, custom_llm_provider=provider,
+                            **{k: v for k, v in lm.kwargs.items() if v is not None})
+
+    def test_input_is_not_mutated(self):
+        kw = {"temperature": 0.0, "max_tokens": 10}
+        reasoning_safe_lm_kwargs("openai/o3", **kw)
+        assert kw == {"temperature": 0.0, "max_tokens": 10}
+
+    def test_drop_is_logged_once_per_model(self, caplog):
+        caplog.set_level(logging.INFO, logger="evolution.core.hermes_provider")
+        for _ in range(3):
+            reasoning_safe_lm_kwargs("openai/o3", temperature=0.0)
+        assert sum("openai/o3 accepts only its default temperature" in r.message for r in caplog.records) == 1
+
+    def test_instantiate_lm_stock_branch(self):
+        lm = instantiate_lm(ResolvedLM("openai/gpt-5-mini", {}, "t"), temperature=0.0, max_tokens=4000)
+        assert lm.kwargs.get("temperature") is None
+        assert lm.kwargs["max_completion_tokens"] == 16000
+
+    def test_instantiate_lm_factory_branch_filters_copy_kwargs(self):
+        fake = MagicMock()
+        instantiate_lm(ResolvedLM("openai/gpt-5-codex", {}, "t", lm_factory=lambda: fake),
+                       temperature=0.0, max_tokens=2000)
+        fake.copy.assert_called_once_with(max_tokens=16000)

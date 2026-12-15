@@ -15,6 +15,7 @@ import dspy
 
 from evolution.core.config import EvolutionConfig
 from evolution.core.fitness import _clamp_to_unit
+from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +74,13 @@ class SaveCallJudge:
         lm = dspy.LM(
             _lm.model,
             **_lm.lm_kwargs,
-            temperature=0.0,
-            max_tokens=1000,
-            request_timeout=60,
-            num_retries=5,
+            **reasoning_safe_lm_kwargs(
+                _lm.model,
+                temperature=0.0,
+                max_tokens=1000,
+                request_timeout=60,
+                num_retries=5,
+            ),
         )
         with dspy.context(lm=lm):
             result = self.judge(

@@ -53,7 +53,7 @@ from evolution.core.dataset_builder import (
     split_examples,
 )
 from evolution.core.hermes_home import HermesHomeError, get_hermes_home
-from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.hermes_provider import instantiate_lm, resolve_default_lm
 from evolution.core.split_snapshot import SplitDriftError, accepted_drift_notice, save_mined_split
 
 console = Console()
@@ -879,7 +879,7 @@ class RelevanceFilter:
         errors = 0
         scored = 0
         _lm = resolve_default_lm(role="judge", explicit_model=self.model)
-        lm = dspy.LM(_lm.model, **_lm.lm_kwargs, temperature=0.0, max_tokens=2000)
+        lm = instantiate_lm(_lm, temperature=0.0, max_tokens=2000)
 
         with Progress() as progress:
             task = progress.add_task("Scoring relevance...", total=len(candidates))

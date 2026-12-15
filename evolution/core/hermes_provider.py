@@ -22,8 +22,11 @@ their base_url ends with ``/anthropic``), returns ``anthropic/<model>``.
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -33,6 +36,8 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 import yaml
 
 from evolution.core.hermes_home import HermesHomeError, display_path, get_hermes_home
+
+logger = logging.getLogger(__name__)
 
 
 Role = Literal["optimizer", "reflection", "eval", "judge"]
@@ -378,21 +383,70 @@ def _redact_lm(lm: ResolvedLM) -> Dict[str, Any]:
     }
 
 
+_REASONING_MIN_MAX_TOKENS = 16000
+
+# A superset of the families dspy refuses to build with a non-default
+# temperature or a small max_tokens: dspy lets through variants such as
+# ``gpt-5.1-chat``, which litellm rejects at temperature=0, and ``o1-preview``,
+# which the provider rejects. ``gpt-5-chat`` is a non-reasoning model and
+# keeps both, as does ``gpt-35``, Azure's spelling of gpt-3.5.
+_FIXED_TEMPERATURE_FAMILY = re.compile(
+    r"^(?:o\d+(?:-[a-z0-9.-]+)?|gpt-(?:[5-9]|\d{2,})(?:\.\d+)*(?:-[a-z0-9.-]+)?)$"
+)
+
+
+def accepts_only_default_temperature(model: str) -> bool:
+    """Whether ``model`` belongs to the OpenAI reasoning families that accept
+    only their default temperature and need ``max_tokens >= 16000``."""
+    family = model.rsplit("/", 1)[-1].lower()
+    return bool(_FIXED_TEMPERATURE_FAMILY.match(family)) and not family.startswith(
+        ("gpt-5-chat", "gpt-35")
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _log_default_temperature(model: str) -> None:
+    logger.info("%s accepts only its default temperature; sending no temperature", model)
+
+
+def reasoning_safe_lm_kwargs(model: str, **kwargs: Any) -> dict[str, Any]:
+    """Return a copy of ``kwargs`` that ``model`` accepts.
+
+    For a fixed-temperature reasoning model, ``temperature`` is dropped and a
+    ``max_tokens`` below 16000 is raised to 16000. Every other model's kwargs
+    come back unchanged.
+    """
+    out = dict(kwargs)
+    if not accepts_only_default_temperature(model):
+        return out
+    if "temperature" in out:
+        del out["temperature"]
+        _log_default_temperature(model)
+    if out.get("max_tokens") is not None:
+        out["max_tokens"] = max(out["max_tokens"], _REASONING_MIN_MAX_TOKENS)
+    return out
+
+
 def instantiate_lm(resolved: ResolvedLM, **role_kwargs: Any) -> Any:
     """Build an LM instance from a ResolvedLM, applying role-specific kwargs.
 
-    For providers with a custom factory (currently only Codex), the factory
-    captures OAuth state and pins reasoning-model defaults. ``role_kwargs``
-    (e.g. ``request_timeout``, ``num_retries``, per-role ``temperature``)
-    are applied via ``.copy()`` so the OAuth state survives onto the new
-    instance.
+    For a provider with a custom factory (Codex, Nous), the factory captures
+    OAuth state, and Codex's also pins reasoning-model defaults.
+    ``role_kwargs`` (e.g. ``request_timeout``, ``num_retries``, per-role
+    ``temperature``) are applied via ``.copy()`` so that state survives onto
+    the new instance.
 
-    For all other providers, we splat ``lm_kwargs`` directly into a stock
-    ``dspy.LM`` — current behavior unchanged.
+    Every other provider gets a stock ``dspy.LM`` built from ``lm_kwargs``
+    plus ``role_kwargs``.
 
     The ``dspy`` import is lazy to keep this module lean (it's imported
     early during config load).
+
+    Both branches pass ``role_kwargs`` through ``reasoning_safe_lm_kwargs``
+    first, so a reasoning model never receives a temperature it rejects and
+    a Codex copy keeps the temperature its factory pinned.
     """
+    role_kwargs = reasoning_safe_lm_kwargs(resolved.model, **role_kwargs)
     if resolved.lm_factory is not None:
         lm = resolved.lm_factory()
         if role_kwargs:

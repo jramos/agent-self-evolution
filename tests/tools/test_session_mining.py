@@ -20,6 +20,7 @@ from evolution.core.dataset_builder import (
 )
 from evolution.core import external_importers
 from evolution.core.external_importers import HermesSessionImporter
+from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.tools.session_mining import (
     CATEGORY_AGREED,
@@ -552,6 +553,44 @@ class TestToolRelevanceFilterBandDecision:
 
         assert examples == []
         assert drops["noisy_middle"] == 1
+
+
+class TestToolRelevanceFilterProviderFactory:
+    """The relevance LM is built from the resolved provider, so a Codex or
+    Nous factory carries its own credentials into the judge calls."""
+
+    @staticmethod
+    def _score_with_factory(manifest: ToolManifest, model: str, source: str):
+        fake = MagicMock()
+        factory = MagicMock(return_value=fake)
+        resolved = ResolvedLM(model, {}, source, lm_factory=factory)
+        rf = _make_filter_with_scorer(manifest, json.dumps({
+            "relevant": True,
+            "correct_tool": "search_files",
+            "confidence": 0.9,
+        }))
+        candidates = [{"task_input": "Find Python tests", "invoked_tool": "search_files", "source": "hermes"}]
+        with patch("evolution.tools.session_mining.resolve_default_lm", return_value=resolved):
+            examples, _ = rf.filter_and_score(candidates, max_examples=10)
+        return factory, fake, examples
+
+    def test_codex_factory_is_used(self, manifest, mock_dspy_for_filter):
+        factory, fake, examples = self._score_with_factory(
+            manifest, "openai/gpt-5-codex", "hermes-config:openai-codex(base_url=x)",
+        )
+        factory.assert_called_once_with()
+        fake.copy.assert_called_once_with(max_tokens=16000)
+        mock_dspy_for_filter.LM.assert_not_called()
+        assert [ex.task_input for ex in examples] == ["Find Python tests"]
+
+    def test_nous_factory_is_used(self, manifest, mock_dspy_for_filter):
+        factory, fake, examples = self._score_with_factory(
+            manifest, "openai/Hermes-4-70B", "hermes-config:nous(base_url=x)",
+        )
+        factory.assert_called_once_with()
+        fake.copy.assert_called_once_with(temperature=0.0, max_tokens=2000)
+        mock_dspy_for_filter.LM.assert_not_called()
+        assert [ex.task_input for ex in examples] == ["Find Python tests"]
 
 
 class TestToolRelevanceFilterEdgeCases:

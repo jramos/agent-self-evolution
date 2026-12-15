@@ -48,7 +48,7 @@ from evolution.core.external_importers import (
     iter_hermes_session_lineages,
     parse_scoring_json,
 )
-from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.hermes_provider import instantiate_lm, resolve_default_lm
 from evolution.core.split_snapshot import save_mined_split
 from evolution.tools.tool_source import ToolManifest
 
@@ -284,7 +284,7 @@ class ToolRelevanceFilter:
         }
 
         _lm = resolve_default_lm(role="judge", explicit_model=self.model)
-        lm = dspy.LM(_lm.model, **_lm.lm_kwargs, temperature=0.0, max_tokens=2000)
+        lm = instantiate_lm(_lm, temperature=0.0, max_tokens=2000)
         budget = candidates[: max_examples * 2]
 
         for cand in budget:

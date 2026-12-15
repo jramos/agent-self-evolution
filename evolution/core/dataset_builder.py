@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
 
 if TYPE_CHECKING:
     from evolution.tools.tool_source import ToolManifest
@@ -613,7 +614,17 @@ class SyntheticDatasetBuilder:
         # max_tokens=16000 because at eval_dataset_size=60 the JSON output
         # truncates mid-string at 4000, producing JSONDecodeError → process exit.
         _lm = self.config.get_lm("judge")
-        lm = dspy.LM(_lm.model, **_lm.lm_kwargs, temperature=0.7, max_tokens=16000, request_timeout=120, num_retries=5)
+        lm = dspy.LM(
+            _lm.model,
+            **_lm.lm_kwargs,
+            **reasoning_safe_lm_kwargs(
+                _lm.model,
+                temperature=0.7,
+                max_tokens=16000,
+                request_timeout=120,
+                num_retries=5,
+            ),
+        )
 
         with dspy.context(lm=lm):
             result = self.generator(
@@ -833,10 +844,13 @@ class SyntheticDatasetBuilder:
         lm = dspy.LM(
             _lm.model,
             **_lm.lm_kwargs,
-            temperature=0.7,
-            max_tokens=16000,
-            request_timeout=120,
-            num_retries=5,
+            **reasoning_safe_lm_kwargs(
+                _lm.model,
+                temperature=0.7,
+                max_tokens=16000,
+                request_timeout=120,
+                num_retries=5,
+            ),
         )
         with dspy.context(lm=lm):
             raw = lm(prompt=prompt)
