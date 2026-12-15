@@ -622,6 +622,28 @@ class TestToolRelevanceFilterEdgeCases:
         assert examples == []
         assert drops["judge_error"] == 1
 
+    def test_first_judge_exception_is_logged_once(self, manifest, mock_dspy_for_filter, caplog):
+        class AuthenticationError(Exception):
+            pass
+
+        rf = _make_filter_with_scorer(manifest, "")
+        rf.scorer = MagicMock(side_effect=AuthenticationError("invalid api key"))
+        candidates = [
+            {"task_input": f"Find files {i}", "invoked_tool": "search_files", "source": "hermes"}
+            for i in range(3)
+        ]
+
+        with caplog.at_level("WARNING", logger="evolution.tools.session_mining"):
+            examples, drops = rf.filter_and_score(candidates, max_examples=10)
+
+        assert examples == []
+        assert drops["judge_error"] == 3
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "AuthenticationError" in warnings[0]
+        assert "invalid api key" in warnings[0]
+        assert "Find files" not in warnings[0]
+
     def test_correct_tool_outside_manifest_dropped(self, manifest, mock_dspy_for_filter):
         # The judge hallucinates a tool name not in the manifest.
         rf = _make_filter_with_scorer(manifest, json.dumps({

@@ -15,6 +15,7 @@ Tests cover:
 """
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -62,7 +63,7 @@ from evolution.core.dataset_builder import (
     split_group_counts,
 )
 from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX
-from evolution.core.hermes_provider import ResolvedLM
+from evolution.core.hermes_provider import HermesProviderError, ResolvedLM
 from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.core.stats import paired_bootstrap
 from tests.hermes_state_db import (
@@ -1142,6 +1143,28 @@ class TestRelevanceFilter:
             mock.context.return_value.__exit__ = MagicMock(return_value=False)
             yield mock
 
+    def test_resolves_once_and_prints_the_model_it_uses(self, mock_dspy):
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = None
+        rf.seed = 42
+        rf.scorer = MagicMock(return_value=SimpleNamespace(
+            scoring='{"relevant": true, "expected_behavior": "group", "difficulty": "easy", "category": "sorting"}'
+        ))
+        buf = io.StringIO()
+        resolve = MagicMock(return_value=ResolvedLM("openai/m1", {}, "hermes-config:openai"))
+        inst = MagicMock()
+        with patch("evolution.core.external_importers.resolve_default_lm", resolve), \
+             patch("evolution.core.external_importers.instantiate_lm", inst), \
+             patch("evolution.core.external_importers.console", Console(file=buf)):
+            rf.filter_and_score(
+                [{"task_input": "sort these messages by topic", "source": "claude-code"}],
+                "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+            )
+
+        resolve.assert_called_once_with(role="judge", explicit_model=None)
+        assert inst.call_args.args[0] is resolve.return_value
+        assert "Relevance model: openai/m1 (hermes-config:openai)" in buf.getvalue()
+
     def test_relevant_messages_become_examples(self, mock_dspy):
         rf = RelevanceFilter.__new__(RelevanceFilter)
         rf.model = "test-model"
@@ -1260,6 +1283,28 @@ class TestRelevanceFilter:
         # Should not raise — errors are caught and counted
         examples = rf.filter_and_score(messages, "categorize", "Sort text into topics.", max_examples=10)
         assert len(examples) == 0
+
+    def test_first_scorer_exception_is_logged_once(self, mock_dspy, caplog):
+        class AuthenticationError(Exception):
+            pass
+
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = "test-model"
+        rf.scorer = MagicMock(side_effect=AuthenticationError("invalid api key"))
+        messages = [
+            {"task_input": f"sort these messages by topic please {i}", "source": "claude-code"}
+            for i in range(3)
+        ]
+
+        with caplog.at_level("WARNING", logger="evolution.core.external_importers"):
+            rf.filter_and_score(messages, "categorize", "Sort text into topics.", max_examples=10)
+
+        assert rf.scorer.call_count == 3
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "AuthenticationError" in warnings[0]
+        assert "invalid api key" in warnings[0]
+        assert "sort these messages" not in warnings[0]
 
 
 
@@ -1950,6 +1995,78 @@ class TestCLI:
 
         assert result.exit_code == 0
         assert "DRY RUN" in result.output
+
+    @staticmethod
+    def _skill_patch():
+        return patch("evolution.core.external_importers._load_skill_text", return_value=("test-skill", "Test skill."))
+
+    def test_help_has_no_openrouter_default(self):
+        assert "gemini-2.5-flash" not in CliRunner().invoke(main, ["--help"]).output
+
+    def test_model_option_defaults_to_none(self):
+        option = next(p for p in main.params if p.name == "model")
+        assert option.default is None
+
+    def test_no_model_flag_passes_none_through(self, tmp_path):
+        with self._skill_patch(), \
+             patch("evolution.core.external_importers.build_dataset_from_external") as build:
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--output", str(tmp_path),
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
+        assert build.call_args.kwargs["model"] is None
+
+    def test_explicit_model_is_passed_through(self, tmp_path):
+        with self._skill_patch(), \
+             patch("evolution.core.external_importers.build_dataset_from_external") as build:
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--model", "x", "--output", str(tmp_path),
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
+        assert build.call_args.kwargs["model"] == "x"
+
+    def test_empty_import_needs_no_provider(self, tmp_path):
+        with self._skill_patch(), \
+             patch.object(ClaudeCodeImporter, "extract_messages", return_value=[]), \
+             patch.object(CopilotImporter, "extract_messages", return_value=[]), \
+             patch.object(HermesSessionImporter, "extract_messages", return_value=[]), \
+             patch("evolution.core.external_importers.resolve_default_lm",
+                   MagicMock(side_effect=AssertionError("resolved"))):
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--output", str(tmp_path),
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
+        assert "No messages found from any source." in result.output
+
+    def test_unresolvable_provider_exits_2(self, tmp_path):
+        msgs = [{"task_input": "categorize my emails please", "source": "claude-code"}]
+        with self._skill_patch(), \
+             patch.object(ClaudeCodeImporter, "extract_messages", return_value=msgs), \
+             patch.object(CopilotImporter, "extract_messages", return_value=[]), \
+             patch.object(HermesSessionImporter, "extract_messages", return_value=[]), \
+             patch("evolution.core.external_importers.resolve_default_lm",
+                   MagicMock(side_effect=HermesProviderError("no provider"))):
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--output", str(tmp_path),
+            ])
+
+        assert result.exit_code == 2
+        assert len([ln for ln in result.output.splitlines() if ln.startswith("✗")]) == 1
+
+    def test_dry_run_resolves_nothing(self):
+        msgs = [{"task_input": "categorize my emails please", "source": "claude-code"}]
+        with self._skill_patch(), \
+             patch.object(ClaudeCodeImporter, "extract_messages", return_value=msgs), \
+             patch("evolution.core.external_importers.resolve_default_lm",
+                   MagicMock(side_effect=AssertionError("resolved"))):
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--source", "claude-code", "--dry-run",
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
 
     def test_missing_skill_exits_with_error(self):
         with patch("evolution.core.external_importers._load_skill_text", side_effect=FileNotFoundError("not found")):

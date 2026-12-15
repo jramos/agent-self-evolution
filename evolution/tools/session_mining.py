@@ -260,6 +260,7 @@ class ToolRelevanceFilter:
         self.manifest_names = {t.name for t in manifest.tools}
         self.seed = seed
         self._manifest_summary = _render_manifest_summary(manifest)
+        self._error_logged = False
 
     def filter_and_score(
         self,
@@ -283,6 +284,7 @@ class ToolRelevanceFilter:
             "unknown_correct_tool": 0,
         }
 
+        self._error_logged = False
         _lm = resolve_default_lm(role="judge", explicit_model=self.model)
         lm = instantiate_lm(_lm, temperature=0.0, max_tokens=2000)
         budget = candidates[: max_examples * 2]
@@ -352,7 +354,13 @@ class ToolRelevanceFilter:
                     invoked_tool=candidate["invoked_tool"],
                     manifest_summary=self._manifest_summary,
                 )
-        except Exception:
+        except Exception as e:
+            if not self._error_logged:
+                self._error_logged = True
+                logger.warning(
+                    "Tool relevance scoring failed (%s: %s); later failures are only counted",
+                    type(e).__name__, e,
+                )
             return None
         return parse_scoring_json(getattr(result, "scoring", None))
 
