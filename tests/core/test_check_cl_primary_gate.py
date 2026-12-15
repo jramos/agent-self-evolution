@@ -86,6 +86,17 @@ class TestCheckClPrimaryGate:
         )
         assert result.passed is True
 
+    def test_synthetic_delta_exactly_at_tolerance_passes(self):
+        # 0.09 - 0.14 is -0.05000000000000002 in floats: a decimal tie with the tolerance.
+        result = _check_cl_primary_gate(
+            baseline_cl_passes=0,
+            evolved_cl_passes=2,
+            baseline_synth_mean=0.14,
+            evolved_synth_mean=0.09,
+            growth_pct=0.0,
+        )
+        assert result.passed is True
+
     def test_rejects_when_evolved_cl_regressed(self):
         # Negative gain → reject even with no growth
         result = _check_cl_primary_gate(

@@ -133,6 +133,29 @@ class TestAppendClDecisionFields:
         )
         assert over_payload["synthetic_sanity_check"]["passed"] is False
 
+    def test_neutralized_sanity_matches_gate(self):
+        payload: dict = {}
+        _call(payload, avg_baseline=0.95, avg_evolved=0.70, synth_neutralized=True)
+        assert payload["synthetic_sanity_check"] == {
+            "tolerance": 0.05,
+            "baseline_mean": 0.95,
+            "evolved_mean": 0.70,
+            "neutralized": True,
+            "passed": True,
+        }
+
+    def test_unneutralized_sanity_checks_the_evolved_mean(self):
+        payload: dict = {}
+        _call(payload, avg_baseline=0.95, avg_evolved=0.70, synth_neutralized=False)
+        sanity = payload["synthetic_sanity_check"]
+        assert sanity["passed"] is False
+        assert sanity["neutralized"] is False
+
+    def test_sanity_boundary_uses_tolerance_policy(self):
+        payload: dict = {}
+        _call(payload, avg_baseline=0.14, avg_evolved=0.09)
+        assert payload["synthetic_sanity_check"]["passed"] is True
+
     def test_null_false_pass_recorded(self):
         payload: dict = {}
         _call(

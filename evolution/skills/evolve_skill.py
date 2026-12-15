@@ -1818,18 +1818,19 @@ def evolve(
 
                 baseline_cl_passes = int(sum(gate_baseline_cl_per_example))
                 evolved_cl_passes = int(sum(evolved_cl_per_example))
+                # Under --closed-loop-gate-primary the behavioral oracle is the
+                # gate; a synthetic-judge regression must not veto a real CL win,
+                # so neutralize the synth Δ (pass the baseline mean — same trick
+                # the floor gate below uses). In the weak_signal band the synth
+                # floor still guards against a quality collapse.
+                gate_synth_evolved_mean = (
+                    avg_baseline if closed_loop_gate_primary else avg_evolved
+                )
                 cl_constraint = _check_cl_primary_gate(
                     baseline_cl_passes=baseline_cl_passes,
                     evolved_cl_passes=evolved_cl_passes,
                     baseline_synth_mean=avg_baseline,
-                    # Under --closed-loop-gate-primary the behavioral oracle is the
-                    # gate; a synthetic-judge regression must not veto a real CL win,
-                    # so neutralize the synth Δ (pass the baseline mean — same trick
-                    # the floor gate below uses). In the weak_signal band the synth
-                    # floor still guards against a quality collapse.
-                    evolved_synth_mean=(
-                        avg_baseline if closed_loop_gate_primary else avg_evolved
-                    ),
+                    evolved_synth_mean=gate_synth_evolved_mean,
                     growth_pct=growth_pct,
                     noise_floor_passes=cl_noise_floor_passes,
                 )
@@ -2266,6 +2267,7 @@ def evolve(
                     baseline_cl_pairing="gate_paired",
                     preflight_baseline_cl_per_example=cached_baseline_cl_per_example,
                     n_gate_tasks=len(cl_holdout_suite.tasks),
+                    synth_neutralized=closed_loop_gate_primary,
                 )
                 decision_payload["closed_loop_gate_scope"] = {
                     "split": "holdout" if split_cl else "whole_suite",

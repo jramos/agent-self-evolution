@@ -1,8 +1,13 @@
 """Tests for the paired-bootstrap helper."""
 
+import functools
+import operator
+import random
+
 import pytest
 
-from evolution.core.stats import paired_bootstrap
+from evolution.core.fitness import FitnessScore
+from evolution.core.stats import SCORE_TIE_TOLERANCE, above, at_least, paired_bootstrap
 
 
 class TestPairedBootstrap:
@@ -209,3 +214,59 @@ class TestPairedBootstrapFiniteInput:
     def test_finite_input_result_is_deterministic(self):
         first = paired_bootstrap([0.5, 0.6, 0.7], [0.6, 0.7, 0.8])
         assert first == paired_bootstrap([0.5, 0.6, 0.7], [0.6, 0.7, 0.8])
+
+
+def _envelope_tie_composites(seed: int = 14, n: int = 4000) -> tuple[list[float], list[float]]:
+    """Two arms with equal decimal totals: the evolved arm is a shuffle of the
+    baseline with half its rows moving 0.02 of correctness into 0.05 of
+    conciseness, which leaves each composite's decimal value unchanged."""
+    rng = random.Random(seed)
+    b = [
+        (rng.randint(2, 100) / 100, rng.randint(0, 100) / 100, rng.randint(0, 95) / 100)
+        for _ in range(n)
+    ]
+    e = b[:]
+    rng.shuffle(e)
+    e = [
+        (round(c - 0.02, 2), p, round(s + 0.05, 2)) if rng.random() < 0.5 else (c, p, s)
+        for c, p, s in e
+    ]
+    return [FitnessScore(*r).composite for r in b], [FitnessScore(*r).composite for r in e]
+
+
+def _six_place_step_composites(n: int = 10_000) -> tuple[list[float], list[float]]:
+    """A real one-row drop of 1e-6 in a six-decimal conciseness score."""
+    baseline = [FitnessScore(0.5, 0.5, 0.123456).composite] * n
+    evolved = [FitnessScore(0.5, 0.5, 0.123455).composite] + baseline[1:]
+    return baseline, evolved
+
+
+def _left_to_right_mean(xs: list[float]) -> float:
+    return functools.reduce(operator.add, xs) / len(xs)
+
+
+class TestScoreTieTolerance:
+    def test_tolerance_value(self):
+        assert SCORE_TIE_TOLERANCE == 1e-12
+
+    def test_tie_band(self):
+        assert at_least(-1e-13, 0.0)
+        assert at_least(-1.0e-12, 0.0)
+        assert not at_least(-1.1e-12, 0.0)
+        assert not at_least(-1e-9, 0.0)
+        assert not above(1e-13, 0.0)
+        assert above(1e-9, 0.0)
+
+
+class TestScoreTieEnvelope:
+    def test_n4000_decimal_tie_is_a_tie(self):
+        baseline, evolved = _envelope_tie_composites()
+        naive = _left_to_right_mean(evolved) - _left_to_right_mean(baseline)
+        assert naive == -2.4424906541753444e-15
+        assert at_least(naive, 0.0)
+        assert at_least(paired_bootstrap(baseline, evolved, n_resamples=10)["mean"], 0.0)
+
+    def test_six_place_step_at_n10000_is_real(self):
+        baseline, evolved = _six_place_step_composites()
+        mean = paired_bootstrap(baseline, evolved, n_resamples=10)["mean"]
+        assert not at_least(mean, 0.0)

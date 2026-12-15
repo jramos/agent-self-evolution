@@ -26,6 +26,7 @@ from evolution.core.lm_timing_callback import (
     CostCeilingExceeded,
     uncaptured_cost_note,
 )
+from evolution.core.stats import at_least
 from evolution.skills.budget_aware_proposer import ProposerMode
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,16 @@ def write_artifact(path: Path, text: str) -> str:
 CL_PRIMARY_GROWTH_FREE_THRESHOLD = 0.20
 CL_PRIMARY_GROWTH_SLOPE = 1.0
 CL_PRIMARY_SYNTH_TOLERANCE = 0.05
+
+
+def synthetic_within_tolerance(
+    baseline_mean: float,
+    evolved_mean: float,
+    tolerance: float = CL_PRIMARY_SYNTH_TOLERANCE,
+) -> bool:
+    """Whether the synthetic judge mean fell by no more than ``tolerance``,
+    under the score-tie policy of ``evolution.core.stats``."""
+    return at_least(evolved_mean - baseline_mean, -tolerance)
 
 
 def _cl_required_gain(growth_pct: float, *, noise_floor_passes: float = 0.0) -> int:
@@ -137,7 +148,9 @@ def _check_cl_primary_gate(
     cl_gain = evolved_cl_passes - baseline_cl_passes
     required_gain = _cl_required_gain(growth_pct, noise_floor_passes=noise_floor_passes)
     synth_delta = evolved_synth_mean - baseline_synth_mean
-    synth_passed = synth_delta >= -synth_tolerance
+    synth_passed = synthetic_within_tolerance(
+        baseline_synth_mean, evolved_synth_mean, tolerance=synth_tolerance,
+    )
 
     if cl_gain < required_gain:
         return ConstraintResult(
@@ -260,6 +273,7 @@ def append_cl_decision_fields(
     baseline_cl_pairing: str = "preflight_unpaired",
     preflight_baseline_cl_per_example: Optional[list[float]] = None,
     n_gate_tasks: Optional[int] = None,
+    synth_neutralized: bool = False,
 ) -> None:
     """Append the closed-loop deploy-gate decision fields to ``decision_payload``.
 
@@ -281,6 +295,10 @@ def append_cl_decision_fields(
     ``n_gate_tasks``, when given, records ``cl_gate_null_false_pass``: the
     worst-case chance (``cl_null_false_pass``) that the required gain passes a
     candidate no better than baseline on that many single-rep gate tasks.
+
+    ``synth_neutralized`` records that the gate compared the baseline mean with
+    itself (``--closed-loop-gate-primary``), so the sanity check's ``passed``
+    matches the gate while ``evolved_mean`` keeps the measured value.
     """
     if baseline_cl_pairing not in CL_BASELINE_PAIRINGS:
         raise ValueError(
@@ -310,7 +328,10 @@ def append_cl_decision_fields(
         "tolerance": CL_PRIMARY_SYNTH_TOLERANCE,
         "baseline_mean": avg_baseline,
         "evolved_mean": avg_evolved,
-        "passed": (avg_evolved - avg_baseline) >= -CL_PRIMARY_SYNTH_TOLERANCE,
+        "neutralized": synth_neutralized,
+        "passed": synthetic_within_tolerance(
+            avg_baseline, avg_baseline if synth_neutralized else avg_evolved,
+        ),
     }
     decision_payload["evolved_cl_eval_cost_usd"] = cl_eval_cost_usd
     decision_payload["band_trigger_score"] = {

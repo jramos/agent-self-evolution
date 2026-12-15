@@ -758,6 +758,31 @@ class TestGatePrimarySplit:
         assert payload["holdout_looks"]["surfaces"]["closed_loop"]["n"] == len(ho)
         assert "CL-primary gate null false-pass" in capsys.readouterr().out
 
+    def test_gate_primary_sanity_record_matches_gate(self, tmp_path, monkeypatch):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        monkeypatch.chdir(tmp_path)
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        _, ho = _expected_split(suite)
+        cache = self._cache(ho, baseline_pass=[False] * len(ho), evolved_pass=[True] * len(ho))
+
+        self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(len(ho)),
+            extra_kwargs={"closed_loop_gate_primary": True, "closed_loop_suite_path": suite},
+            extra_patches=[patch(
+                "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+                return_value=(0.70, [0.70] * 10),
+            )],
+        )
+
+        payload = _latest_gate_decision(tmp_path)
+        sanity = payload["synthetic_sanity_check"]
+        assert payload["decision"] == "deploy"
+        assert sanity["neutralized"] is True
+        assert sanity["passed"] is True
+        assert sanity["evolved_mean"] == pytest.approx(0.70)
+        assert sanity["baseline_mean"] == pytest.approx(0.95)
+
     def test_gate_report_over_other_tasks_raises(self, tmp_path, monkeypatch):
         suite = _write_suite(tmp_path / "suite.jsonl", 5)
         tr, ho = _expected_split(suite)
