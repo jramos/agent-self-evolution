@@ -268,6 +268,7 @@ class TestGateDecisionSchemaOnDeploy:
         assert payload["target_tool"] == "search_files"
         assert payload["manifest_neighbor_count"] == 6  # 7 tools - target
         assert payload["sentinel_failures"] == 0
+        assert set(payload["reflection_proposals"]) == {"attempted", "truncated", "unverified"}
 
         # Schema sanity — the core deploy-gate keys.
         assert payload["decision"] == "deploy"

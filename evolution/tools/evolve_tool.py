@@ -1128,6 +1128,7 @@ def evolve(
                 "target_tool": tool_name,
                 "manifest_neighbor_count": len(manifest.tools) - 1,
                 "sentinel_failures": proposer.sentinel_failures,
+                "reflection_proposals": proposer.reflection_counts(),
             }
 
             if not static_pass:
@@ -1153,14 +1154,22 @@ def evolve(
                 return {"decision": "reject", "reason": "static_constraint_failure"}
 
             if text_unchanged(baseline_description, evolved_description):
-                console.print(
-                    "[yellow]✗ Optimizer returned the baseline description unchanged — "
-                    "nothing to deploy[/yellow]"
+                unchanged_reason = (
+                    "reflection_incomplete"
+                    if proposer.all_proposals_incomplete()
+                    else "unchanged_candidate"
                 )
+                if unchanged_reason == "reflection_incomplete":
+                    console.print(f"[yellow]{proposer.incomplete_notice()}[/yellow]")
+                else:
+                    console.print(
+                        "[yellow]✗ Optimizer returned the baseline description unchanged — "
+                        "nothing to deploy[/yellow]"
+                    )
                 write_gate_decision(output_dir, {
                     "schema_version": "5",
                     "decision": "reject",
-                    "reason": "unchanged_candidate",
+                    "reason": unchanged_reason,
                     "decision_signal": "synthetic",
                     "baseline_chars": len(baseline_description),
                     "evolved_chars": len(evolved_description),
@@ -1181,9 +1190,9 @@ def evolve(
                         decision="reject",
                     )
                 print_skipped_output_notices(
-                    "unchanged_candidate", apply_in_place=apply, emit_patch=patch,
+                    unchanged_reason, apply_in_place=apply, emit_patch=patch,
                 )
-                return {"decision": "reject", "reason": "unchanged_candidate"}
+                return {"decision": "reject", "reason": unchanged_reason}
 
             console.print(
                 f"\n[bold]Evaluating on holdout set ({len(dataset.holdout)} examples)[/bold]"

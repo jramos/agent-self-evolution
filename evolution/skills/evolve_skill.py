@@ -1592,19 +1592,31 @@ def evolve(
             # only short-circuit when no floor exists; otherwise the unchanged
             # candidate is barred from shipping at the fallback decision below.
             if candidate_unchanged and floor_text is None:
-                console.print(
-                    "[yellow]✗ Optimizer returned the baseline unchanged — "
-                    "nothing to deploy[/yellow]"
+                # A fallback optimizer's seed says nothing about the reflection.
+                unchanged_reason = (
+                    "reflection_incomplete"
+                    if optimizer_name == "GEPA" and proposer.all_proposals_incomplete()
+                    else "unchanged_candidate"
                 )
+                if unchanged_reason == "reflection_incomplete":
+                    console.print(
+                        f"[yellow]{proposer.incomplete_notice('--reflection-model')}[/yellow]"
+                    )
+                else:
+                    console.print(
+                        "[yellow]✗ Optimizer returned the baseline unchanged — "
+                        "nothing to deploy[/yellow]"
+                    )
                 write_gate_decision(output_dir, {
                     "schema_version": "5",
                     "decision": "reject",
-                    "reason": "unchanged_candidate",
+                    "reason": unchanged_reason,
                     "decision_signal": "synthetic",
                     "baseline_chars": len(skill["raw"]),
                     "evolved_chars": len(evolved_full),
                     "val_aggregate_scores": val_aggregate_scores,
                     "knee_point": knee_payload,
+                    "reflection_proposals": proposer.reflection_counts(),
                     "dataset": _dataset_payload(dataset),
                     "run_inputs": _build_run_inputs(),
                     "pr_created": disabled_pr_block(),
@@ -1619,7 +1631,7 @@ def evolve(
                         decision="reject",
                     )
                 print_skipped_output_notices(
-                    "unchanged_candidate",
+                    unchanged_reason,
                     apply_in_place=apply_in_place,
                     emit_patch=emit_patch,
                 )
@@ -1649,6 +1661,7 @@ def evolve(
                     "failed_constraints": [c.constraint_name for c in static_constraints if not c.passed],
                     "messages": [c.message for c in static_constraints if not c.passed],
                     "knee_point": knee_payload,
+                    "reflection_proposals": proposer.reflection_counts(),
                     "dataset": _dataset_payload(dataset),
                     "run_inputs": _build_run_inputs(),
                 })
@@ -1692,6 +1705,7 @@ def evolve(
                         "evolved_chars": evolved_chars,
                         "growth_pct": growth_pct,
                         "knee_point": knee_payload,
+                        "reflection_proposals": proposer.reflection_counts(),
                         "dataset": _dataset_payload(dataset),
                     },
                 )
@@ -1808,6 +1822,7 @@ def evolve(
                         "evolved_chars": evolved_chars,
                         "growth_pct": growth_pct,
                         "knee_point": knee_payload,
+                        "reflection_proposals": proposer.reflection_counts(),
                         "dataset": _dataset_payload(dataset),
                         "run_inputs": run_inputs,
                     })
@@ -1865,6 +1880,7 @@ def evolve(
                         "evolved_chars": evolved_chars,
                         "growth_pct": growth_pct,
                         "knee_point": knee_payload,
+                        "reflection_proposals": proposer.reflection_counts(),
                         "dataset": _dataset_payload(dataset),
                         "run_inputs": run_inputs,
                     })
@@ -2109,6 +2125,7 @@ def evolve(
                             "evolved_chars": evolved_chars,
                             "growth_pct": growth_pct,
                             "knee_point": knee_payload,
+                            "reflection_proposals": proposer.reflection_counts(),
                             "dataset": _dataset_payload(dataset),
                             "run_inputs": run_inputs,
                         })
@@ -2153,6 +2170,7 @@ def evolve(
                             "evolved_chars": evolved_chars,
                             "growth_pct": growth_pct,
                             "knee_point": knee_payload,
+                            "reflection_proposals": proposer.reflection_counts(),
                             "dataset": _dataset_payload(dataset),
                             "run_inputs": run_inputs,
                         })
@@ -2271,6 +2289,7 @@ def evolve(
                 "failed_constraints": [c.constraint_name for c in growth_constraints if not c.passed],
                 "messages": [c.message for c in growth_constraints if not c.passed],
                 "knee_point": knee_payload,
+                "reflection_proposals": proposer.reflection_counts(),
                 "dataset": _dataset_payload(dataset),
                 "run_inputs": run_inputs,
                 # Persist the val distribution so the discrimination signal

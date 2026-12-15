@@ -6,14 +6,21 @@ The proposer must:
   (not leave format placeholders) so the LM sees a concrete budget.
 - Skip components missing from candidate or reflective_dataset (defensive).
 - Warn (but not raise) when the LM's proposal exceeds the target budget.
+- Raise, and count, when the reflection reply is truncated or unverified.
 """
 
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import dspy
+import litellm
 import pytest
+from dspy.utils.exceptions import AdapterParseError
 
+import evolution.core.lm_timing_callback as ltc
+from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.skills.budget_aware_proposer import (
     _BUDGET_AWARE_INSTRUCTIONS,
     _BUDGET_AWARE_INSTRUCTIONS_GROWTH,
@@ -22,6 +29,8 @@ from evolution.skills.budget_aware_proposer import (
     _TIGHT_INSTRUCTION_EXAMPLE,
     BudgetAwareProposer,
 )
+from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 
 class TestProposerConstruction:
@@ -399,3 +408,145 @@ class TestProposerMode:
         assert "120" in formatted
         assert _GROWTH_EXAMPLE_BEFORE in formatted
         assert _GROWTH_EXAMPLE_AFTER in formatted
+
+
+def _reflection_lm(finish_reason: str, improved: str) -> dspy.LM:
+    content = f"[[ ## improved_instruction ## ]]\n{improved}\n\n[[ ## completed ## ]]"
+    return dspy.LM(
+        "openai/gpt-4.1",
+        max_tokens=50,
+        api_key="sk-fake",
+        cache=False,
+        mock_response=_body("gpt-4.1-2025-04-14", finish_reason, content),
+    )
+
+
+CUT_REPLY = "[[ ## reasoning ## ]]\ncut"
+
+
+def _cut_reflection_lm(finish_reason: str = "length") -> dspy.LM:
+    """A reflection LM whose reply was cut before the field the adapter needs,
+    so parsing fails after every adapter fallback."""
+    return dspy.LM(
+        "openai/gpt-4.1",
+        max_tokens=50,
+        api_key="sk-fake",
+        cache=False,
+        mock_response=_body("gpt-4.1-2025-04-14", finish_reason, CUT_REPLY),
+    )
+
+
+@pytest.fixture
+def reflection_seam(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "completion", _mock_only)
+    monkeypatch.setattr(litellm, "acompletion", _amock_only)
+    monkeypatch.setattr(ltc, "_COST_RECORDING", True)
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback or []))
+    COST_LEDGER.reset()
+    yield
+    COST_LEDGER.reset()
+
+
+def _call_skill_proposer(proposer: BudgetAwareProposer) -> dict[str, str]:
+    return proposer(
+        candidate={"predict": "old instruction"},
+        reflective_dataset={"predict": [{"Inputs": "i", "Generated Outputs": "o", "Feedback": "f"}]},
+        components_to_update=["predict"],
+    )
+
+
+@pytest.mark.usefixtures("reflection_seam")
+class TestReflectionIntegrity:
+    def test_counters_start_at_zero(self):
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        assert proposer.reflection_counts() == {"attempted": 0, "truncated": 0, "unverified": 0}
+        assert proposer.all_proposals_incomplete() is False
+
+    def test_truncated_reflection_raises_and_counts(self):
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        with dspy.context(lm=_reflection_lm("length", "Cut off mid")):
+            with pytest.raises(LMOutputTruncated) as excinfo:
+                _call_skill_proposer(proposer)
+        assert excinfo.value.role == "reflection"
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 1, "unverified": 0}
+        assert COST_LEDGER.summary()["by_model"]["gpt-4.1"]["calls"] == 1
+
+    def test_content_filter_reflection_raises_unverified(self):
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        with dspy.context(lm=_reflection_lm("content_filter", "Filtered")):
+            with pytest.raises(LMOutputUnverified) as excinfo:
+                _call_skill_proposer(proposer)
+        assert excinfo.value.role == "reflection"
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 0, "unverified": 1}
+        assert COST_LEDGER.summary()["by_model"]["gpt-4.1"]["calls"] == 1
+
+    def test_complete_reflection_unchanged(self):
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        with dspy.context(lm=_reflection_lm("stop", "Do the revised thing.")):
+            result = _call_skill_proposer(proposer)
+        assert result == {"predict": "Do the revised thing."}
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 0, "unverified": 0}
+        assert COST_LEDGER.summary()["by_model"]["gpt-4.1"]["calls"] == 1
+
+    @pytest.mark.parametrize(
+        ("finish_reason", "exc_type", "counts"),
+        [
+            ("length", LMOutputTruncated, {"attempted": 1, "truncated": 1, "unverified": 0}),
+            ("content_filter", LMOutputUnverified, {"attempted": 1, "truncated": 0, "unverified": 1}),
+        ],
+    )
+    def test_unparseable_incomplete_reflection_counts(self, finish_reason, exc_type, counts):
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        with dspy.context(lm=_cut_reflection_lm(finish_reason)):
+            with pytest.raises(exc_type) as excinfo:
+                _call_skill_proposer(proposer)
+        assert isinstance(excinfo.value.__cause__, AdapterParseError)
+        assert proposer.reflection_counts() == counts
+        assert proposer.all_proposals_incomplete() is True
+
+    def test_adapter_fallback_recovers_from_a_cut_first_reply(self, monkeypatch):
+        bodies = [
+            _body("gpt-4.1-2025-04-14", "length", CUT_REPLY),
+            _body("gpt-4.1-2025-04-14", "stop", '{"improved_instruction": "Do the revised thing."}'),
+        ]
+
+        def scripted(**kw):
+            return _mock_only(**{**kw, "mock_response": bodies.pop(0)})
+
+        monkeypatch.setattr(litellm, "completion", scripted)
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        with dspy.context(lm=_cut_reflection_lm()):
+            result = _call_skill_proposer(proposer)
+        assert result == {"predict": "Do the revised thing."}
+        assert bodies == []
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 0, "unverified": 0}
+
+    def test_truncation_raises_with_cost_recording_off(self, monkeypatch):
+        """Library use leaves the ledger off, but a cut-off proposal is
+        still refused and counted."""
+        monkeypatch.setattr(ltc, "_COST_RECORDING", False)
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        with dspy.context(lm=_reflection_lm("length", "Cut off mid")):
+            with pytest.raises(LMOutputTruncated):
+                _call_skill_proposer(proposer)
+        assert proposer.reflection_counts() == {"attempted": 1, "truncated": 1, "unverified": 0}
+        assert COST_LEDGER.integrity_summary()["by_role"] == {}
+
+
+class TestAllProposalsIncomplete:
+    @pytest.mark.parametrize(
+        "attempted, truncated, unverified, expected",
+        [
+            (0, 0, 0, False),
+            (2, 2, 0, True),
+            (2, 1, 1, True),
+            (2, 1, 0, False),
+            (3, 0, 2, False),
+        ],
+    )
+    def test_requires_every_attempt_incomplete(self, attempted, truncated, unverified, expected):
+        proposer = BudgetAwareProposer(baseline_chars=100)
+        proposer.proposals_attempted = attempted
+        proposer.proposals_truncated = truncated
+        proposer.proposals_unverified = unverified
+        assert proposer.all_proposals_incomplete() is expected

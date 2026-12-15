@@ -13,11 +13,13 @@ import contextlib
 import dataclasses
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from evolution.core.lm_timing_callback import CostCeilingExceeded
+from evolution.skills.budget_aware_proposer import BudgetAwareProposer
 from tests.skills.test_evolve_skill_cl_aware_gate import (
     _BASELINE_BODY,
     _SKILL_FRONTMATTER,
@@ -101,7 +103,147 @@ class TestUnchangedCandidateRejected:
         payload = _latest_gate_decision(tmp_path)
         assert payload["reason"] != "unchanged_candidate"
         assert payload["decision"] == "deploy"
+        assert payload["reflection_proposals"] == {
+            "attempted": 0, "truncated": 0, "unverified": 0,
+        }
         holdout_eval.assert_called()
+
+
+def _preset_proposer(attempted: int, truncated: int, unverified: int) -> type:
+    class _Preset(BudgetAwareProposer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.proposals_attempted = attempted
+            self.proposals_truncated = truncated
+            self.proposals_unverified = unverified
+
+    return _Preset
+
+
+class TestReflectionCountsOnTheGatePaths:
+    """A candidate that reaches the gate records the proposer's counts on the
+    payload the gate writes, deploy or reject."""
+
+    def _run(self, skills_root: Path, holdout_mean: float) -> None:
+        with _patch_stack(
+            sat_report=_healthy_report(),
+            fake_cache=MagicMock(),
+            evolved_body="Do  X.",
+        ), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(holdout_mean, [holdout_mean] * 10),
+        ), patch(
+            "evolution.skills.evolve_skill.BudgetAwareProposer",
+            new=_preset_proposer(5, 2, 1),
+        ):
+            _run_evolve(skill_dir=skills_root)
+
+    @pytest.mark.parametrize(
+        ("holdout_mean", "decision", "reason"),
+        [(0.5, "deploy", None), (0.0, "reject", "growth_quality_gate")],
+    )
+    def test_counts_recorded(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, holdout_mean: float, decision: str,
+        reason: str | None,
+    ):
+        monkeypatch.chdir(tmp_path)
+        self._run(skill_dir, holdout_mean)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision"] == decision
+        if reason is not None:
+            assert payload["reason"] == reason
+        assert payload["reflection_proposals"] == {"attempted": 5, "truncated": 2, "unverified": 1}
+
+
+class TestReflectionIncomplete:
+    def _run(self, skills_root: Path, counts: tuple[int, int, int], **extra) -> None:
+        with _patch_stack(
+            sat_report=_healthy_report(),
+            fake_cache=MagicMock(),
+            evolved_body=_BASELINE_BODY,
+        ), patch(
+            "evolution.skills.evolve_skill.BudgetAwareProposer",
+            new=_preset_proposer(*counts),
+        ):
+            _run_evolve(skill_dir=skills_root, extra_kwargs=extra or None)
+
+    def test_all_incomplete_reports_reflection_incomplete(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    ):
+        monkeypatch.chdir(tmp_path)
+        self._run(skill_dir, (2, 2, 0), apply_in_place=True)
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision"] == "reject"
+        assert payload["reason"] == "reflection_incomplete"
+        assert payload["reflection_proposals"] == {"attempted": 2, "truncated": 2, "unverified": 0}
+        captured = capsys.readouterr()
+        assert (
+            "--apply skipped: gate rejected (decision: reject, reason: reflection_incomplete)"
+            in captured.err
+        )
+        out = " ".join(captured.out.split())
+        assert "every reflection proposal was truncated or unverified" in out
+        assert "lm_integrity.by_role.reflection" in out
+        assert "nothing to deploy" in out
+        assert "--reflection-model" in out
+
+    def test_fallback_optimizer_result_is_not_reflection_incomplete(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Every GEPA proposal was incomplete, then GEPA failed and MIPROv2
+        returned the seed: the result describes MIPROv2, not the reflection."""
+
+        class _FailingGEPA:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, baseline_module, *, trainset, valset):
+                raise RuntimeError("GEPA failed after its proposals")
+
+        class _SeedMIPRO:
+            def __init__(self, **kwargs):
+                pass
+
+            def compile(self, baseline_module, *, trainset, valset=None):
+                return SimpleNamespace(skill_text=_BASELINE_BODY)
+
+        monkeypatch.chdir(tmp_path)
+        with _patch_stack(
+            sat_report=_healthy_report(),
+            fake_cache=MagicMock(),
+            evolved_body=_BASELINE_BODY,
+        ), patch(
+            "evolution.skills.evolve_skill.BudgetAwareProposer",
+            new=_preset_proposer(2, 2, 0),
+        ), patch(
+            "evolution.skills.evolve_skill.dspy.GEPA", new=_FailingGEPA,
+        ), patch(
+            "evolution.skills.evolve_skill.dspy.MIPROv2", new=_SeedMIPRO,
+        ):
+            _run_evolve(skill_dir=skill_dir)
+
+        skill_out = tmp_path / "output" / "demo-skill"
+        assert (skill_out / "gepa_failure.log").exists()
+        (run_dir,) = [p for p in skill_out.iterdir() if p.is_dir()]
+        payload = json.loads((run_dir / "gate_decision.json").read_text())
+        assert (payload["decision"], payload["reason"]) == ("reject", "unchanged_candidate")
+        assert payload["reflection_proposals"] == {"attempted": 2, "truncated": 2, "unverified": 0}
+
+    def test_partial_incomplete_stays_unchanged_candidate(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        self._run(skill_dir, (2, 1, 0))
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["reason"] == "unchanged_candidate"
+        assert payload["reflection_proposals"] == {"attempted": 2, "truncated": 1, "unverified": 0}
 
 
 _FLOOR_TEXT = "Test."

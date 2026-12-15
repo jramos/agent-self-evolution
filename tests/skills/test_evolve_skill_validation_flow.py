@@ -189,6 +189,7 @@ class TestGrowthGateDecisionSchema:
                     {"idx": 12, "val_score": 0.95, "body_chars": 412},
                 ],
             },
+            "reflection_proposals": {"attempted": 9, "truncated": 1, "unverified": 0},
             "dataset": {
                 "size_total": 150,
                 "size_train": 54,
@@ -234,6 +235,7 @@ class TestGrowthGateDecisionSchema:
             "baseline_chars", "evolved_chars",
             "growth_free_threshold", "growth_quality_slope",
             "bootstrap", "knee_point", "dataset", "holdout_looks", "lm_integrity",
+            "reflection_proposals",
         ):
             assert required in loaded, f"missing {required}"
         assert loaded["schema_version"] == "5"

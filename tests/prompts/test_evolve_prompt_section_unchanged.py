@@ -25,6 +25,7 @@ from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
 from evolution.prompts.evolve_prompt_section import evolve_prompt_section
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.prompts.prompt_module import _render_instructions
+from evolution.prompts.prompt_proposer import PromptSectionProposer
 from tests.prompts.test_evolve_prompt_section import _fake_repo, _suite
 
 _SECTION = "MEMORY_GUIDANCE"
@@ -308,6 +309,47 @@ class TestUnchangedPromptSectionWithoutFloor:
         assert builder.read_bytes() == before
 
 
+def _preset_proposer(attempted: int, truncated: int, unverified: int) -> type:
+    class _Preset(PromptSectionProposer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.proposals_attempted = attempted
+            self.proposals_truncated = truncated
+            self.proposals_unverified = unverified
+
+    return _Preset
+
+
+class TestReflectionIncomplete:
+    def test_all_incomplete_reports_reflection_incomplete(self, tmp_path, capsys):
+        with patch(f"{_MOD}.PromptSectionProposer", new=_preset_proposer(2, 2, 0)):
+            result, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [], apply=True)
+
+        assert result == {"decision": "reject", "reason": "reflection_incomplete"}
+        assert gate["decision"] == "reject"
+        assert gate["reason"] == "reflection_incomplete"
+        assert gate["reflection_proposals"] == {"attempted": 2, "truncated": 2, "unverified": 0}
+        assert _FakeValidator.calls == []
+        captured = capsys.readouterr()
+        assert (
+            "--apply skipped: gate rejected (decision: reject, reason: reflection_incomplete)"
+            in captured.err
+        )
+        out = " ".join(captured.out.split())
+        assert "every reflection proposal was truncated or unverified" in out
+        assert "lm_integrity.by_role.reflection" in out
+        assert "nothing to deploy" in out
+        assert "--reflection-model" in out
+
+    def test_partial_incomplete_stays_unchanged_candidate(self, tmp_path):
+        with patch(f"{_MOD}.PromptSectionProposer", new=_preset_proposer(2, 1, 0)):
+            result, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [])
+
+        assert result == {"decision": "reject", "reason": "unchanged_candidate"}
+        assert gate["reason"] == "unchanged_candidate"
+        assert gate["reflection_proposals"] == {"attempted": 2, "truncated": 1, "unverified": 0}
+
+
 class TestUnchangedPromptSectionWithFloor:
     def test_floor_still_deploys_when_section_is_unchanged(self, tmp_path, capsys):
         result, gate, builder, _ = _run_hermes(
@@ -353,6 +395,18 @@ class TestChangedPromptSection:
         assert _FakeValidator.calls == [changed]
         assert gate["decision"] == "deploy"
         assert result["decision"] == "deploy"
+        assert gate["reflection_proposals"] == {"attempted": 0, "truncated": 0, "unverified": 0}
+
+    @pytest.mark.parametrize(
+        ("report", "decision"),
+        [(_report("pass", wins=1), "deploy"), (_report("regression", losses=1), "reject")],
+    )
+    def test_gate_payload_records_reflection_counts(self, tmp_path, report, decision):
+        changed = "Save durable facts about the user, always."
+        with patch(f"{_MOD}.PromptSectionProposer", new=_preset_proposer(4, 1, 1)):
+            _, gate, _, _ = _run_hermes(tmp_path, changed, [report])
+        assert gate["decision"] == decision
+        assert gate["reflection_proposals"] == {"attempted": 4, "truncated": 1, "unverified": 1}
 
     def test_no_routing_block_for_non_routing_suite(self, tmp_path):
         changed = "Save durable facts about the user, always."
