@@ -53,8 +53,8 @@ agent-self-evolution/
 │   ├── tools/           # mirrors evolution/tools/
 │   └── validation/      # mirrors evolution/validation/
 ├── datasets/
-│   ├── skills/<name>/   # train.jsonl, val.jsonl, holdout.jsonl
-│   └── tools/           # tool eval data is generated per-run, not cached here
+│   ├── skills/<name>/   # train.jsonl, val.jsonl, holdout.jsonl (+ mined_split.json from sessiondb)
+│   └── tools/<name>/    # sessiondb only: train/val/holdout.jsonl + mined_split.json (synthetic tool data isn't saved)
 ├── output/<artifact>/<ts>/  # per-run artifacts (git-ignored)
 ├── reports/             # validation PDFs + reports/<phase>_prose.yaml
 ├── examples/            # copy-paste config artifacts (e.g. hermes_tools_evolution_metadata.json sidecar)
@@ -109,6 +109,7 @@ The `evolution/<tier>/` directories form **a clean layering**: `evolution/core/`
 | Holdout digest + look ledger (`output/holdout_looks.jsonl`) | `evolution/core/holdout_looks.py` |
 | Preset table + gate-decision persistence (shared by skill/tool) | `evolution/core/quality_gate.py` |
 | Abstained-rep counting shared by every closed-loop gate | `evolution/core/abstention.py` |
+| Mined-split record (`mined_split.json`) + drift stop | `evolution/core/split_snapshot.py` |
 | Paired-bootstrap CI | `evolution/core/stats.py` |
 | LM observability (timing, heartbeats, retries) + cost ledger + cost-ceiling kill switch | `evolution/core/lm_timing_callback.py` |
 | Closed-loop CLI (real-agent validation) | `evolution/validation/closed_loop.py` |
@@ -237,7 +238,7 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 | File | When | Purpose |
 |---|---|---|
 | `run.log` | always | Every LM call (start, end, heartbeats), every retry |
-| `gate_decision.json` | always | Structured deploy decision (schema_version `"5"`) |
+| `gate_decision.json` | every run that gets past dataset construction | Structured deploy decision (schema_version `"5"`). A dataset-stage exit (no usable examples, an undersized holdout or empty val, a mined split-drift stop) exits 1 before it is written |
 | `evolved_skill.md` | deploy only | New SKILL.md ready to ship |
 | `baseline_skill.md` | deploy only | Original (for diffing) |
 | `metrics.json` | deploy only | Top-level run summary |
@@ -247,7 +248,7 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 
 `output/<skill>/gepa_failure.log` is written *only* when GEPA exceptions trigger MIPROv2 fallback. Path is per-skill, not per-timestamp.
 
-`datasets/skills/<skill>/{train,val,holdout}.jsonl` are reused across runs — delete to force regeneration.
+`datasets/skills/<skill>/{train,val,holdout}.jsonl` are overwritten on every `sessiondb` and `synthetic` run; only `--dataset-path` and golden directories are reloaded. A sessiondb build also writes `mined_split.json` beside them (digests of each mined prompt and its side).
 
 ## Things that look weird but aren't
 
@@ -262,8 +263,9 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 - **LM cost is recorded by the `BaseLM` guard from the response, not by litellm's background callback,** which only covers direct litellm calls. Overlapping runs in one process are unsupported.
 - **`logging.basicConfig` at module import** — `evolve_skill.py:30-34` configures the root logger when imported. Side effect, intentional for the CLI; surprising if you `from evolution.skills.evolve_skill import evolve` in a notebook.
 - **`val_ratio + holdout_ratio + train_ratio = 1.40`** — looks like a bug; isn't. `split_examples()` normalizes the three ratios so they sum to 1; the synthetic, sessiondb, and golden paths all go through the same helper.
-- **`split_examples` assigns whole groups, not rows** — rows sharing an `EvalExample.split_group` (the session miners key it by conversation) always land in one split, so sessiondb sizes only approximate the ratios. Ungrouped rows are their own groups and split exactly as a plain row shuffle; an oracle test in `tests/core/test_dataset_builder.py` pins that equivalence, so don't "simplify" the group walk without it.
-- **Mined examples are deduplicated by prompt before the split** — `split_group` is per session, so the miners keep one copy per `prompt_dedup_key` (stored 2000-char prefix, whitespace collapsed, casefolded); otherwise a prompt typed in two sessions straddles train and holdout. The tool miner reads every session before applying its candidate cap, and drops a prompt mined with two different manifest tools. `dataset.cross_split_duplicate_prompts` in `gate_decision.json` audits any dataset, including ones loaded from disk.
+- **`split_examples` hashes groups, it doesn't cut them** — a row with an `EvalExample.split_group` (the session miners key it by conversation) goes where `split_for_group(key, seed, ratios)` sends it, so a conversation never straddles the split and keeps its side however the rest of the pool changes. Sizes only approximate the ratios, and val can come out empty. Ungrouped rows keep the original seeded row shuffle and cut (train and val get at least one row even at a zero ratio); an oracle test in `tests/core/test_dataset_builder.py` pins that. Changing the seed, the ratios or a group key moves conversations.
+- **Mined examples are deduplicated by prompt before the split** — `split_group` is per session, so the miners keep one copy per `prompt_dedup_key` (stored 2000-char prefix, whitespace collapsed, casefolded); otherwise a prompt typed in two sessions straddles train and holdout. The tool miner reads every session before applying its candidate cap, and drops a prompt mined with two different manifest tools. `dataset.cross_split_duplicate_prompts` in `gate_decision.json` audits any dataset, including ones loaded from disk. A prompt whose copies hash to different splits is dropped entirely (`drop_cross_split_prompts`; the tool miner counts it as `cross_split` in `sessiondb_drops`, the skill miner prints and logs the count), since the surviving copy would otherwise carry it across. A message with no session id is keyed by its `prompt_dedup_key`, not its raw text.
+- **A mined rebuild stops on holdout-boundary drift** — every sessiondb build records each prompt's side in `mined_split.json` (`evolution/core/split_snapshot.py`; digests only). A later build that would move a recorded prompt across the holdout boundary, whose record is unreadable or for another version/miner/assignment, or that first adopts an existing unrecorded mined dataset, exits 1 before saving anything unless `--accept-split-drift` is passed; an accepted drift lands in `dataset.rebuild_drift` in `gate_decision.json`. Builds into one directory take turns on an exclusive `flock` of that directory. Removing the file does not bypass this while the saved split files are still a mined split (every row carries `split_group`); split files with an ungrouped row read as not mined, and the next build starts a new record.
 - **Holdout scoring drives `ParallelExecutor`, not `dspy.Evaluate`** — `evolution/core/holdout_eval.py::score_holdout` needs to know which row failed, which `Evaluate` hides by folding a raised row into 0.0. A row that raised (or returned a non-finite metric value) is *unscored*, not 0.0: skill and tool runs abort without a verdict with `reason: "holdout_incomplete"` (exit 0; `gate_decision.json`, plus `evolved_FAILED.*` when a candidate exists), and band re-evaluation records `holdout_failure` on that candidate's entry. The prompt-section pre-flight passes `on_unscored="score_zero"` and keeps scoring such rows 0.0.
 - **Gate thresholds compare exactly, or by a stated tie policy.** Judge-score means count as meeting a threshold within `SCORE_TIE_TOLERANCE` (1e-12, `evolution/core/stats.py`): exact for ties up to 4,000 rows, and for real differences while n·10^(d+1) ≤ 10^11. Closed-loop rates, A/A tolerances and the noise floor are `Fraction`s, and sidecar flips are recovered with `limit_denominator(2*runs)`; never `json.dumps` or `:.2f` a `Fraction` (3.10/3.11 raise), persist `float(x)`. A noise sidecar is used only when its `suite_sha256`, `reps` and `agent_model` (after the LiteLLM prefix strip) match the gate and `runs` is a positive integer with flips recoverable from it; otherwise the legacy zero-tolerance gate runs and the reason is recorded. Tolerances and floors cover the gated task ids only.
 - **A dspy-cache re-run measures zero noise.** Identical prompts are cache hits; a selector A/A needs `lm.copy(rollout_id=...)`.

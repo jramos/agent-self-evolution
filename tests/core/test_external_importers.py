@@ -26,6 +26,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 from click.testing import CliRunner
+from rich.console import Console
 
 from evolution.core.external_importers import (
     SECRET_PATTERNS,
@@ -54,9 +55,13 @@ from evolution.core.constraints import ConstraintValidator
 from evolution.core.dataset_builder import (
     EvalExample,
     mined_split_group,
+    mined_split_ratios,
+    prompt_dedup_key,
     split_examples,
+    split_for_group,
     split_group_counts,
 )
+from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.core.stats import paired_bootstrap
 from tests.hermes_state_db import (
     BUSY_HINT,
@@ -1301,6 +1306,124 @@ class TestBuildDataset:
         assert len(dataset.all_examples) == 0
 
 
+def _drift_build(output: Path, *, seed: int = 42, accept: bool = False, n: int = 20, messages=None):
+    if messages is None:
+        messages = [{"task_input": f"p{i}", "source": "claude-code"} for i in range(n)]
+    examples = [
+        EvalExample(
+            task_input=f"p{i}", expected_behavior="e", source="claude-code",
+            split_group=f"claude-code:session:p{i}",
+        )
+        for i in range(n)
+    ]
+    with patch.object(ClaudeCodeImporter, "extract_messages", return_value=messages), \
+         patch.object(RelevanceFilter, "filter_and_score", return_value=examples):
+        return build_dataset_from_external(
+            skill_name="categorize",
+            skill_text="Sort text into topics.",
+            sources=["claude-code"],
+            output_path=output,
+            model="test-model",
+            max_examples=n,
+            seed=seed,
+            accept_split_drift=accept,
+        )
+
+
+def _split_bytes(output: Path) -> dict[str, bytes]:
+    return {
+        name: (output / name).read_bytes()
+        for name in ("train.jsonl", "val.jsonl", "holdout.jsonl", SNAPSHOT_NAME)
+    }
+
+
+class TestBuildDatasetSplitDrift:
+    def test_build_writes_snapshot(self, tmp_path):
+        dataset = _drift_build(tmp_path / "out")
+
+        snap = json.loads((tmp_path / "out" / SNAPSHOT_NAME).read_text())
+        assert snap["miner"] == "skill"
+        assert snap["sources"] == ["claude-code"]
+        assert snap["seed"] == 42
+        assert len(snap["prompts"]) == 20
+        assert dataset.rebuild_drift["previous"] == "none"
+
+    def test_resplit_raises_and_leaves_split_unchanged(self, tmp_path):
+        output = tmp_path / "out"
+        _drift_build(output, seed=42)
+        before = _split_bytes(output)
+
+        with pytest.raises(SplitDriftError) as exc:
+            _drift_build(output, seed=7)
+
+        assert exc.value.drift["seed_changed"] is True
+        assert _split_bytes(output) == before
+
+    def test_accepting_the_resplit_saves_it(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(external_importers, "console", Console(width=1000))
+        output = tmp_path / "out"
+        _drift_build(output, seed=42)
+
+        dataset = _drift_build(output, seed=7, accept=True)
+
+        assert dataset.rebuild_drift["accepted"] is True
+        assert json.loads((output / SNAPSHOT_NAME).read_text())["seed"] == 7
+        assert (
+            "Accepted split drift: 11 recorded prompt(s) crossed the holdout boundary "
+            "(holdout→train 6, holdout→val 3, train/val→holdout 2)"
+        ) in capsys.readouterr().out
+
+    def test_empty_build_writes_no_snapshot(self, tmp_path):
+        fresh = tmp_path / "fresh"
+        _drift_build(fresh, messages=[])
+        assert not (fresh / SNAPSHOT_NAME).exists()
+
+        output = tmp_path / "out"
+        _drift_build(output)
+        before = _split_bytes(output)
+        dataset = _drift_build(output, seed=7, messages=[])
+
+        assert dataset.all_examples == []
+        assert _split_bytes(output) == before
+
+    def test_cli_reports_split_drift_and_exits_1(self, tmp_path):
+        drift = {
+            "previous": "snapshot", "reason": None, "accepted": False,
+            "recorded_prompts": 20, "recorded_holdout": 12, "holdout_kept": 3,
+            "holdout_to_train": 6, "holdout_to_val": 3, "train_val_to_holdout": 2,
+            "seed_changed": True, "ratios_changed": False,
+            "recorded_seed": 42, "seed": 7,
+            "recorded_ratios": [0.5, 0.4, 0.5], "ratios": [0.5, 0.4, 0.5],
+        }
+        with patch("evolution.core.external_importers._load_skill_text",
+                   return_value=("test-skill", "Test skill.")), \
+             patch("evolution.core.external_importers.build_dataset_from_external",
+                   side_effect=SplitDriftError(drift)):
+            result = CliRunner().invoke(
+                main,
+                ["--skill", "test-skill", "--source", "claude-code", "--output", str(tmp_path)],
+                env={"COLUMNS": "400"},
+            )
+
+        assert result.exit_code == 1
+        assert "Mined split drift: 11 recorded prompt(s)" in result.output
+        assert "--accept-split-drift" in result.output
+
+    @pytest.mark.parametrize("flag, expected", [(["--accept-split-drift"], True), ([], False)])
+    def test_cli_forwards_accept_split_drift(self, tmp_path, flag, expected):
+        builder = MagicMock()
+        with patch("evolution.core.external_importers._load_skill_text",
+                   return_value=("test-skill", "Test skill.")), \
+             patch("evolution.core.external_importers.build_dataset_from_external", builder):
+            result = CliRunner().invoke(
+                main,
+                ["--skill", "test-skill", "--source", "claude-code", "--output", str(tmp_path), *flag],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert builder.call_args.kwargs["accept_split_drift"] is expected
+
+
 
 
 class TestEndToEndRoundtrip:
@@ -2095,7 +2218,9 @@ class TestRelevanceFilterSplitGroup:
 
         assert len(examples) == 1
         stored = (prefix + "A")[:2000]
-        assert examples[0].split_group == "claude-code:prompt:" + hashlib.sha256(stored.encode()).hexdigest()
+        assert examples[0].split_group == (
+            "claude-code:prompt:" + hashlib.sha256(prompt_dedup_key(stored).encode()).hexdigest()
+        )
 
     def test_build_dataset_keeps_sessions_whole(self, mock_dspy, tmp_path):
         messages = [
@@ -2819,3 +2944,77 @@ class TestLineageLogging:
             ids = [sid for sid, _ in iter_hermes_sessions()]
         assert ids == ["good-new", "good-old"]
         assert importer_warnings(caplog) == [legacy_warning()]
+
+
+class TestRelevanceFilterQuarantine:
+    """A prompt mined in conversations on both sides of the split is dropped,
+    so a new copy can remove it from the holdout but never move it into train."""
+
+    @pytest.fixture(autouse=True)
+    def _skill_source_env(self, tmp_path, monkeypatch):
+        fake_repo = tmp_path / "fake_skill_repo"
+        (fake_repo / "skills").mkdir(parents=True)
+        monkeypatch.setenv("SKILL_SOURCES_HERMES_REPO", str(fake_repo))
+
+    @pytest.fixture
+    def mock_dspy(self):
+        with patch("evolution.core.external_importers.dspy") as mock:
+            mock.context.return_value.__enter__ = MagicMock(return_value=None)
+            mock.context.return_value.__exit__ = MagicMock(return_value=False)
+            yield mock
+
+    @staticmethod
+    def _filter() -> RelevanceFilter:
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = "test-model"
+        rf.seed = 42
+        rf.scorer = MagicMock(return_value=SimpleNamespace(scoring=_RELEVANT_SCORING))
+        return rf
+
+    def test_copy_switch_drops_the_prompt_instead_of_moving_it(self, mock_dspy):
+        text = "categorize the quarterly notes"
+        run1 = [{"task_input": text, "source": "claude-code", "session_id": "cc2"}]
+        run2 = run1 + [{"task_input": text, "source": "hermes", "session_id": "h6", "assistant_response": "done"}]
+        SKILL = "Sort text into topics. Categorize content."
+        ex1 = self._filter().filter_and_score(run1, "categorize", SKILL, max_examples=10)
+        assert [split_for_group(e.split_group, seed=42, **mined_split_ratios()) for e in ex1] == ["holdout"]
+        rf = self._filter()
+        assert rf.filter_and_score(run2, "categorize", SKILL, max_examples=10) == []
+        rf.scorer.assert_not_called()
+
+    def test_builder_quarantines_under_the_run_seed(self, mock_dspy, tmp_path):
+        shared = "categorize the quarterly notes"
+        messages = [
+            {"task_input": shared, "source": "claude-code", "session_id": "cc0"},
+            {"task_input": shared, "source": "claude-code", "session_id": "cc2"},
+            *({"task_input": f"categorize batch {i} into topics", "source": "claude-code",
+               "session_id": f"other{i}"} for i in range(10)),
+        ]
+        ratios = mined_split_ratios()
+        sides = {seed: {split_for_group(f"claude-code:session:{s}", seed=seed, **ratios) for s in ("cc0", "cc2")}
+                 for seed in (7, 42)}
+        assert len(sides[7]) == 2 and len(sides[42]) == 1
+        seeds: list[int] = []
+
+        def _init(self, model, seed=42):
+            seeds.append(seed)
+            self.model = model
+            self.seed = seed
+            self.scorer = MagicMock(return_value=SimpleNamespace(scoring=_RELEVANT_SCORING))
+
+        def build(seed: int):
+            with patch.object(ClaudeCodeImporter, "extract_messages", return_value=messages), \
+                 patch.object(RelevanceFilter, "__init__", _init):
+                return build_dataset_from_external(
+                    skill_name="categorize",
+                    skill_text="Sort text into topics. Categorize content.",
+                    sources=["claude-code"],
+                    output_path=tmp_path / f"seed{seed}",
+                    model="test-model",
+                    max_examples=100,
+                    seed=seed,
+                )
+
+        assert shared not in {ex.task_input for ex in build(7).all_examples}
+        assert shared in {ex.task_input for ex in build(42).all_examples}
+        assert seeds == [7, 42]

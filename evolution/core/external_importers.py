@@ -29,6 +29,7 @@ from functools import lru_cache
 import random
 import sqlite3
 import stat
+import sys
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Literal, Optional
@@ -39,18 +40,21 @@ from rich.console import Console
 from rich.markup import escape
 from rich.progress import Progress
 
-from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import (
     VALID_DIFFICULTIES,
     EvalDataset,
     EvalExample,
     _iter_top_level,
-    mined_split_group,
+    drop_cross_split_prompts,
+    mined_group_of,
+    mined_split_of,
+    mined_split_ratios,
     prompt_dedup_key,
     split_examples,
 )
 from evolution.core.hermes_home import HermesHomeError, get_hermes_home
 from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.split_snapshot import SplitDriftError, accepted_drift_notice, save_mined_split
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -833,6 +837,10 @@ class RelevanceFilter:
         skill_desc = skill_text[:800]
 
         messages = [m for m in messages if m.get("task_input") and m.get("source")]
+        messages, n_cross = drop_cross_split_prompts(messages, mined_split_of(self.seed))
+        if n_cross:
+            logger.info("sessiondb: dropped %d prompt(s) mined on both sides of the split", n_cross)
+            console.print(f"  Dropped {n_cross} prompt(s) mined in conversations on both sides of the split")
         messages, n_duplicates = dedupe_mined_messages(messages)
         if n_duplicates:
             logger.info("sessiondb: dropped %d repeated prompt(s) before scoring", n_duplicates)
@@ -909,11 +917,7 @@ class RelevanceFilter:
                         if validated:
                             examples.append(EvalExample(
                                 source=msg["source"],
-                                split_group=mined_split_group(
-                                    msg["source"],
-                                    msg.get("lineage_id") or msg.get("session_id"),
-                                    validated["task_input"],
-                                ),
+                                split_group=mined_group_of(msg),
                                 **validated,
                             ))
 
@@ -981,6 +985,7 @@ def build_dataset_from_external(
     model: str,
     max_examples: int = 50,
     seed: int = 42,
+    accept_split_drift: bool = False,
 ) -> EvalDataset:
     """Extract messages from external tools, filter for relevance, and save.
 
@@ -994,9 +999,15 @@ def build_dataset_from_external(
         output_path: Directory to write train/val/holdout JSONL files.
         model: LiteLLM model string for relevance scoring.
         max_examples: Maximum eval examples to generate.
+        accept_split_drift: Save even when the rebuild would move prompts
+            recorded in earlier mined splits across the holdout boundary.
 
     Returns:
         EvalDataset with train/val/holdout splits.
+
+    Raises:
+        SplitDriftError: The rebuild drifts and ``accept_split_drift`` is
+            false; nothing was saved.
     """
     all_messages = []
 
@@ -1045,18 +1056,18 @@ def build_dataset_from_external(
             f"recommended for meaningful train/val/holdout split)[/yellow]"
         )
 
-    # Source ratios from EvolutionConfig defaults so synthetic + sessiondb
-    # produce the same splits at the same N (was: hardcoded 50/25/25).
-    config = EvolutionConfig()
-    dataset = split_examples(
-        examples,
-        seed=seed,
-        train_ratio=config.train_ratio,
-        val_ratio=config.val_ratio,
-        holdout_ratio=config.holdout_ratio,
-    )
+    ratios = mined_split_ratios()
+    dataset = split_examples(examples, seed=seed, **ratios)
 
-    dataset.save(output_path)
+    save_mined_split(
+        dataset,
+        output_path,
+        miner="skill",
+        sources=sorted(sources),
+        seed=seed,
+        ratios=(ratios["train_ratio"], ratios["val_ratio"], ratios["holdout_ratio"]),
+        accept_split_drift=accept_split_drift,
+    )
     console.print(f"\n[bold]Saved to {output_path}/[/bold]")
     console.print(f"  train: {len(dataset.train)}  val: {len(dataset.val)}  holdout: {len(dataset.holdout)}")
 
@@ -1065,6 +1076,12 @@ def build_dataset_from_external(
         source_counts[ex.source] = source_counts.get(ex.source, 0) + 1
     for src, count in sorted(source_counts.items()):
         console.print(f"  {src}: {count}")
+
+    drift = dataset.rebuild_drift
+    if drift is not None and drift["accepted"]:
+        notice = accepted_drift_notice(drift)
+        logger.warning("%s", notice)
+        console.print(f"[yellow]{notice}[/yellow]")
 
     return dataset
 
@@ -1112,15 +1129,19 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
               help="LiteLLM model string for relevance scoring")
 @click.option("--max-examples", default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
-def main(source, skill, output, model, max_examples, dry_run):
+@click.option("--accept-split-drift", is_flag=True, default=False, help="Proceed when the rebuild would move prompts recorded in earlier mined splits across the holdout boundary; the new assignment is recorded.")
+def main(source, skill, output, model, max_examples, dry_run, accept_split_drift):
     """Import external session data into golden eval datasets for self-evolution."""
     console.print(f"\n[bold cyan]External Session Importer[/bold cyan] — skill: [bold]{skill}[/bold]\n")
 
     try:
-        _run_import(source, skill, output, model, max_examples, dry_run)
+        _run_import(source, skill, output, model, max_examples, dry_run, accept_split_drift)
     except HermesHomeError as exc:
         console.print(f"[red]✗ {escape(str(exc))}[/red]")
         raise SystemExit(2)
+    except SplitDriftError as exc:
+        console.print(f"[red]✗ {escape(str(exc))}[/red]")
+        sys.exit(1)
 
 
 def _run_import(
@@ -1130,8 +1151,9 @@ def _run_import(
     model: str,
     max_examples: int,
     dry_run: bool,
+    accept_split_drift: bool = False,
 ) -> None:
-    """Body of the CLI, split out so ``main`` can turn ``HermesHomeError`` into a clean exit 2."""
+    """Body of the CLI, split out so ``main`` can turn ``HermesHomeError`` and ``SplitDriftError`` into clean exits."""
     try:
         skill_name, skill_text = _load_skill_text(skill)
     except FileNotFoundError as e:
@@ -1166,6 +1188,7 @@ def _run_import(
         output_path=output,
         model=model,
         max_examples=max_examples,
+        accept_split_drift=accept_split_drift,
     )
 
 

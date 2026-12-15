@@ -48,6 +48,7 @@ from evolution.core.hermes_provider import (
 )
 from evolution.core.credentials import redact_new_credentials
 from evolution.core.external_importers import HermesSessionImporter
+from evolution.core.split_snapshot import SplitDriftError, accepted_drift_notice
 from evolution.core.constraints import (
     ConstraintResult,
     ConstraintValidator,
@@ -62,6 +63,7 @@ from evolution.core.dataset_builder import (
     cross_split_warning,
     holdout_group_index,
     holdout_group_warning,
+    mined_split_of,
     split_examples,
     split_group_counts,
 )
@@ -234,6 +236,8 @@ def _dataset_payload(
     if groups is not None:
         payload["split_groups"] = groups
         payload["holdout_group_index"] = holdout_group_index(dataset)
+    if dataset.rebuild_drift is not None:
+        payload["rebuild_drift"] = dict(dataset.rebuild_drift)
     return payload
 
 
@@ -474,6 +478,7 @@ def evolve(
     apply: bool = False,
     patch: bool = False,
     seed: int = 42,
+    accept_split_drift: bool = False,
     eval_source: str = "synthetic",
     eval_dataset_size: int = 150,
     holdout_ratio: float = 0.5,
@@ -672,6 +677,7 @@ def evolve(
                     candidates, importer_drops = HermesToolImporter.extract_candidates(
                         manifest=manifest,
                         limit=config.eval_dataset_size * 2,
+                        split_of=mined_split_of(config.seed),
                     )
                     tool_counts: dict[str, int] = {}
                     for cand in candidates:
@@ -691,14 +697,24 @@ def evolve(
                         "importer_drops": importer_drops,
                         "invoked_tool_distribution": tool_counts,
                     }
-                dataset, sessiondb_drops = build_tool_dataset_from_sessions(
-                    manifest=manifest,
-                    target_tool=tool_name,
-                    output_path=Path("datasets") / "tools" / tool_name,
-                    model=eval_model,
-                    max_examples=config.eval_dataset_size,
-                    seed=config.seed,
-                )
+                try:
+                    dataset, sessiondb_drops = build_tool_dataset_from_sessions(
+                        manifest=manifest,
+                        target_tool=tool_name,
+                        output_path=Path("datasets") / "tools" / tool_name,
+                        model=eval_model,
+                        max_examples=config.eval_dataset_size,
+                        seed=config.seed,
+                        accept_split_drift=accept_split_drift,
+                    )
+                except SplitDriftError as exc:
+                    logger.error("Mined split drift stopped the run: %s", exc)
+                    console.print(f"[red]✗ {escape(str(exc))}[/red]")
+                    sys.exit(1)
+                if dataset.rebuild_drift is not None and dataset.rebuild_drift["accepted"]:
+                    notice = accepted_drift_notice(dataset.rebuild_drift)
+                    logger.warning("%s", notice)
+                    console.print(f"[yellow]{notice}[/yellow]")
                 non_manifest = sessiondb_drops.get("non_manifest", 0)
                 if non_manifest:
                     console.print(
@@ -738,6 +754,15 @@ def evolve(
                 console.print(
                     f"[red]✗ Holdout has only {len(dataset.holdout)} examples; need ≥{config.min_holdout_size} "
                     f"to gate on improvement signal. Increase eval_dataset_size or holdout_ratio.{hint}[/red]"
+                )
+                sys.exit(1)
+
+            # GEPA.compile swaps an empty valset for the trainset, which would
+            # select candidates on the rows they were trained on.
+            if not dataset.val and split_group_counts(dataset) is not None:
+                console.print(
+                    "[red]✗ Validation split is empty: mined rows are split by conversation "
+                    "and none landed in val. Mine more sessions.[/red]"
                 )
                 sys.exit(1)
 
@@ -1977,6 +2002,7 @@ def evolve(
         "data and aren't mined."
     ),
 )
+@click.option("--accept-split-drift", is_flag=True, default=False, help="sessiondb only: proceed when this rebuild would move prompts recorded in earlier mined splits across the holdout boundary (for example after changing --seed); the new assignment is recorded.")
 @click.option(
     "--dry-run",
     is_flag=True,
@@ -2272,6 +2298,7 @@ def main(
     patch_flag: bool,
     enable_confusable_bucket: bool,
     eval_source: str,
+    accept_split_drift: bool,
     dry_run: bool,
     output_dir: Optional[Path],
     max_total_cost_usd: Optional[float],
@@ -2332,6 +2359,7 @@ def main(
             seed=seed,
             enable_confusable_bucket=enable_confusable_bucket,
             eval_source=eval_source,
+            accept_split_drift=accept_split_drift,
             dry_run=dry_run,
             output_dir=output_dir,
             max_total_cost_usd=max_total_cost_usd,

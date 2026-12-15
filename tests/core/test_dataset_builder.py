@@ -2,13 +2,16 @@
 
 import hashlib
 import json
+import math
 import os
 import random
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import pytest
 
+from evolution.core import dataset_builder
 from evolution.core.dataset_builder import (
     prompt_dedup_key,
     EvalDataset,
@@ -18,10 +21,13 @@ from evolution.core.dataset_builder import (
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
     cross_split_warning,
+    drop_cross_split_prompts,
     holdout_group_index,
     holdout_group_warning,
+    mined_group_of,
     mined_split_group,
     split_examples,
+    split_for_group,
     split_group_counts,
 )
 
@@ -409,12 +415,6 @@ def _group_slots(ds: EvalDataset) -> dict[str, set[int]]:
     return slots
 
 
-def _shuffled(keys: list[str], seed: int) -> list[str]:
-    order = list(keys)
-    random.Random(seed).shuffle(order)
-    return order
-
-
 class TestGroupedSplitEquivalence:
     """Ungrouped input — every synthetic and golden dataset — must split
     exactly as the row-level algorithm did, or holdouts silently change."""
@@ -457,32 +457,6 @@ class TestGroupedSplitEquivalence:
 
 
 class TestGroupedSplitAllocation:
-    def test_group_straddling_a_cut_goes_whole_by_rows_placed_before_it(self):
-        sizes = {"C": 4, "A": 3, "D": 2, "B": 1}
-        examples = _grouped([("C", 4), ("A", 3), ("D", 2), ("B", 1)])
-        for seed in range(10):
-            expected_slot: dict[str, int] = {}
-            expected_sizes = [0, 0, 0]
-            placed = 0
-            order = _shuffled(["C", "A", "D", "B"], seed)
-            for key in order:
-                slot = 0 if placed < 5 else 1 if placed < 8 else 2
-                expected_slot[key] = slot
-                placed += sizes[key]
-            if 1 not in expected_slot.values():
-                first_holdout = next((k for k in order if expected_slot[k] == 2), None)
-                if first_holdout is not None:
-                    expected_slot[first_holdout] = 1
-            for key, slot in expected_slot.items():
-                expected_sizes[slot] += sizes[key]
-
-            ds = split_examples(
-                examples, seed=seed, train_ratio=0.5, val_ratio=0.3, holdout_ratio=0.2,
-            )
-
-            assert _group_slots(ds) == {k: {v} for k, v in expected_slot.items()}, seed
-            assert [len(ds.train), len(ds.val), len(ds.holdout)] == expected_sizes, seed
-
     def test_dominant_group_stays_whole(self):
         examples = _grouped([("big", 40)]) + _rows(10)
         for seed in range(20):
@@ -511,26 +485,6 @@ class TestGroupedSplitAllocation:
             assert all(len(slots) == 1 for slots in _group_slots(ds).values())
             assert sorted(id(x) for x in ds.all_examples) == sorted(id(x) for x in examples)
 
-    def test_val_guard_moves_the_first_holdout_group_when_val_is_empty(self):
-        examples = _grouped([("A", 6), ("B", 1), ("C", 1)])
-        seed = next((s for s in range(201) if _shuffled(["A", "B", "C"], s)[0] == "A"), None)
-        assert seed is not None
-        order = _shuffled(["A", "B", "C"], seed)
-
-        ds = split_examples(
-            examples, seed=seed, train_ratio=0.5, val_ratio=0.4, holdout_ratio=0.5,
-        )
-
-        assert [ex.split_group for ex in ds.train] == ["A"] * 6
-        assert [ex.split_group for ex in ds.val] == [order[1]]
-        assert [ex.split_group for ex in ds.holdout] == [order[2]]
-
-    def test_val_guard_is_a_noop_without_a_holdout_group(self):
-        examples = _grouped([("A", 1), ("B", 1)])
-        ds = split_examples(examples, seed=0, train_ratio=1, val_ratio=0, holdout_ratio=0)
-        assert len(ds.train) == 2
-        assert ds.val == [] and ds.holdout == []
-
     def test_deterministic_for_grouped_input(self):
         examples = _grouped([("a", 3), ("b", 5), ("c", 2), ("d", 4), ("e", 1)])
         kwargs = dict(seed=11, train_ratio=0.5, val_ratio=0.4, holdout_ratio=0.5)
@@ -545,6 +499,78 @@ class TestGroupedSplitAllocation:
             )
             assignments.add(tuple(sorted((g, min(s)) for g, s in _group_slots(ds).items())))
         assert len(assignments) >= 2
+
+
+M = dict(train_ratio=0.5, val_ratio=0.4, holdout_ratio=0.5)
+
+
+class TestStableGroupSplit:
+    def test_pinned_assignment_vector(self):
+        for key, seed, want in [("hermes:session:abc", 42, "train"), ("claude-code:session:s1", 42, "holdout"),
+                                ("copilot:session:x", 7, "train"), ("hermes:prompt:" + "0" * 64, 42, "holdout"),
+                                ("g", 0, "holdout")]:
+            assert split_for_group(key, seed=seed, **M) == want
+
+    def test_unit_interval_excludes_one(self, monkeypatch):
+        assert dataset_builder._unit_interval(b"\xff" * 32) < 1.0
+        monkeypatch.setattr(dataset_builder, "_group_digest", lambda key, seed: b"\xff" * 32)
+        assert split_for_group("k", seed=0, train_ratio=1, val_ratio=1, holdout_ratio=0) == "val"
+
+    def test_group_split_is_independent_of_the_pool(self):
+        rng = random.Random(5)
+        for _ in range(300):
+            pool = _grouped([(f"g{rng.randrange(400)}", rng.randint(1, 5)) for _ in range(rng.randint(1, 40))])
+            whole = _group_slots(split_examples(pool, seed=42, **M))
+            for key in whole:
+                alone = [ex for ex in pool if ex.split_group == key]
+                assert _group_slots(split_examples(alone, seed=42, **M))[key] == whole[key]
+
+    def test_no_val_group_leaves_val_empty(self):
+        ds = split_examples(_grouped([(f"q{i}", 1) for i in range(6)]), seed=42, **M)
+        assert ds.val == [] and len(ds.holdout) == 2
+
+    def test_dropping_or_adding_groups_moves_nothing(self):
+        base = _grouped([(f"hermes:session:s{i}", 1) for i in range(40)])
+        a = _group_slots(split_examples(base, seed=42, train_ratio=0.5, val_ratio=0.25, holdout_ratio=0.25))
+        kept = [ex for i, ex in enumerate(base) if i % 3]
+        more = base + _grouped([(f"hermes:session:new{i}", 2) for i in range(10)])
+        for pool in (kept, more):
+            b = _group_slots(split_examples(pool, seed=42, train_ratio=0.5, val_ratio=0.25, holdout_ratio=0.25))
+            assert all(b[k] == a[k] for k in b if k in a)
+
+    def test_zero_ratio_split_gets_no_grouped_row(self):
+        keys = [f"k{i}" for i in range(20_000)]
+        for r in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0.5, 0, 0.5), (0.1, 0.2, 0)]:
+            got = {split_for_group(k, seed=42, train_ratio=r[0], val_ratio=r[1], holdout_ratio=r[2]) for k in keys}
+            assert got == {n for n, x in zip(("train", "val", "holdout"), r) if x}
+
+    def test_ungrouped_rows_keep_legacy_floors_at_zero_ratios(self):
+        ds = split_examples(_rows(5), seed=42, train_ratio=0, val_ratio=0, holdout_ratio=1)
+        assert (len(ds.train), len(ds.val), len(ds.holdout)) == (1, 1, 3)
+
+    def test_shares_track_ratios(self):
+        counts = Counter(split_for_group(f"g{i}", seed=42, **M) for i in range(20_000))
+        for name, ratio in (("train", 0.5), ("val", 0.4), ("holdout", 0.5)):
+            assert abs(counts[name] / 20_000 - ratio / 1.4) < 0.015
+
+    def test_per_split_order_is_pinned(self):
+        grouped = _grouped([("A", 2), ("B", 1), ("C", 2)])
+        loose = _rows(4)
+        pool = [grouped[0], loose[0], grouped[1], loose[1], grouped[2], loose[2], grouped[3], loose[3], grouped[4]]
+        ds = split_examples(pool, seed=42, **M)
+        legacy = _old_split_examples(loose, seed=42, **M)
+        for name in ("train", "val", "holdout"):
+            want = [ex for ex in grouped if split_for_group(ex.split_group, seed=42, **M) == name]
+            assert [id(x) for x in getattr(ds, name)] == [id(x) for x in want + getattr(legacy, name)]
+
+
+class TestSplitForGroupValidation:
+    @pytest.mark.parametrize("r", [(-0.1, 1, 1), (math.nan, 1, 1), (math.inf, 1, 1), (0, 0, 0), (1e308, 1e308, 0)])
+    def test_invalid_ratios_raise(self, r):
+        with pytest.raises(ValueError, match="split ratios must be finite"):
+            split_for_group("k", seed=0, train_ratio=r[0], val_ratio=r[1], holdout_ratio=r[2])
+        with pytest.raises(ValueError, match="split ratios must be finite"):
+            split_examples(_rows(3), seed=0, train_ratio=r[0], val_ratio=r[1], holdout_ratio=r[2])
 
 
 class TestSplitGroupPersistence:
@@ -638,6 +664,14 @@ class TestMinedSplitGroup:
     def test_blank_or_missing_session_id_falls_back_to_prompt_hash(self, session_id):
         expected = "hermes:prompt:" + hashlib.sha256(b"do it").hexdigest()
         assert mined_split_group("hermes", session_id, "do it") == expected
+
+    def test_fallback_ignores_case_and_whitespace(self):
+        keys = {mined_split_group("hermes", "", t) for t in ("Fix  A", "fix a", " FIX\tA ")}
+        assert keys == {"hermes:prompt:" + hashlib.sha256(b"fix a").hexdigest()}
+
+    def test_fallback_keys_on_the_first_2000_characters(self):
+        base = "x" * 2000
+        assert mined_split_group("hermes", None, base + "A") == mined_split_group("hermes", None, base + "B")
 
     def test_same_id_in_two_sources_is_two_groups(self):
         assert mined_split_group("copilot", "s", "x") != mined_split_group("hermes", "s", "x")
@@ -953,3 +987,40 @@ class TestGoldenRowValidation:
         assert [e.to_dict() for e in loaded.train] == [e.to_dict() for e in ds.train]
         assert [e.to_dict() for e in loaded.val] == [e.to_dict() for e in ds.val]
         assert [e.to_dict() for e in loaded.holdout] == [e.to_dict() for e in ds.holdout]
+
+
+class TestCrossSplitPrompts:
+    side = {"a": "train", "b": "holdout", "c": "train"}
+
+    @staticmethod
+    def split_of(m):
+        return TestCrossSplitPrompts.side[m["session_id"]]
+
+    def test_copies_on_two_sides_are_all_dropped(self):
+        msgs = [
+            {"task_input": "Review the PR", "session_id": "a"},
+            {"task_input": "other", "session_id": "a"},
+            {"task_input": "review  the pr", "session_id": "b"},
+        ]
+        kept, n = drop_cross_split_prompts(msgs, self.split_of)
+        assert [m["task_input"] for m in kept] == ["other"] and n == 2
+
+    def test_copies_on_one_side_are_kept_for_dedup(self):
+        msgs = [
+            {"task_input": "Review the PR", "session_id": "a"},
+            {"task_input": "review the pr", "session_id": "c"},
+        ]
+        assert drop_cross_split_prompts(msgs, self.split_of) == (msgs, 0)
+
+    def test_copies_equal_in_their_first_2000_characters_are_one_prompt(self):
+        prefix = "review " + "x" * 2000
+        msgs = [
+            {"task_input": prefix + " in the train session", "session_id": "a"},
+            {"task_input": prefix + " in the holdout session", "session_id": "b"},
+        ]
+        kept, n = drop_cross_split_prompts(msgs, self.split_of)
+        assert kept == [] and n == 2
+
+    def test_mined_group_of_matches_the_built_example(self):
+        msg = {"task_input": "categorize " + "x" * 2100, "source": "claude-code", "session_id": ""}
+        assert mined_group_of(msg) == mined_split_group("claude-code", "", msg["task_input"][:2000])

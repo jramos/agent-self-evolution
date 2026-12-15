@@ -36,6 +36,7 @@ from evolution.skills.evolve_skill import (
 )
 from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDatasetBuilder
 from evolution.core.holdout_eval import HoldoutIncomplete
+from evolution.core.split_snapshot import RecordedSplit, SplitDriftError, split_drift
 from evolution.core.deletion_report import build_deletion_report
 from evolution.core.quality_gate import write_cl_baseline_incomplete_abort
 from evolution.core.regression_guard import evaluate_regression_guard
@@ -450,6 +451,16 @@ class TestDatasetPayloadHelper:
         return EvalExample(
             task_input="t", expected_behavior="b", source=source,
         )
+
+    def test_rebuild_drift_recorded_unchanged_when_present(self):
+        ds = EvalDataset(train=[self._ex("hermes")])
+        drift = split_drift(RecordedSplit("none"), ds, seed=42, ratios=(0.5, 0.4, 0.5))
+        ds.rebuild_drift = dict(drift)
+        assert _dataset_payload(ds)["rebuild_drift"] == drift
+        json.dumps(_dataset_payload(ds))
+
+    def test_rebuild_drift_absent_when_none(self):
+        assert "rebuild_drift" not in _dataset_payload(EvalDataset(train=[self._ex("hermes")]))
 
     def test_records_split_sizes(self):
         # Use realistic counts that match the current N=150 default split
@@ -1353,7 +1364,7 @@ class TestGroupedDatasetConsoleWiring:
         code, out = self._run(skill_dir, ds, monkeypatch)
         assert code == 1
         assert "Holdout has only 4 examples" in out
-        assert "split by session" not in out
+        assert "split by conversation" not in out
 
     def test_empty_val_from_grouping_exits_before_optimization(self, skill_dir, monkeypatch):
         ds = EvalDataset(
@@ -1363,7 +1374,7 @@ class TestGroupedDatasetConsoleWiring:
         )
         code, out = self._run(skill_dir, ds, monkeypatch)
         assert code == 1
-        assert "Validation split is empty" in out
+        assert "Validation split is empty: mined rows are split by conversation and none landed in val." in out
         assert "exceeds trainset size" not in out
 
     def test_holdout_exit_names_sessions_when_grouped(self, skill_dir, monkeypatch):
@@ -1375,7 +1386,7 @@ class TestGroupedDatasetConsoleWiring:
         code, out = self._run(skill_dir, ds, monkeypatch)
         assert code == 1
         assert "Holdout has only 4 examples" in out
-        assert "Mined rows are split by session, so a few long sessions can leave the holdout short." in out
+        assert "Mined rows are split by conversation, so the holdout's size varies with which conversations were mined." in out
 
 
 class TestScoreTieDeploys:
@@ -1424,3 +1435,58 @@ class TestScoreTieDeploys:
         assert payload["decision_rule_used"] == "no_regression_only"
         assert payload["reason"] == "passed"
         assert "growth_quality_gate" not in payload["failed_constraints"]
+
+
+class TestSplitDriftWiring:
+    @pytest.fixture
+    def skill_dir(self, tmp_path):
+        skills_root = tmp_path / "skills"
+        skill_path = skills_root / "demo-skill"
+        skill_path.mkdir(parents=True)
+        (skill_path / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
+        )
+        return skills_root
+
+    @staticmethod
+    def _drift() -> dict:
+        ds = EvalDataset(holdout=[EvalExample(task_input="a", expected_behavior="b")])
+        return split_drift(RecordedSplit("bootstrap", prompts={}), ds, seed=42, ratios=(0.5, 0.4, 0.5))
+
+    def _run(self, skill_dir: Path, monkeypatch, builder, extra=()):
+        monkeypatch.chdir(skill_dir.parent)
+        out = skill_dir.parent / "out"
+        with patch(
+            "evolution.skills.evolve_skill.build_dataset_from_external", builder,
+        ), patch("evolution.skills.evolve_skill._preflight_lm_credentials"), patch(
+            "evolution.skills.evolve_skill.dspy.GEPA",
+        ) as gepa:
+            result = CliRunner().invoke(
+                evolve_skill_cli,
+                ["--skill", "demo-skill", "--skill-source-dir", str(skill_dir),
+                 "--eval-source", "sessiondb", "--output-dir", str(out),
+                 "--iterations", "1", "--no-preflight", "--no-saturation-check", *extra],
+            )
+        gepa.assert_not_called()
+        return result, out
+
+    def test_blocking_drift_exits_before_optimization(self, skill_dir, monkeypatch, caplog):
+        builder = MagicMock(side_effect=SplitDriftError(self._drift()))
+        with caplog.at_level(logging.ERROR, logger="evolution.skills.evolve_skill"):
+            result, out = self._run(skill_dir, monkeypatch, builder)
+        assert result.exit_code == 1
+        assert "Mined split drift:" in " ".join(result.output.split())
+        assert not list(out.rglob("gate_decision.json"))
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+            f"Mined split drift stopped the run: {builder.side_effect}"
+        ]
+
+    def test_flag_reaches_the_builder(self, skill_dir, monkeypatch):
+        builder = MagicMock(side_effect=SplitDriftError(self._drift()))
+        self._run(skill_dir, monkeypatch, builder, extra=["--accept-split-drift"])
+        assert builder.call_args.kwargs["accept_split_drift"] is True
+
+    def test_flag_defaults_off(self, skill_dir, monkeypatch):
+        builder = MagicMock(side_effect=SplitDriftError(self._drift()))
+        self._run(skill_dir, monkeypatch, builder)
+        assert builder.call_args.kwargs["accept_split_drift"] is False
