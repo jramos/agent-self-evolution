@@ -7,6 +7,7 @@ drives the real validator and Hermes installer against a temp repo.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -21,9 +22,11 @@ from evolution.core.closed_loop_feedback import make_tool_manifest_writer
 from evolution.core.regression_guard import run_regression_guard
 from evolution.tools.evolve_tool import (
     _build_closed_loop_validator_tool,
+    _manifest_to_dict,
     _maybe_build_closed_loop_cache,
     main,
 )
+from evolution.tools.tool_source import ToolManifest
 from evolution.validation.agent_runner import AgentRunResult
 from evolution.validation.report import PhaseResult, TaskResult, ValidationReport, WinLoss
 from evolution.validation.task import TaskSuite
@@ -287,6 +290,14 @@ class TestHealthyBand:
         assert payload["reason"] == "cost_ceiling_exceeded"
         assert "regression_guard" not in payload
         assert payload["run_inputs"]["regression_guard"] is True
+        saved = (run_dir / "evolved_FAILED.json").read_bytes()
+        assert saved == (json.dumps(_manifest_to_dict(
+            ToolManifest.from_json_file(temp_manifest).replace_description(
+                "search_files", _EVOLVED_DESCRIPTION,
+            )
+        ), indent=2) + "\n").encode()
+        assert payload["candidate_preserved"] is True
+        assert payload["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
 
     def test_rejected_candidate_spends_nothing(self, temp_manifest, tmp_path, suite_file):
         long_evolved = (

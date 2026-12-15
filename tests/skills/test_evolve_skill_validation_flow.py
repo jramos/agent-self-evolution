@@ -39,7 +39,8 @@ from evolution.core.deploy_target import text_sha256
 from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.split_snapshot import RecordedSplit, SplitDriftError, split_drift
 from evolution.core.deletion_report import build_deletion_report
-from evolution.core.quality_gate import write_cl_baseline_incomplete_abort
+from evolution.core.lm_timing_callback import CostCeilingExceeded
+from evolution.core.quality_gate import write_cl_baseline_incomplete_abort, write_cost_ceiling_abort
 from evolution.core.regression_guard import evaluate_regression_guard
 from evolution.skills.knee_point import CandidatePick
 from tests.core.test_holdout_eval import RaiseOnRow, examples as holdout_rows
@@ -345,6 +346,38 @@ class TestGrowthGateDecisionSchema:
             "baseline_closed_loop_errored_tasks", "saturation_band",
             "band_trigger_score", "run_inputs", "cost_summary", "dataset",
         }
+
+    @staticmethod
+    def _cost_abort(tmp_path: Path, extra_fields: dict) -> dict:
+        ledger = MagicMock()
+        ledger.summary.return_value = {
+            "total_usd": 0.25, "by_model": {}, "n_cost_uncaptured": 0,
+            "n_agent_runs": 0, "n_lm_cost_uncaptured": 0,
+        }
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            path = write_cost_ceiling_abort(
+                CostCeilingExceeded(10.0, 5.0), output_dir=tmp_path, run_inputs={},
+                extra_fields=extra_fields, schema_version="5",
+            )
+        return json.loads(path.read_text())
+
+    def test_cost_ceiling_abort_payload_carries_candidate_fields(self, tmp_path: Path):
+        loaded = self._cost_abort(
+            tmp_path, {"candidate_preserved": True, "candidate_sha256": "ab" * 32},
+        )
+        assert {
+            "schema_version", "decision", "reason", "cost_ceiling_usd",
+            "cost_at_abort_usd", "cost_summary", "run_inputs",
+            "candidate_preserved", "candidate_sha256",
+        } <= set(loaded)
+        assert loaded["candidate_preserved"] is True
+        assert isinstance(loaded["candidate_sha256"], str) and len(loaded["candidate_sha256"]) == 64
+        assert (loaded["decision"], loaded["reason"]) == ("aborted", "cost_ceiling_exceeded")
+
+    def test_cost_ceiling_abort_without_a_candidate_has_no_hash(self, tmp_path: Path):
+        loaded = self._cost_abort(tmp_path, {"candidate_preserved": False})
+        assert loaded["candidate_preserved"] is False
+        assert "candidate_sha256" not in loaded
 
 
 class TestRunInputsBlock:

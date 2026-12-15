@@ -11,6 +11,7 @@ closed-loop validator are stubbed.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
+from evolution.core.lm_timing_callback import CostCeilingExceeded
 from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
 from evolution.prompts.evolve_prompt_section import evolve_prompt_section
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
@@ -54,7 +56,10 @@ class _FakeValidator:
 
     def validate(self, inputs):
         _FakeValidator.calls.append(Path(inputs.evolved_artifact).read_text())
-        return _FakeValidator.reports.pop(0)
+        r = _FakeValidator.reports.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r
 
 
 def _fake_gepa(section: str, evolved: str):
@@ -665,6 +670,87 @@ class TestRunInputsOnEveryExitPath:
         assert "routing" in gate
         self._assert_extras(gate, tmp_path, catalog)
         assert "saturation_preflight" in gate
+
+
+class TestCeilingKeepsTheSection:
+    _CHANGED = "Save durable facts about the user, always."
+
+    def test_trip_in_the_floor_probe_keeps_the_section(self, tmp_path):
+        result, gate, _, _ = _run_hermes(
+            tmp_path, self._CHANGED, [CostCeilingExceeded(1.0, 0.5)], floor_text="FLOOR",
+        )
+        out = tmp_path / "out"
+        saved = (out / "evolved_section.txt").read_bytes()
+        assert result == {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+        assert (gate["decision"], gate["reason"]) == ("aborted", "cost_ceiling_exceeded")
+        assert saved == self._CHANGED.encode()
+        assert (out / "baseline_section.txt").read_bytes() == _BASELINE.encode()
+        assert gate["candidate_preserved"] is True
+        assert gate["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
+
+    def test_stale_section_is_overwritten(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "evolved_section.txt").write_text("STALE")
+        _, gate, _, _ = _run_hermes(
+            tmp_path, self._CHANGED, [CostCeilingExceeded(1.0, 0.5)],
+            out=out, floor_text="FLOOR",
+        )
+        saved = (out / "evolved_section.txt").read_bytes()
+        assert b"STALE" not in saved
+        assert saved == self._CHANGED.encode()
+        assert gate["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
+
+    def test_trip_inside_the_search_records_no_candidate(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "evolved_section.txt").write_text("STALE")
+        _, gate = _run_claude_routing(
+            tmp_path, gepa=_raising_gepa(CostCeilingExceeded(1.0, 0.5)), out=out,
+        )
+        assert gate["reason"] == "cost_ceiling_exceeded"
+        assert gate["candidate_preserved"] is False
+        assert "candidate_sha256" not in gate
+        assert (out / "evolved_section.txt").read_bytes() == b"STALE"
+        assert not (out / "baseline_section.txt").exists()
+
+    def test_unchanged_section_trip_writes_nothing(self, tmp_path):
+        _, gate, _, _ = _run_hermes(
+            tmp_path, _BASELINE, [CostCeilingExceeded(1.0, 0.5)], floor_text="FLOOR",
+        )
+        out = tmp_path / "out"
+        assert gate["reason"] == "cost_ceiling_exceeded"
+        assert gate["candidate_preserved"] is False
+        assert "candidate_sha256" not in gate
+        assert not (out / "evolved_section.txt").exists()
+        assert not (out / "baseline_section.txt").exists()
+
+    @pytest.mark.parametrize("failing", ["baseline_section.txt", "evolved_section.txt"])
+    def test_failed_save_keeps_the_abort_and_names_the_file(
+        self, tmp_path, monkeypatch, caplog, failing,
+    ):
+        import evolution.prompts.evolve_prompt_section as mod
+
+        real_write_artifact = mod.write_artifact
+
+        def write_artifact(path: Path, text: str) -> str:
+            if path.name == failing:
+                raise OSError("disk full")
+            return real_write_artifact(path, text)
+
+        monkeypatch.setattr(mod, "write_artifact", write_artifact)
+        with caplog.at_level("WARNING", logger=mod.logger.name):
+            result, gate, _, _ = _run_hermes(
+                tmp_path, self._CHANGED, [CostCeilingExceeded(1.0, 0.5)], floor_text="FLOOR",
+            )
+        assert result == {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+        assert (gate["decision"], gate["reason"]) == ("aborted", "cost_ceiling_exceeded")
+        assert gate["candidate_preserved"] is False
+        assert "candidate_sha256" not in gate
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert any(failing in m and "disk full" in m for m in warnings)
+        other = ({"baseline_section.txt", "evolved_section.txt"} - {failing}).pop()
+        assert not any(other in m for m in warnings)
 
 
 def test_report_renderer_accepts_routing_gate_decision(tmp_path):
