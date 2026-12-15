@@ -262,3 +262,145 @@ def test_reset_mid_call_drops_record_but_scope_still_raises(monkeypatch):
     assert len(scope.facts) == 1
     with pytest.raises(LMOutputTruncated):
         scope.raise_if_incomplete()
+
+
+@pytest.fixture
+def litellm_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    calls = {"completion": 0, "acompletion": 0}
+
+    def counting(**kw):
+        calls["completion"] += 1
+        return _mock_only(**kw)
+
+    async def acounting(**kw):
+        calls["acompletion"] += 1
+        return await _amock_only(**kw)
+
+    monkeypatch.setattr(litellm, "completion", counting)
+    monkeypatch.setattr(litellm, "acompletion", acounting)
+    return calls
+
+
+def _gpt5_truncated_lm() -> dspy.LM:
+    return dspy.LM(
+        "openai/gpt-5-mini",
+        temperature=1.0,
+        max_tokens=16000,
+        api_key="sk-fake",
+        cache=False,
+        mock_response=_body("gpt-5-mini-2025-08-07", "length"),
+    )
+
+
+def _assert_one_truncated_reflection_call(scope) -> None:
+    assert COST_LEDGER.summary()["by_model"]["gpt-5-mini"]["calls"] == 1
+    assert _row("reflection", "gpt-5-mini")["truncated"] == 1
+    with pytest.raises(LMOutputTruncated):
+        scope.raise_if_incomplete()
+
+
+def test_gpt5_truncation_sync_reaches_guard(litellm_calls):
+    lm = _gpt5_truncated_lm()
+    with dspy.context(lm=lm), lm_role("reflection") as scope:
+        dspy.Predict("question -> answer")(question="q")
+    assert litellm_calls["completion"] == 1
+    _assert_one_truncated_reflection_call(scope)
+
+
+def test_gpt5_truncation_async_reaches_guard(litellm_calls):
+    lm = _gpt5_truncated_lm()
+    with lm_role("reflection") as scope:
+        _acall(lm, "x")
+    assert litellm_calls["acompletion"] == 1
+    _assert_one_truncated_reflection_call(scope)
+
+
+def test_seam_pins():
+    from dspy.clients.lm import LM
+
+    assert getattr(LM._check_truncation, "_lm_integrity_patched", False) is True
+    assert ltc._ORIGINAL_CHECK_PARAMS == ["self", "results"]
+
+
+class _NoCheck:
+    def forward(self, results):
+        self._check_truncation(results)
+
+    async def aforward(self, results):
+        self._check_truncation(results)
+
+
+class _ExtraParam(_NoCheck):
+    def _check_truncation(self, results, extra):
+        pass
+
+
+class _ForwardLacksCall:
+    def _check_truncation(self, results):
+        pass
+
+    def forward(self, results):
+        return results
+
+    async def aforward(self, results):
+        self._check_truncation(results)
+
+
+class _AforwardLacksCall:
+    def _check_truncation(self, results):
+        pass
+
+    def forward(self, results):
+        self._check_truncation(results)
+
+    async def aforward(self, results):
+        return results
+
+
+@pytest.mark.parametrize(
+    ("lm_cls", "detail"),
+    [
+        (_NoCheck, "no LM._check_truncation"),
+        (_ExtraParam, "parameters are ['self', 'results', 'extra']"),
+        (_ForwardLacksCall, "LM.forward does not call"),
+        (_AforwardLacksCall, "LM.aforward does not call"),
+    ],
+)
+def test_seam_fail_fast(lm_cls, detail):
+    with pytest.raises(RuntimeError, match="LM._check_truncation seam changed") as excinfo:
+        ltc._verify_dspy_truncation_seam(lm_cls)
+    message = str(excinfo.value)
+    assert message.startswith(f"dspy {dspy.__version__}: LM._check_truncation seam changed")
+    assert detail in message
+    assert "docs/dependencies.md" in message
+
+
+def test_seam_fail_fast_when_source_unreadable(monkeypatch):
+    from dspy.clients.lm import LM
+
+    def unreadable(obj):
+        raise OSError("could not get source code")
+
+    monkeypatch.setattr(ltc.inspect, "getsource", unreadable)
+    with pytest.raises(RuntimeError, match="LM._check_truncation seam changed") as excinfo:
+        ltc._verify_dspy_truncation_seam(LM)
+    assert "source unavailable" in str(excinfo.value)
+
+
+def test_install_idempotent():
+    from dspy.clients.base_lm import BaseLM
+    from dspy.clients.lm import LM
+
+    ltc._install_cost_ceiling_lm_guard()
+    check, call = LM._check_truncation, BaseLM.__call__
+    ltc._install_cost_ceiling_lm_guard()
+    assert LM._check_truncation is check
+    assert BaseLM.__call__ is call
+
+
+def test_install_fails_fast_when_check_missing(monkeypatch):
+    import dspy.clients.lm
+
+    monkeypatch.setattr(dspy.clients.lm, "LM", _NoCheck)
+    with pytest.raises(RuntimeError, match="LM._check_truncation seam changed"):
+        ltc._neutralise_dspy_truncation_check()

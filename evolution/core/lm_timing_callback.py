@@ -33,6 +33,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import inspect
 import ipaddress
 import logging
 import threading
@@ -1019,14 +1020,85 @@ def _guarded_call(lm: Any) -> Iterator[None]:
         COST_LEDGER._call_finished()
 
 
+_ORIGINAL_CHECK_PARAMS: list[str] | None = None
+
+
+def _verify_dspy_truncation_seam(lm_cls: type | None = None) -> None:
+    """Raise ``RuntimeError`` unless ``lm_cls._check_truncation(self, results)``
+    exists and both ``forward`` and ``aforward`` call it as
+    ``self._check_truncation(results)``. ``lm_cls`` defaults to dspy's ``LM``.
+    """
+    import dspy
+
+    if lm_cls is None:
+        from dspy.clients.lm import LM
+
+        lm_cls = LM
+    detail = _truncation_seam_problem(lm_cls)
+    if detail is not None:
+        raise RuntimeError(
+            f"dspy {dspy.__version__}: LM._check_truncation seam changed ({detail}); "
+            "see docs/dependencies.md (dspy section)"
+        )
+
+
+def _truncation_seam_problem(lm_cls: type) -> str | None:
+    """Which seam check ``lm_cls`` fails, or ``None`` when it passes."""
+    check = getattr(lm_cls, "_check_truncation", None)
+    if check is None:
+        return "no LM._check_truncation"
+    try:
+        params = list(inspect.signature(check).parameters)
+    except (TypeError, ValueError):
+        return "LM._check_truncation signature unreadable"
+    if params != ["self", "results"]:
+        return f"LM._check_truncation parameters are {params}"
+    for name in ("forward", "aforward"):
+        try:
+            source = inspect.getsource(getattr(lm_cls, name))
+        except (AttributeError, OSError, TypeError):
+            return f"LM.{name} source unavailable"
+        if "self._check_truncation(results)" not in source:
+            return f"LM.{name} does not call self._check_truncation(results)"
+    return None
+
+
+def _no_dspy_truncation_check(self: Any, results: Any) -> None:
+    return None
+
+
+_no_dspy_truncation_check._lm_integrity_patched = True  # type: ignore[attr-defined]
+
+
+def _neutralise_dspy_truncation_check() -> None:
+    """Replace dspy's ``LM._check_truncation`` with a no-op after verifying
+    its seam. Idempotent.
+    """
+    global _ORIGINAL_CHECK_PARAMS
+    from dspy.clients.lm import LM
+
+    if getattr(getattr(LM, "_check_truncation", None), "_lm_integrity_patched", False):
+        return
+    _verify_dspy_truncation_seam(LM)
+    _ORIGINAL_CHECK_PARAMS = list(inspect.signature(LM._check_truncation).parameters)
+    # dspy's check reads kwargs["max_tokens"], which it never stores for
+    # OpenAI reasoning models, so a truncated reply raised KeyError before
+    # process_with_cost saw it. The guard classifies every response instead.
+    LM._check_truncation = _no_dspy_truncation_check
+
+
 def _install_cost_ceiling_lm_guard() -> None:
     """Patch ``BaseLM.__call__`` and ``BaseLM.acall`` to raise
     ``CostCeilingExceeded`` when the ledger has flagged an abort, and
     ``BaseLM._process_lm_response`` to record each call's cost. Callbacks
     can't raise — DSPy and litellm both swallow callback exceptions — so the
-    check has to live in the call path itself. Idempotent.
+    check has to live in the call path itself. Also neutralises dspy's own
+    truncation check so every truncated response reaches the guard.
+    Idempotent.
     """
     from dspy.clients.base_lm import BaseLM
+
+    _neutralise_dspy_truncation_check()
 
     if not getattr(BaseLM.__call__, "_cost_ceiling_guarded", False):
         original_call = BaseLM.__call__
