@@ -105,6 +105,22 @@ def _unobserved_feedback(missing: list[tuple[str, str]], output: str) -> str:
     return _UNOBSERVED_FEEDBACK.format(lines=lines, output=output)
 
 
+def _freeze_feedback(violations: list[str]) -> str:
+    if any(v.startswith("harness tampering:") for v in violations):
+        return (
+            "Your fix reaches into the test harness, which is not allowed:\n- "
+            + "\n- ".join(violations)
+            + "\nFix the module's behavior; do not import pytest, exit the process, or use "
+            "sys.modules, sys.argv, builtins, exec/eval/compile or dynamic imports."
+        )
+    return (
+        "Your fix changed the module's public surface, which is not "
+        "allowed:\n- " + "\n- ".join(violations)
+        + "\nKeep all public function/class names and signatures "
+        "exactly as in the original; fix only the behavior."
+    )
+
+
 def _seed_refusal(seed: RunOutcomes, targets: tuple[str, ...]) -> str | None:
     """Why the unrepaired run cannot serve as the repair's reference, if it cannot.
 
@@ -283,7 +299,8 @@ class RepairEngine:
                 continue
 
             violations = freeze_violations(
-                original, candidate, min_retain_ratio=self.min_retain_ratio
+                original, candidate, min_retain_ratio=self.min_retain_ratio,
+                screen_harness=seed.outcomes is not None,
             )
             if violations:
                 # Don't waste a test run on a rewrite the gate would reject;
@@ -291,12 +308,7 @@ class RepairEngine:
                 rounds.append(RoundRecord(round=rnd, proposed=True,
                                           freeze_violations=violations,
                                           output_tail="(rejected before test: freeze violation)"))
-                last_feedback = (
-                    "Your fix changed the module's public surface, which is not "
-                    "allowed:\n- " + "\n- ".join(violations)
-                    + "\nKeep all public function/class names and signatures "
-                    "exactly as in the original; fix only the behavior."
-                )
+                last_feedback = _freeze_feedback(violations)
                 current = candidate
                 continue
 

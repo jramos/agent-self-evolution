@@ -399,3 +399,14 @@ def test_pass_to_pass_envflaky_excluded():
         bug_tests=("t.py::a",), oracle_failures=frozenset({"p::flaky"}), base_src=_GOOD,
         repair_result=_rep(), pass_to_pass=("p::flaky",))
     assert r.deploy is True
+
+
+def test_swebench_branch_is_not_screened():
+    dynamic = "import importlib\n\n\ndef f(x):\n    return importlib.import_module('math').floor(x) + 1\n"
+    env = _FakeEnv({("t.py::a",): set(), ("p::keep",): set()}, ["m.py"], _GOOD)
+    r = run_code_oracle_gate(env, tool_relpath="m.py", test_relpath="(swebench)",
+        bug_tests=("t.py::a",), oracle_failures=frozenset(), base_src=_GOOD,
+        repair_result=RepairResult(fixed=True, fixed_round=1, final_source=dynamic, rounds=[]),
+        pass_to_pass=("p::keep",))
+    assert r.deploy is True
+    assert r.decision["guards"]["freeze_violations"] == []

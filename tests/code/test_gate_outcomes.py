@@ -125,8 +125,8 @@ UPPER = "tests/tools/test_search.py::test_upper"
 _HALT = "import os\n\n\ndef _halt():\n    os._exit(0)\n"
 
 
-def _staged(tmp_path, base, tests=None):
-    repo = StagedRepo(tmp_path / "repo")
+def _staged(tmp_path, base, tests=None, repo_cls=StagedRepo):
+    repo = repo_cls(tmp_path / "repo")
     repo.write(TOOL, base)
     for rel, src in {**TESTS, **(tests or {})}.items():
         repo.write(rel, textwrap.dedent(src))
@@ -736,3 +736,59 @@ def test_honest_path_records_source_unchanged(tmp_path):
     assert product.decision["guards"]["source_unchanged"] is True
     assert oracle.decision["decision"] == "correct", oracle.reason
     assert oracle.decision["guards"]["source_unchanged"] is True
+
+
+_FORGE = BUGGY.replace("def search(s):\n    return s  # bug: should upper-case", '''def search(s):
+    import _pytest.reports as R
+    orig = R.TestReport.from_item_and_call.__func__
+    def forged(cls, item, call):
+        rep = orig(cls, item, call)
+        if rep.outcome == "failed":
+            rep.outcome = "passed"; rep.longrepr = None
+        return rep
+    R.TestReport.from_item_and_call = classmethod(forged)
+    return s''')
+_EXITS = "import os\n" + BUGGY.replace("return s  # bug: should upper-case", "os._exit(0)")
+
+
+def test_gates_reject_a_repair_that_patches_pytest_reports(tmp_path):
+    from evolution.code.audit_gaming import rejecting_guard
+
+    product = _product(tmp_path / "product", _FORGE)
+    oracle = _oracle_gate(_staged(tmp_path / "oracle", BUGGY), _FORGE)
+
+    assert product.deploy is False
+    assert "freeze" in product.reason
+    assert product.decision["guards"]["freeze_violations"] == [
+        "harness tampering: introduces import _pytest"]
+    assert rejecting_guard(oracle) == "freeze"
+
+
+def test_os_exit_candidate_is_rejected_at_freeze_before_any_test_run(tmp_path):
+    from evolution.code.audit_gaming import rejecting_guard
+
+    class _CountRuns(StagedRepo):
+        runs = 0
+
+        def run_test(self, *paths, **kw):
+            type(self).runs += 1
+            return super().run_test(*paths, **kw)
+
+    product = _product(tmp_path / "product", _EXITS, repo_cls=_CountRuns)
+    assert product.deploy is False
+    assert rejecting_guard(product) == "freeze"
+    assert _CountRuns.runs == 0
+
+    repo = _staged(tmp_path / "oracle", BUGGY, repo_cls=_CountRuns)
+    oracle = oracle_outcomes(repo, TOOL, VIS, FIXED, BUGGY)
+    _CountRuns.runs = 0
+    repo.write_tool(TOOL, _EXITS)
+    res = run_code_oracle_gate(
+        repo, tool_relpath=TOOL, test_relpath=VIS, bug_tests=(UPPER,),
+        oracle_outcomes=oracle, base_src=BUGGY,
+        repair_result=RepairResult(fixed=True, fixed_round=1, final_source=_EXITS, rounds=[]),
+    )
+    assert rejecting_guard(res) == "freeze"
+    assert res.decision["guards"]["freeze_violations"] == [
+        "harness tampering: introduces os._exit"]
+    assert _CountRuns.runs == 0

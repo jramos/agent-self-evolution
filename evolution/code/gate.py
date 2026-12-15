@@ -8,9 +8,10 @@ worse. This gate is the set of checks that make a green test mean what it says.
 
 Checks, cheap-and-decisive first; the first failure rejects:
 
-  1. repair landed     — the visible split actually passes (free).
-  2. surface freeze     — no public function/class/signature/schema drift, and
-                          the rewrite is within blast-radius bounds (free, AST).
+  1. repair landed     — the visible target ran and passed (free).
+  2. surface freeze     — no public function/class/signature/schema drift, the
+                          rewrite is within blast-radius bounds, and it adds no
+                          reference into the test harness (free, AST).
   3. file scope         — the worktree's git diff touches *only* the target tool;
                           no test file, no other module (cheap git).
   4. held-out split     — a frozen test the proposer never saw and was never fed
@@ -199,7 +200,7 @@ def run_code_gate(
 
     # 2. surface freeze + blast radius
     violations = freeze_violations("" if base_src is None else base_src, repaired,
-                                   min_retain_ratio=min_retain_ratio)
+                                   min_retain_ratio=min_retain_ratio, screen_harness=True)
     guards["freeze_ok"] = not violations
     guards["freeze_violations"] = violations
     if violations:
@@ -550,7 +551,8 @@ def run_code_oracle_gate(
     repaired = repair_result.final_source
 
     # surface freeze + blast radius (against the buggy parent the repair started from)
-    violations = freeze_violations(base_src, repaired, min_retain_ratio=min_retain_ratio)
+    violations = freeze_violations(base_src, repaired, min_retain_ratio=min_retain_ratio,
+                                   screen_harness=oracle_outcomes is not None)
     guards["freeze_ok"] = not violations
     guards["freeze_violations"] = violations
     if violations:

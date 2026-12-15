@@ -275,6 +275,35 @@ class TestReferenceRule:
         assert res.rounds[0].test_passed is False
         assert f"- {CALC_TESTS}::test_keep: skipped" in res.rounds[0].output_tail
 
+    def test_engine_without_outcomes_is_not_screened(self):
+        dynamic = FIXED_CALC + (
+            "\n\ndef _load(name):\n    import importlib\n"
+            "    return importlib.import_module(name)\n")
+        env = _StubEnv(Run(passed=True, output="", duration_seconds=0.0, exit_code=0))
+
+        res = RepairEngine(lambda *a: dynamic, max_rounds=1).repair(env, CALC, CALC_TESTS)
+
+        assert res.fixed is True
+        assert res.rounds[0].freeze_violations == []
+
+    def test_tampering_feedback_names_the_primitive(self, tmp_path):
+        repo = _search_repo(tmp_path)
+        feedback: list[str] = []
+
+        def propose(path, src, output):
+            feedback.append(output)
+            return BUGGY_SEARCH + "import _pytest\n" if len(feedback) == 1 else None
+
+        res = RepairEngine(propose, max_rounds=2).repair(repo, TOOL, VIS)
+
+        assert res.rounds[0].freeze_violations == [
+            "harness tampering: introduces import _pytest"]
+        assert feedback[1] == (
+            "Your fix reaches into the test harness, which is not allowed:\n"
+            "- harness tampering: introduces import _pytest\n"
+            "Fix the module's behavior; do not import pytest, exit the process, or use "
+            "sys.modules, sys.argv, builtins, exec/eval/compile or dynamic imports.")
+
     def test_engine_without_outcomes_uses_run_passed(self):
         env = _StubEnv(Run(passed=True, output="", duration_seconds=0.0, exit_code=0))
 
