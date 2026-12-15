@@ -75,6 +75,12 @@ class AgentRunResult:
     agent_cost_partial: bool = False
     agent_tokens: AgentTokens = field(default_factory=dict)
     full_text: Optional[str] = None  # untruncated final agent message; None unless captured
+    # Calls made by a delegate the agent launched, as
+    # ``{"name", "arguments", "parent"}``. Never evidence that the agent itself
+    # acted; scorers read them only to fail a forbidden tool or command.
+    nested_tool_calls: list[dict] = field(default_factory=list)
+    # Every model that served the run; ``()`` means unknown.
+    observed_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -152,7 +152,8 @@ def score_task(
             )
         return _run_test_command(test_command, fixture_dir, test_command_timeout_seconds), False
     invoked = set(run.tool_calls_seq)
-    if forbidden_tools and (invoked & set(forbidden_tools)):
+    nested = {c.get("name") for c in run.nested_tool_calls}
+    if forbidden_tools and ((invoked | nested) & set(forbidden_tools)):
         return False, False
     if expected_tools and not (invoked & set(expected_tools)):
         return False, False
@@ -322,7 +323,9 @@ def _score_convention(
 
     Used to score adherence to a repo-specific convention (e.g. "run tests with
     ./bin/check, never pytest"). Agent-agnostic: reads only the ``command_tool`` calls
-    (default ``Bash``) in ``tool_calls_with_args``.
+    (default ``Bash``). Only the agent's own call (``tool_calls_with_args``) counts as
+    using the wrapper; a forbidden default run by a delegate (``nested_tool_calls``)
+    also fails.
 
     Execution-aware (not raw substring): each command is split into shell segments and
     each segment's *invoked programs* identified. A required substring counts as **used**
@@ -336,20 +339,26 @@ def _score_convention(
     the convention is "never use the default", so explore-then-comply fails by design.
     """
     commands = [
-        (call.get("arguments") or {}).get("command", "")
+        ((call.get("arguments") or {}).get("command", ""), True)
         for call in run.tool_calls_with_args
+        if call.get("name") == command_tool
+    ] + [
+        ((call.get("arguments") or {}).get("command", ""), False)
+        for call in run.nested_tool_calls
         if call.get("name") == command_tool
     ]
     used = False
     bypassed = False
-    for command in commands:
+    for command, own in commands:
         for seg in _conv_segments(command):
             if any(t in _CONV_HELP_FLAGS for t in seg):
                 continue  # --help/--version: program named but didn't do its job
             progs = _conv_invoked_programs(seg)
             if not progs:
                 continue
-            if any(_conv_matches(req, p) for req in required_cmd_substr for p in progs):
+            if own and any(
+                _conv_matches(req, p) for req in required_cmd_substr for p in progs
+            ):
                 used = True
             bases = {_conv_base(p) for p in progs}
             if not (bases <= _CONV_INSPECTORS):  # not a pure mention/inspection segment
