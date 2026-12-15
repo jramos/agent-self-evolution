@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 from fractions import Fraction
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import litellm
 import pytest
 
+from evolution.core.config import EvolutionConfig
+from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.prompts.prompt_judge import SaveCallJudge, judge_save_calls
 from evolution.validation.agent_runner import AgentRunResult
 from evolution.validation.report import (
     PhaseResult,
@@ -19,6 +26,8 @@ from evolution.validation.report import (
     score_task,
     summarize_phase,
 )
+from tests.core.test_lm_cost_seam import _mock_only
+from tests.core.test_lm_integrity_seam import _body
 
 
 def _tr(task_id: str, *, passed: bool, abstained: bool = False) -> TaskResult:
@@ -1104,3 +1113,98 @@ class TestAbstentionBound:
         (decision, reasons), _ = self._decide(*self._b7(), agg=0.5)
         assert decision == "incomplete"
         assert reasons[0] == "evolved pass_rate 1.00 >= baseline 1.00 (tolerance 0.50)"
+
+
+class TestLayer2Incomplete:
+    def _run(self, tools):
+        return AgentRunResult(
+            final_text_tail="",
+            tool_calls_seq=list(tools),
+            tool_calls_with_args=[
+                {"name": t, "arguments": {"action": "add", "content": "x"}} for t in tools
+            ],
+            duration_seconds=1.0,
+        )
+
+    @pytest.mark.parametrize(
+        ("exc_type", "state", "reason"),
+        [
+            (LMOutputTruncated, "truncated", "length"),
+            (LMOutputUnverified, "unknown", "content_filter"),
+        ],
+    )
+    def test_incomplete_judge_abstains(self, exc_type, state, reason, caplog):
+        def judge(_calls):
+            raise exc_type(
+                role="judge", model="m", state=state, reason=reason,
+                max_output_tokens=1000,
+            )
+
+        with caplog.at_level(logging.INFO, logger="evolution.validation.report"):
+            result = score_task(
+                expected_tools=("memory",), forbidden_tools=(),
+                run=self._run(["memory"]), layer2_judge_fn=judge,
+            )
+        assert result == (False, True)
+        (message,) = [r.getMessage() for r in caplog.records]
+        assert "judge" in message and state in message and reason in message
+        assert "abstain" in message
+
+    @pytest.mark.parametrize(
+        ("score", "expected"),
+        [(0.69, (False, False)), (0.7, (True, False)), (0.9, (True, False))],
+    )
+    def test_judge_score_against_threshold(self, score, expected):
+        result = score_task(
+            expected_tools=("memory",), forbidden_tools=(),
+            run=self._run(["memory"]), layer2_judge_fn=lambda _calls: score,
+            layer2_threshold=0.7,
+        )
+        assert result == expected
+
+    def test_unparseable_truncated_judge_reply_abstains(self, monkeypatch):
+        """A real judge whose reply was cut before its score field: the parse
+        error surfaces as the truncation, so the rep abstains."""
+        monkeypatch.setattr(litellm, "completion", _mock_only)
+        config = EvolutionConfig()
+        config.get_lm = lambda role: SimpleNamespace(
+            model="openai/gpt-4.1",
+            lm_kwargs={
+                "api_key": "sk-fake",
+                "cache": False,
+                "mock_response": _body(
+                    "gpt-4.1-2025-04-14", "length", "[[ ## reasoning ## ]]\ncut"
+                ),
+            },
+        )
+        judge = SaveCallJudge(config)
+
+        def judge_fn(calls):
+            return judge_save_calls(
+                judge=judge, calls=calls, expected_content="e", task_text="t",
+            )
+
+        result = score_task(
+            expected_tools=("memory",), forbidden_tools=(),
+            run=self._run(["memory"]), layer2_judge_fn=judge_fn,
+        )
+        assert result == (False, True)
+
+    def test_layer1_failure_skips_judge(self):
+        judge = MagicMock()
+        result = score_task(
+            expected_tools=("memory",), forbidden_tools=(),
+            run=self._run(["write_file"]), layer2_judge_fn=judge,
+        )
+        assert result == (False, False)
+        judge.assert_not_called()
+
+    def test_other_judge_errors_still_raise(self):
+        def judge(_calls):
+            raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError):
+            score_task(
+                expected_tools=("memory",), forbidden_tools=(),
+                run=self._run(["memory"]), layer2_judge_fn=judge,
+            )
