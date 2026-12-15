@@ -20,10 +20,10 @@ import pytest
 
 from evolution.core.hermes_home import HermesHomeError
 from evolution.validation import hermes_runner
+from evolution.validation.agent_cost import UsageReading, price_agent_tokens
 from evolution.validation.agent_runner import TaskRunContext
 from evolution.validation.hermes_runner import (
     HermesAgentRunner,
-    _price_from_tokens,
     _strip_litellm_provider_prefix,
     parse_session_from_db,
     parse_session_result,
@@ -575,18 +575,20 @@ class TestPriceFromTokens:
 
     def test_litellm_zero_price_returns_none(self):
         with patch(
-            "evolution.validation.hermes_runner.litellm.cost_per_token",
+            "litellm.cost_per_token",
             return_value=(0.0, 0.0),
         ):
-            assert _price_from_tokens("some-model", {"input_tokens": 100, "output_tokens": 50}) is None
+            assert price_agent_tokens(
+                "some-model", UsageReading(input_tokens=100, output_tokens=50)
+            ) is None
 
     def test_litellm_positive_price_returned(self):
         with patch(
-            "evolution.validation.hermes_runner.litellm.cost_per_token",
+            "litellm.cost_per_token",
             return_value=(0.001, 0.002),
         ):
-            assert _price_from_tokens(
-                "some-model", {"input_tokens": 100, "output_tokens": 50}
+            assert price_agent_tokens(
+                "some-model", UsageReading(input_tokens=100, output_tokens=50)
             ) == pytest.approx(0.003)
 
     def test_full_parse_with_litellm_zero_price_is_uncaptured(self, tmp_path):
@@ -600,7 +602,7 @@ class TestPriceFromTokens:
             input_tokens=1000, output_tokens=100,
         )
         with patch(
-            "evolution.validation.hermes_runner.litellm.cost_per_token",
+            "litellm.cost_per_token",
             return_value=(0.0, 0.0),
         ):
             result = parse_session_from_db(db, duration_seconds=1.0)
@@ -1099,7 +1101,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert result.error is None
-        fake_ledger.record_agent_cost.assert_called_once_with(pytest.approx(0.01))
+        fake_ledger.record_agent_cost.assert_called_once_with(pytest.approx(0.01), partial=False)
 
     def test_abstain_path_no_state_db_records_uncaptured(self, fixture_dir, tmp_path):
         """A run that writes no state.db calls record_agent_cost exactly once
@@ -1124,7 +1126,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert result.error is not None
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
 
     def test_timeout_path_records_uncaptured(self, fixture_dir, tmp_path):
         """A timeout also calls record_agent_cost exactly once with None."""
@@ -1150,7 +1152,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert "timed out" in result.error
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
 
     def test_command_not_found_path_records_uncaptured(self, fixture_dir, tmp_path):
         """FileNotFoundError also calls record_agent_cost exactly once."""
@@ -1175,7 +1177,7 @@ class TestHermesAgentRunnerCostLedger:
             ))
 
         assert "not found" in result.error
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
 
     def test_default_ledger_is_COST_LEDGER(self, tmp_path):
         """Omitting cost_ledger binds the runner to the module-level COST_LEDGER."""
@@ -1288,7 +1290,79 @@ class TestHermesAgentRunnerCostLedger:
 
         assert result.error is not None
         assert "session db parse failed" in result.error
-        fake_ledger.record_agent_cost.assert_called_once_with(None)
+        fake_ledger.record_agent_cost.assert_called_once_with(None, partial=False)
+
+
+class TestCounterValidationRun:
+    """A malformed token or cost cell leaves the run uncaptured but still
+    scored and metered, never priced from garbage."""
+
+    @staticmethod
+    def _run(tmp_path, *, update_sql: str | None = None, params: tuple = (), **row):
+        from evolution.core.lm_timing_callback import CostLedger
+
+        fixture = tmp_path / "fixture"
+        fixture.mkdir()
+
+        def _fake_run(*args, **kwargs):
+            db = Path(kwargs["env"]["HERMES_HOME"]) / "state.db"
+            _make_state_db_with_cost(
+                db, session_id="s1", model="gpt-5.4-mini",
+                messages=[{"role": "assistant", "content": "ok"}], **row,
+            )
+            if update_sql is not None:
+                conn = sqlite3.connect(db)
+                conn.execute(update_sql, params)
+                conn.commit()
+                conn.close()
+            return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        ledger = CostLedger()
+        runner = HermesAgentRunner(user_config_path=tmp_path / "nonexistent", cost_ledger=ledger)
+        with patch("evolution.validation.hermes_runner.subprocess.run", side_effect=_fake_run):
+            result = runner.run(TaskRunContext(user_message="m", fixture_dir=fixture))
+        return result, ledger
+
+    @pytest.mark.parametrize("bad", ["abc", -1, 1.5])
+    def test_bad_token_cells(self, tmp_path, bad):
+        result, ledger = self._run(
+            tmp_path, update_sql="UPDATE sessions SET input_tokens = ?", params=(bad,),
+            input_tokens=5000, output_tokens=100,
+        )
+        assert result.error is None
+        assert result.agent_cost_usd is None and result.agent_cost_source == "uncaptured"
+        assert result.agent_tokens == {}
+        s = ledger.summary()
+        assert s["n_agent_runs"] == 1 and s["n_cost_uncaptured"] == 1
+
+    def test_bad_token_cell_ignores_reported_actual(self, tmp_path):
+        result, _ = self._run(
+            tmp_path, update_sql="UPDATE sessions SET input_tokens = 'abc'",
+            actual_cost_usd=0.02, input_tokens=5000, output_tokens=100,
+        )
+        assert result.agent_cost_usd is None and result.agent_cost_source == "uncaptured"
+
+    def test_null_vs_zero_token_cells(self, tmp_path):
+        null_dir, zero_dir = tmp_path / "null", tmp_path / "zero"
+        null_dir.mkdir()
+        zero_dir.mkdir()
+        null_result, _ = self._run(null_dir, input_tokens=5000, output_tokens=100,
+                                   cache_write_tokens=None)
+        zero_result, _ = self._run(zero_dir, input_tokens=5000, output_tokens=100,
+                                   cache_write_tokens=0)
+        assert "cache_write_tokens" not in null_result.agent_tokens
+        assert zero_result.agent_tokens["cache_write_tokens"] == 0
+        assert null_result.agent_cost_source == zero_result.agent_cost_source == "computed"
+        assert null_result.agent_cost_usd == pytest.approx(zero_result.agent_cost_usd)
+
+    def test_inf_actual_cost_ignored(self, tmp_path):
+        result, ledger = self._run(
+            tmp_path, update_sql="UPDATE sessions SET actual_cost_usd = 9e999",
+            input_tokens=5000, output_tokens=100,
+        )
+        assert result.agent_cost_source == "computed"
+        assert result.agent_cost_usd == pytest.approx(0.0042)
+        assert ledger.summary()["agent_cost_usd"] == pytest.approx(0.0042)
 
 
 class TestDefaultUserConfigPath:
@@ -1362,3 +1436,551 @@ class TestDefaultUserConfigPath:
         assert seen["config"] == "model:\n  default: from-hh\n"
         assert seen["env"]["HERMES_HOME"] == seen["env"]["HOME"]
         assert seen["env"]["HERMES_HOME"] != str(home)
+
+
+_HERMES_SESSION_COLUMNS = (
+    ("id", "TEXT PRIMARY KEY"), ("source", "TEXT NOT NULL"), ("user_id", "TEXT"),
+    ("model", "TEXT"), ("model_config", "TEXT"), ("system_prompt", "TEXT"),
+    ("parent_session_id", "TEXT"), ("started_at", "REAL NOT NULL"), ("ended_at", "REAL"),
+    ("end_reason", "TEXT"), ("message_count", "INTEGER DEFAULT 0"),
+    ("tool_call_count", "INTEGER DEFAULT 0"), ("input_tokens", "INTEGER DEFAULT 0"),
+    ("output_tokens", "INTEGER DEFAULT 0"), ("cache_read_tokens", "INTEGER DEFAULT 0"),
+    ("cache_write_tokens", "INTEGER DEFAULT 0"), ("reasoning_tokens", "INTEGER DEFAULT 0"),
+    ("cwd", "TEXT"), ("git_branch", "TEXT"), ("git_repo_root", "TEXT"),
+    ("billing_provider", "TEXT"), ("billing_base_url", "TEXT"), ("billing_mode", "TEXT"),
+    ("estimated_cost_usd", "REAL"), ("actual_cost_usd", "REAL"), ("cost_status", "TEXT"),
+    ("cost_source", "TEXT"), ("pricing_version", "TEXT"), ("title", "TEXT"),
+    ("api_call_count", "INTEGER DEFAULT 0"), ("handoff_state", "TEXT"),
+    ("handoff_platform", "TEXT"), ("handoff_error", "TEXT"),
+    ("rewind_count", "INTEGER NOT NULL DEFAULT 0"), ("archived", "INTEGER NOT NULL DEFAULT 0"),
+)
+_HERMES_MESSAGE_COLUMNS = (
+    ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"), ("session_id", "TEXT NOT NULL"),
+    ("role", "TEXT NOT NULL"), ("content", "TEXT"), ("tool_call_id", "TEXT"),
+    ("tool_calls", "TEXT"), ("tool_name", "TEXT"), ("timestamp", "REAL NOT NULL"),
+    ("token_count", "INTEGER"), ("finish_reason", "TEXT"), ("reasoning", "TEXT"),
+    ("reasoning_content", "TEXT"), ("reasoning_details", "TEXT"),
+    ("codex_reasoning_items", "TEXT"), ("codex_message_items", "TEXT"),
+    ("platform_message_id", "TEXT"), ("observed", "INTEGER DEFAULT 0"),
+    ("active", "INTEGER NOT NULL DEFAULT 1"), ("compacted", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _make_hermes_db(path: Path, sessions: list[dict], messages: list[tuple], *,
+                    omit: tuple[str, ...] = ()) -> None:
+    """A state.db with Hermes's own column set, minus the ``omit`` columns.
+
+    ``omit`` names are ``"<table>.<col>"`` or a bare column name, which drops it
+    from whichever table has it. ``messages`` entries are
+    ``(session_id, role, content, tool_calls)``; a list ``tool_calls`` is stored
+    as JSON, a string verbatim. Without ``messages.id`` the table has no rowid
+    alias.
+    """
+    def kept(table, cols):
+        return [(c, t) for c, t in cols
+                if c not in omit and f"{table}.{c}" not in omit]
+
+    s_cols = kept("sessions", _HERMES_SESSION_COLUMNS)
+    m_cols = kept("messages", _HERMES_MESSAGE_COLUMNS)
+    s_names = {c for c, _ in s_cols}
+    m_names = {c for c, _ in m_cols}
+    conn = sqlite3.connect(path)
+    conn.execute(f"CREATE TABLE sessions ({', '.join(f'{c} {t}' for c, t in s_cols)})")
+    conn.execute(f"CREATE TABLE messages ({', '.join(f'{c} {t}' for c, t in m_cols)})")
+    for row in sessions:
+        full = {"source": "cli", **row}
+        cols = [c for c in full if c in s_names]
+        conn.execute(
+            f"INSERT INTO sessions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+            [full[c] for c in cols],
+        )
+    for n, (sid, role, content, tool_calls) in enumerate(messages):
+        if isinstance(tool_calls, list):
+            tool_calls = json.dumps(tool_calls)
+        full = {"session_id": sid, "role": role, "content": content,
+                "tool_calls": tool_calls, "timestamp": float(n)}
+        cols = [c for c in full if c in m_names]
+        conn.execute(
+            f"INSERT INTO messages ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+            [full[c] for c in cols],
+        )
+    conn.commit()
+    conn.close()
+
+
+def _call(call_id: str, name: str, args: dict | None = None) -> dict:
+    return {"id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args or {})}}
+
+
+def _root(**over) -> dict:
+    return {"id": "root", "source": "cli", "model": "gpt-4o-mini", "model_config": "{}",
+            "started_at": 1.0, "input_tokens": 2000, "output_tokens": 300,
+            "cache_read_tokens": 6000, "cache_write_tokens": 0, "estimated_cost_usd": 0.0,
+            **over}
+
+
+def _child(**over) -> dict:
+    return {"id": "child", "source": "subagent", "model": "gpt-4o-mini",
+            "model_config": json.dumps({"_delegate_from": "root"}),
+            "parent_session_id": "root", "started_at": 2.0, "input_tokens": 900,
+            "output_tokens": 100, "cache_read_tokens": 3000, "cache_write_tokens": 0,
+            "estimated_cost_usd": 0.0, **over}
+
+
+_ROOT_MESSAGES = [
+    ("root", "user", "find the TODOs", None),
+    ("root", "assistant", None, [_call("c1", "delegate_task", {"goal": "grep TODOs"})]),
+]
+_CHILD_MESSAGES = [
+    ("child", "user", "grep TODOs", None),
+    ("child", "assistant", None, [_call("c2", "search_files", {"pattern": "TODO"})]),
+]
+_PROBE_MESSAGES = [
+    *_ROOT_MESSAGES,
+    *_CHILD_MESSAGES[:2],
+    ("root", "tool", '{"status":"running in background"}', None),
+    ("root", "assistant", "A subagent is searching in the background.", None),
+    ("child", "tool", "3 matches", None),
+    ("child", "assistant", "sub done", None),
+]
+
+
+def _parse(tmp_path, sessions, messages=_PROBE_MESSAGES, **kw):
+    db = tmp_path / "state.db"
+    _make_hermes_db(db, sessions, messages, **kw)
+    return parse_session_from_db(db, duration_seconds=1.0)
+
+
+class TestDelegateLineage:
+    """A run is scored on its root lineage; delegates are nested and metered."""
+
+    def test_delegating_run_scored_on_parent(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child()])
+        assert r.error is None
+        assert r.tool_calls_seq == ["delegate_task"]
+        assert r.final_text_tail == "A subagent is searching in the background."
+        assert [c["name"] for c in r.nested_tool_calls] == ["search_files"]
+        assert r.nested_tool_calls[0]["parent"] == "child"
+        assert r.nested_tool_calls[0]["arguments"] == {"pattern": "TODO"}
+        assert r.agent_cost_usd == pytest.approx(0.00135) and r.agent_cost_source == "computed"
+        assert r.agent_cost_partial is False
+        assert r.agent_tokens["input_tokens"] == 2900
+        assert r.agent_tokens["cache_read_tokens"] == 9000
+        assert r.observed_models == ("gpt-4o-mini",)
+        assert r.model_name == "gpt-4o-mini"
+
+    def test_delegate_under_compressed_parent_is_nested(self, tmp_path):
+        r = _parse(tmp_path, [_root(end_reason="compression", ended_at=1.5), _child()])
+        assert r.tool_calls_seq == ["delegate_task"]
+        assert [c["name"] for c in r.nested_tool_calls] == ["search_files"]
+
+    def test_compression_continuation_is_top_level(self, tmp_path):
+        cont = _child(id="cont", source="cli", model_config="{}")
+        r = _parse(tmp_path, [_root(end_reason="compression", ended_at=1.5), cont], [
+            ("root", "assistant", None, [_call("c1", "search_files")]),
+            ("cont", "assistant", None, [_call("c2", "patch")]),
+            ("cont", "assistant", "patched", None),
+        ])
+        assert r.error is None
+        assert r.tool_calls_seq == ["search_files", "patch"]
+        assert r.nested_tool_calls == []
+        assert r.final_text_tail == "patched"
+        assert r.agent_cost_usd == pytest.approx(0.00135)
+
+    def test_continuation_started_before_parent_ended_is_nested(self, tmp_path):
+        cont = _child(id="cont", source="cli", model_config="{}", started_at=1.2)
+        r = _parse(tmp_path, [_root(end_reason="compression", ended_at=1.5), cont], [
+            ("root", "assistant", None, [_call("c1", "search_files")]),
+            ("cont", "assistant", None, [_call("c2", "patch")]),
+        ])
+        assert r.tool_calls_seq == ["search_files"]
+        assert [c["name"] for c in r.nested_tool_calls] == ["patch"]
+
+    def test_delegate_continuation_stays_nested(self, tmp_path):
+        child = _child(end_reason="compression", ended_at=2.5)
+        cont = _child(id="cont", parent_session_id="child", model_config="{}", started_at=3.0)
+        r = _parse(tmp_path, [_root(), child, cont], [
+            *_ROOT_MESSAGES, *_CHILD_MESSAGES,
+            ("cont", "assistant", None, [_call("c3", "read_file")]),
+        ])
+        assert r.tool_calls_seq == ["delegate_task"]
+        assert [(c["name"], c["parent"]) for c in r.nested_tool_calls] == [
+            ("search_files", "child"), ("read_file", "cont"),
+        ]
+
+    def test_two_roots_abstain(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child(parent_session_id=None)])
+        assert r.error is not None and "2 root sessions" in r.error
+        assert r.tool_calls_seq == []
+
+    def test_lone_orphan_is_its_own_root(self, tmp_path):
+        r = _parse(tmp_path, [_root(parent_session_id="gone")], _ROOT_MESSAGES)
+        assert r.error is None
+        assert r.tool_calls_seq == ["delegate_task"]
+        assert r.agent_cost_usd == pytest.approx(0.00093)
+
+    def test_orphan_beside_root_abstains(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child(parent_session_id="gone")])
+        assert r.error is not None and "2 root sessions" in r.error
+
+    def test_two_orphans_of_one_parent_abstain(self, tmp_path):
+        r = _parse(tmp_path, [_root(parent_session_id="gone"), _child(parent_session_id="gone")])
+        assert r.error is not None and "2 root sessions" in r.error
+
+    @pytest.mark.parametrize("blank", ["", "   ", "\t"])
+    def test_blank_parent_is_no_parent(self, tmp_path, blank):
+        r = _parse(tmp_path, [_root(parent_session_id=blank), _child()])
+        assert r.error is None
+        assert r.tool_calls_seq == ["delegate_task"]
+
+    @pytest.mark.parametrize("parents", [{"a": "b", "b": "a"}, {"s": "s"}])
+    def test_parent_cycle_abstains(self, tmp_path, parents):
+        sessions = [_root(id=sid, parent_session_id=p, started_at=float(n))
+                    for n, (sid, p) in enumerate(parents.items())]
+        r = _parse(tmp_path, sessions, [])
+        assert r.error is not None and "parent cycle" in r.error
+
+    def test_delegate_without_messages_still_metered(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child()], _ROOT_MESSAGES)
+        assert r.error is None
+        assert r.agent_cost_usd == pytest.approx(0.00135)
+        assert r.nested_tool_calls == []
+
+    def test_malformed_child_tool_calls_abstains(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child()], [
+            *_ROOT_MESSAGES, ("child", "assistant", None, "{not-valid-json"),
+        ])
+        assert r.error is not None and "malformed tool_calls" in r.error
+        assert r.tool_calls_seq == []
+
+    def test_unpriceable_child_is_partial(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child(model="m")])
+        assert r.agent_cost_usd == pytest.approx(0.00093)
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_partial is True
+        assert r.observed_models == ("gpt-4o-mini", "m")
+
+    def test_invalid_child_counter_contributes_no_dollars(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child(input_tokens="abc", actual_cost_usd=5.0)])
+        assert r.agent_cost_usd == pytest.approx(0.00093)
+        assert r.agent_cost_partial is True
+        assert r.agent_tokens["input_tokens"] == 2000
+
+    def test_invalid_counter_alone_marks_partial(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child(input_tokens=-1, output_tokens=0,
+                                              cache_read_tokens=0)])
+        assert r.agent_cost_usd == pytest.approx(0.00093)
+        assert r.agent_cost_partial is True
+
+    def test_source_is_weakest_priced(self, tmp_path):
+        r = _parse(tmp_path, [_root(actual_cost_usd=0.01), _child()])
+        assert r.agent_cost_usd == pytest.approx(0.01042)
+        assert r.agent_cost_source == "computed"
+
+    def test_estimated_row_makes_source_estimated(self, tmp_path):
+        r = _parse(tmp_path, [_root(actual_cost_usd=0.01),
+                              _child(model="m", estimated_cost_usd=0.002)])
+        assert r.agent_cost_usd == pytest.approx(0.012)
+        assert r.agent_cost_source == "estimated"
+        assert r.agent_cost_partial is False
+
+    def test_nothing_priced_is_uncaptured_not_partial(self, tmp_path):
+        r = _parse(tmp_path, [_root(model="m"), _child(model="m")])
+        assert r.agent_cost_usd is None
+        assert r.agent_cost_source == "uncaptured"
+        assert r.agent_cost_partial is False
+
+    def test_runner_records_sum_and_partial(self, tmp_path):
+        from unittest.mock import MagicMock
+        from evolution.core.lm_timing_callback import CostLedger
+
+        fixture = tmp_path / "fixture"
+        fixture.mkdir()
+
+        def _fake_run(*args, **kwargs):
+            _make_hermes_db(Path(kwargs["env"]["HERMES_HOME"]) / "state.db",
+                            [_root(), _child(model="m")], _PROBE_MESSAGES)
+            return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        ledger = MagicMock(spec=CostLedger)
+        ledger.abort_exception.return_value = None
+        runner = HermesAgentRunner(user_config_path=tmp_path / "nonexistent", cost_ledger=ledger)
+        with patch("evolution.validation.hermes_runner.subprocess.run", side_effect=_fake_run):
+            result = runner.run(TaskRunContext(user_message="m", fixture_dir=fixture))
+        assert result.tool_calls_seq == ["delegate_task"]
+        ledger.record_agent_cost.assert_called_once_with(pytest.approx(0.00093), partial=True)
+
+    def test_overflowing_sum_is_uncaptured(self, tmp_path, caplog):
+        sessions = [_root(actual_cost_usd=1e308), _child(actual_cost_usd=1e308)]
+        with caplog.at_level(logging.WARNING):
+            r = _parse(tmp_path, sessions)
+        assert r.agent_cost_usd is None
+        assert r.agent_cost_source == "uncaptured"
+        assert r.agent_cost_partial is False
+        assert r.agent_tokens["input_tokens"] == 2900
+        assert any("non-finite" in m for m in caplog.messages)
+
+    def test_runner_records_overflowing_sum_as_uncaptured(self, tmp_path):
+        import math
+
+        from evolution.core.lm_timing_callback import CostLedger
+
+        fixture = tmp_path / "fixture"
+        fixture.mkdir()
+
+        def _fake_run(*args, **kwargs):
+            _make_hermes_db(Path(kwargs["env"]["HERMES_HOME"]) / "state.db",
+                            [_root(actual_cost_usd=1e308), _child(actual_cost_usd=1e308)],
+                            _PROBE_MESSAGES)
+            return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        ledger = CostLedger()
+        runner = HermesAgentRunner(user_config_path=tmp_path / "nonexistent", cost_ledger=ledger)
+        with patch("evolution.validation.hermes_runner.subprocess.run", side_effect=_fake_run):
+            result = runner.run(TaskRunContext(user_message="m", fixture_dir=fixture))
+        assert result.agent_cost_usd is None
+        s = ledger.summary()
+        assert s["n_agent_runs"] == 1 and s["n_cost_uncaptured"] == 1
+        assert math.isfinite(s["agent_cost_usd"]) and s["agent_cost_usd"] == 0.0
+
+    def test_model_name_is_the_roots_when_a_continuation_sorts_first(self, tmp_path):
+        root = _root(started_at=2.0, end_reason="compression", ended_at=0.5)
+        cont = _child(id="cont", source="cli", model="gpt-4o", model_config="{}",
+                      started_at=1.0)
+        r = _parse(tmp_path, [root, cont], [
+            ("root", "assistant", None, [_call("c1", "search_files")]),
+            ("cont", "assistant", None, [_call("c2", "patch")]),
+        ])
+        assert r.error is None
+        assert r.tool_calls_seq == ["search_files", "patch"]
+        assert r.model_name == "gpt-4o-mini"
+
+    def test_parse_exception_names_its_type_and_logs_traceback(self, tmp_path, caplog):
+        from unittest.mock import MagicMock
+        from evolution.core.lm_timing_callback import CostLedger
+
+        fixture = tmp_path / "fixture"
+        fixture.mkdir()
+
+        def _fake_run(*args, **kwargs):
+            _make_hermes_db(Path(kwargs["env"]["HERMES_HOME"]) / "state.db",
+                            [_root()], _ROOT_MESSAGES)
+            return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        ledger = MagicMock(spec=CostLedger)
+        ledger.abort_exception.return_value = None
+        runner = HermesAgentRunner(user_config_path=tmp_path / "nonexistent", cost_ledger=ledger)
+        with patch("evolution.validation.hermes_runner.subprocess.run", side_effect=_fake_run), \
+                patch("evolution.validation.hermes_runner.parse_session_from_db",
+                      side_effect=RuntimeError("boom")), \
+                caplog.at_level(logging.WARNING):
+            result = runner.run(TaskRunContext(user_message="m", fixture_dir=fixture))
+        assert result.error == "session db parse failed: RuntimeError: boom"
+        assert any(rec.exc_info for rec in caplog.records
+                   if "session db" in rec.getMessage())
+
+
+_CONT_SESSIONS = [
+    _root(end_reason="compression", ended_at=1.5),
+    _child(id="cont", source="cli", model_config="{}", parent_session_id="root"),
+    _child(id="sub", parent_session_id="cont", started_at=3.0,
+           model_config=json.dumps({"_delegate_from": "cont"})),
+]
+_CONT_MESSAGES = [
+    ("root", "assistant", None, [_call("c1", "search_files")]),
+    ("cont", "assistant", None, [_call("c2", "delegate_task")]),
+    ("sub", "assistant", None, [_call("c3", "read_file")]),
+]
+
+
+class TestCapabilityMatrix:
+    """Each optional column group degrades on its own."""
+
+    @pytest.mark.parametrize("col", [
+        "actual_cost_usd", "estimated_cost_usd", "input_tokens", "output_tokens",
+        "cache_read_tokens", "cache_write_tokens",
+    ])
+    def test_cost_column_absent(self, tmp_path, col):
+        r = _parse(tmp_path, [_root(), _child()], omit=(col,))
+        assert r.error is None
+        assert r.tool_calls_seq == ["delegate_task"]
+        assert r.agent_cost_usd is None and r.agent_cost_source == "uncaptured"
+        assert r.agent_cost_partial is False
+        assert r.agent_tokens == {}
+        assert r.observed_models == ("gpt-4o-mini",)
+
+    def test_reasoning_tokens_absent_keeps_cost(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child()], omit=("reasoning_tokens",))
+        assert r.agent_cost_usd == pytest.approx(0.00135)
+        assert "reasoning_tokens" not in r.agent_tokens
+        assert r.agent_tokens["input_tokens"] == 2900
+
+    def test_reasoning_tokens_present_is_recorded(self, tmp_path):
+        r = _parse(tmp_path, [_root(reasoning_tokens=7), _child(reasoning_tokens=3)])
+        assert r.agent_tokens["reasoning_tokens"] == 10
+        assert r.agent_cost_usd == pytest.approx(0.00135)
+
+    def test_cont_lineage_with_every_column(self, tmp_path):
+        r = _parse(tmp_path, _CONT_SESSIONS, _CONT_MESSAGES)
+        assert r.tool_calls_seq == ["search_files", "delegate_task"]
+        assert [c["name"] for c in r.nested_tool_calls] == ["read_file"]
+
+    def test_model_config_absent(self, tmp_path):
+        r = _parse(tmp_path, _CONT_SESSIONS, _CONT_MESSAGES, omit=("model_config",))
+        assert r.error is None
+        assert r.tool_calls_seq == ["search_files", "delegate_task"]
+        assert [(c["name"], c["parent"]) for c in r.nested_tool_calls] == [("read_file", "sub")]
+
+    def test_continuation_columns_absent(self, tmp_path):
+        r = _parse(tmp_path, _CONT_SESSIONS, _CONT_MESSAGES, omit=("end_reason", "ended_at"))
+        assert r.error is None
+        assert r.tool_calls_seq == ["search_files"]
+        assert [c["name"] for c in r.nested_tool_calls] == ["delegate_task", "read_file"]
+
+    def test_model_absent(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child()], omit=("model",))
+        assert r.error is None
+        assert r.tool_calls_seq == ["delegate_task"]
+        assert r.agent_cost_usd is None and r.agent_cost_source == "uncaptured"
+        assert r.observed_models == ()
+        assert r.agent_tokens["input_tokens"] == 2900
+
+    def test_model_absent_keeps_reported_dollars(self, tmp_path):
+        r = _parse(tmp_path, [_root(actual_cost_usd=0.01)], _ROOT_MESSAGES, omit=("model",))
+        assert r.error is None
+        assert r.agent_cost_usd == pytest.approx(0.01)
+        assert r.agent_cost_source == "actual"
+        assert r.observed_models == ()
+
+    def test_compacted_absent(self, tmp_path):
+        r = _parse(tmp_path, [_root(), _child()], omit=("compacted",))
+        assert r.error is None
+        assert r.tool_calls_seq == ["delegate_task"]
+        assert [c["name"] for c in r.nested_tool_calls] == ["search_files"]
+        assert r.agent_cost_usd == pytest.approx(0.00135)
+
+    @pytest.mark.parametrize("table,col", [
+        ("sessions", "id"), ("sessions", "started_at"), ("messages", "id"),
+        ("messages", "session_id"), ("messages", "role"), ("messages", "content"),
+        ("messages", "tool_calls"),
+    ])
+    def test_required_column_absent(self, tmp_path, table, col):
+        r = _parse(tmp_path, [_root(), _child()], omit=(f"{table}.{col}",))
+        assert r.error == f"could not read session DB: hermes state.db lacks required column {table}.{col}"
+        assert r.agent_cost_source == "uncaptured"
+
+    def test_first_missing_required_column_is_named(self, tmp_path):
+        r = _parse(tmp_path, [_root()], [], omit=("messages.role", "sessions.started_at"))
+        assert r.error == (
+            "could not read session DB: hermes state.db lacks required column sessions.started_at"
+        )
+
+    def test_no_sessions_with_lineage_column(self, tmp_path):
+        r = _parse(tmp_path, [], [])
+        assert r.error is not None and "no sessions" in r.error
+
+
+class TestCompactionCopies:
+    """Compaction re-inserts preserved tool calls; each is counted once."""
+
+    @staticmethod
+    def _run(tmp_path, sessions, messages, compacted=()):
+        db = tmp_path / "state.db"
+        _make_hermes_db(db, sessions, messages)
+        conn = sqlite3.connect(db)
+        for row_id in compacted:
+            conn.execute("UPDATE messages SET compacted = 1 WHERE id = ?", (row_id,))
+        conn.commit()
+        conn.close()
+        return parse_session_from_db(db, duration_seconds=1.0)
+
+    def test_in_place_compaction_counts_once(self, tmp_path):
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c2", "n2")]),
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c2", "n2")]),
+            ("root", "assistant", None, [_call("c3", "n3")]),
+        ], compacted=(1, 2))
+        assert r.tool_calls_seq == ["n1", "n2", "n3"]
+
+    def test_fresh_call_after_compaction_kept(self, tmp_path):
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "patch")]),
+            ("root", "assistant", None, [_call("c1", "patch")]),
+            ("root", "assistant", None, [_call("c2", "patch")]),
+        ], compacted=(1,))
+        assert r.tool_calls_seq == ["patch", "patch"]
+
+    def test_rotation_reflush_counts_once(self, tmp_path):
+        cont = _child(id="cont", source="cli", model_config="{}")
+        r = self._run(tmp_path, [_root(end_reason="compression", ended_at=1.5), cont], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c2", "n2")]),
+            ("cont", "assistant", None, [_call("c2", "n2")]),
+            ("cont", "assistant", None, [_call("c3", "n3")]),
+        ])
+        assert r.tool_calls_seq == ["n1", "n2", "n3"]
+
+    def test_three_session_chain_reflush_counts_once(self, tmp_path):
+        c1 = _child(id="c1", source="cli", model_config="{}", started_at=2.0,
+                    end_reason="compression", ended_at=2.5)
+        c2 = _child(id="c2", source="cli", model_config="{}", parent_session_id="c1",
+                    started_at=3.0)
+        r = self._run(tmp_path, [_root(end_reason="compression", ended_at=1.5), c1, c2], [
+            ("root", "assistant", None, [_call("r1", "n1")]),
+            ("c1", "assistant", None, [_call("k1", "n2")]),
+            ("c2", "assistant", None, [_call("r1", "n1")]),
+            ("c2", "assistant", None, [_call("k2", "n3")]),
+        ])
+        assert r.tool_calls_seq == ["n1", "n2", "n3"]
+
+    @pytest.mark.parametrize("bad_id", [["x"], {"k": 1}], ids=["list", "dict"])
+    def test_unhashable_id_is_kept(self, tmp_path, bad_id):
+        call = {**_call("ignored", "n1"), "id": bad_id}
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n0")]),
+            ("root", "assistant", None, [call]),
+        ], compacted=(1,))
+        assert r.error is None
+        assert r.tool_calls_seq == ["n0", "n1"]
+
+    @pytest.mark.parametrize("flag", [2, -1])
+    def test_compacted_counts_only_when_one(self, tmp_path, flag):
+        db = tmp_path / "state.db"
+        _make_hermes_db(db, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c1", "n1")]),
+        ])
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE messages SET compacted = ? WHERE id = 1", (flag,))
+        conn.commit()
+        conn.close()
+        r = parse_session_from_db(db, duration_seconds=1.0)
+        assert r.tool_calls_seq == ["n1", "n1"]
+
+    def test_id_less_calls_kept(self, tmp_path):
+        bare = {"name": "terminal", "arguments": "{}"}
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [bare]),
+            ("root", "assistant", None, [bare]),
+        ], compacted=(1,))
+        assert r.tool_calls_seq == ["terminal", "terminal"]
+
+    def test_same_id_twice_in_live_rows_kept(self, tmp_path):
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c1", "n1")]),
+        ])
+        assert r.tool_calls_seq == ["n1", "n1"]
+
+    def test_without_compaction_column_rotation_still_dedupes(self, tmp_path):
+        cont = _child(id="cont", source="cli", model_config="{}")
+        db = tmp_path / "state.db"
+        _make_hermes_db(db, [_root(end_reason="compression", ended_at=1.5), cont], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("cont", "assistant", None, [_call("c1", "n1")]),
+        ], omit=("compacted",))
+        r = parse_session_from_db(db, duration_seconds=1.0)
+        assert r.tool_calls_seq == ["n1"]

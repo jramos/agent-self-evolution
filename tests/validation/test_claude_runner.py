@@ -8,8 +8,8 @@ from evolution.validation.claude_runner import (
     SandboxUnavailableError,
     _macos_write_sandbox_profile,
     _parse_stream_json,
-    _price_from_tokens,
 )
+from evolution.validation.agent_cost import UsageReading, price_agent_tokens
 
 STREAM = "\n".join([
     '{"type":"system","subtype":"init","model":"claude-sonnet-4-6","tools":["Bash"]}',
@@ -100,8 +100,8 @@ def test_parse_degraded_empty_result_is_error():
 
 
 def test_price_from_tokens_none_when_unpriceable():
-    assert _price_from_tokens(None, {"input_tokens": 5, "output_tokens": 5}) is None
-    assert _price_from_tokens("claude-x", {"input_tokens": 0, "output_tokens": 0}) is None
+    assert price_agent_tokens(None, UsageReading(input_tokens=5, output_tokens=5)) is None
+    assert price_agent_tokens("claude-x", UsageReading(input_tokens=0, output_tokens=0)) is None
 
 
 def test_sandbox_profile_denies_writes_outside_roots(tmp_path):
@@ -345,3 +345,491 @@ class TestEagerCostCeiling:
             runner.run(TaskRunContext(user_message="spend", fixture_dir=tmp_path))
         assert spawned == []
         assert ledger.summary()["n_agent_runs"] == 1
+
+
+class TestCounterValidationRun:
+    """A malformed counter or reported cost reaches the ledger as uncaptured
+    rather than crashing the run before it is metered."""
+
+    _PROBE_USAGE = ('{"input_tokens":50,"output_tokens":800,'
+                    '"cache_read_input_tokens":30000,"cache_creation_input_tokens":18000}')
+
+    @staticmethod
+    def _stream(*, usage: str, total_cost_usd: str = "0", tool_call: bool = True,
+                result: str = "done") -> str:
+        events = ['{"type":"system","subtype":"init","model":"claude-sonnet-4-5"}']
+        if tool_call:
+            events.append('{"type":"assistant","message":{"content":[{"type":"tool_use",'
+                          '"name":"Bash","input":{"command":"ls"}}]}}')
+        events.append('{"type":"result","subtype":"success","is_error":false,'
+                      f'"result":"{result}","total_cost_usd":{total_cost_usd},"usage":{usage}}}')
+        return "\n".join(events)
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch, stream, *, ceiling=None):
+        import evolution.validation.claude_runner as cr
+        from evolution.core.lm_timing_callback import CostLedger
+        from evolution.validation.agent_runner import TaskRunContext
+
+        monkeypatch.setattr(cr.subprocess, "run", lambda argv, **kw: _FakeProc(stream))
+        ledger = CostLedger()
+        if ceiling is not None:
+            ledger.set_ceiling(ceiling)
+        runner = ClaudeCodeAgentRunner(require_sandbox=False, cost_ledger=ledger)
+        return runner.run(TaskRunContext(user_message="m", fixture_dir=tmp_path)), ledger
+
+    @pytest.mark.parametrize("raw", ['"5"', "true", "-1", "NaN"])
+    def test_string_bool_negative_nan_counter(self, tmp_path, monkeypatch, raw):
+        usage = f'{{"input_tokens":{raw},"output_tokens":800}}'
+        r, ledger = self._run(tmp_path, monkeypatch, self._stream(usage=usage))
+        assert r.error is None and r.tool_calls_seq == ["Bash"]
+        assert r.agent_cost_usd is None and r.agent_cost_source == "uncaptured"
+        s = ledger.summary()
+        assert s["n_agent_runs"] == 1 and s["n_cost_uncaptured"] == 1
+
+    @pytest.mark.parametrize("raw_total", ["Infinity", "NaN", "-1"])
+    def test_non_finite_or_negative_total_cost_not_actual(self, tmp_path, monkeypatch, raw_total):
+        stream = self._stream(usage=self._PROBE_USAGE, total_cost_usd=raw_total)
+        r, ledger = self._run(tmp_path, monkeypatch, stream, ceiling=1.0)
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+        assert ledger.get_abort_state() is None
+
+    def test_probe_stream_cache_aware_vs_today(self, tmp_path, monkeypatch):
+        r, _ = self._run(tmp_path, monkeypatch, self._stream(usage=self._PROBE_USAGE))
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+
+    def test_valid_total_stays_actual_with_invalid_counter(self, tmp_path, monkeypatch):
+        usage = '{"input_tokens":"5","output_tokens":800}'
+        stream = self._stream(usage=usage, total_cost_usd="0.02")
+        r, _ = self._run(tmp_path, monkeypatch, stream)
+        assert r.agent_cost_usd == pytest.approx(0.02) and r.agent_cost_source == "actual"
+
+    def test_empty_result_with_invalid_counter_is_degraded(self, tmp_path, monkeypatch):
+        usage = '{"input_tokens":"x","output_tokens":5}'
+        stream = self._stream(usage=usage, tool_call=False, result="")
+        r, _ = self._run(tmp_path, monkeypatch, stream)
+        assert r.error is not None and "degraded" in r.error
+
+    def test_parse_exception_abstains_and_is_metered(self, tmp_path, monkeypatch):
+        import evolution.validation.claude_runner as cr
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(cr, "_parse_stream_json", boom)
+        r, ledger = self._run(tmp_path, monkeypatch, self._stream(usage=self._PROBE_USAGE))
+        assert r.error.startswith("claude stream-json parse failed")
+        assert r.agent_cost_usd is None and r.agent_cost_source == "uncaptured"
+        assert ledger.summary()["n_agent_runs"] == 1
+
+
+SONNET = {"inputTokens": 50, "outputTokens": 800, "cacheReadInputTokens": 30000,
+          "cacheCreationInputTokens": 18000, "costUSD": 0}
+HAIKU = {"inputTokens": 400, "outputTokens": 1200, "cacheReadInputTokens": 20000,
+         "cacheCreationInputTokens": 9000, "costUSD": 0}
+_INIT_MODEL = "claude-sonnet-4-5"
+_ABSENT = object()
+
+
+def _events(*events: dict) -> str:
+    import json
+
+    return "\n".join(json.dumps(e) for e in events)
+
+
+def _init() -> dict:
+    return {"type": "system", "subtype": "init", "model": _INIT_MODEL, "session_id": "s"}
+
+
+def _tool_event(name: str, args: dict, parent=_ABSENT) -> dict:
+    ev = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_x", "name": name, "input": args}]}}
+    if parent is not _ABSENT:
+        ev["parent_tool_use_id"] = parent
+    return ev
+
+
+def _result(*, model_usage=_ABSENT, total=0, usage=None, text="done",
+            is_error=False) -> dict:
+    ev = {"type": "result", "subtype": "success", "is_error": is_error, "result": text,
+          "total_cost_usd": total,
+          "usage": usage if usage is not None else {
+              "input_tokens": 50, "output_tokens": 800,
+              "cache_read_input_tokens": 30000, "cache_creation_input_tokens": 18000}}
+    if model_usage is not _ABSENT:
+        ev["modelUsage"] = model_usage
+    return ev
+
+
+_USAGE_60 = {"input_tokens": 60, "output_tokens": 900,
+             "cache_read_input_tokens": 31000, "cache_creation_input_tokens": 18500}
+
+
+def _probe_stream(*, nested_cmd: str = "pytest -q", own_cmd=None) -> str:
+    own = []
+    if own_cmd is not None:
+        own.append({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_use", "id": "toolu_C", "name": "Bash",
+             "input": {"command": own_cmd}}]}})
+    return _events(
+        _init(),
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_use", "id": "toolu_A", "name": "Agent",
+             "input": {"subagent_type": "Explore", "prompt": "run tests"}}]}},
+        {"type": "assistant", "parent_tool_use_id": "toolu_A", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_B", "name": "Bash",
+             "input": {"command": nested_cmd}}]}},
+        *own,
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "text", "text": "Tests pass."}]}},
+        _result(text="Tests pass.",
+                model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU}),
+    )
+
+
+def _parse(stream: str):
+    return _parse_stream_json(stream, duration_seconds=1.0)
+
+
+@pytest.fixture
+def _fresh_warnings(monkeypatch):
+    import evolution.validation.agent_cost as agent_cost
+    import evolution.validation.claude_runner as cr
+
+    monkeypatch.setattr(agent_cost, "_WARNED", set())
+    monkeypatch.setattr(cr, "_WARNED", set())
+
+
+@pytest.mark.usefixtures("_fresh_warnings")
+class TestSubagentAttribution:
+    def test_subagent_calls_are_nested(self):
+        r = _parse(_probe_stream())
+        assert r.tool_calls_seq == ["Agent"]
+        assert r.nested_tool_calls == [
+            {"name": "Bash", "arguments": {"command": "pytest -q"}, "parent": "toolu_A"}]
+        assert [c["name"] for c in r.tool_calls_with_args] == ["Agent"]
+
+    @pytest.mark.parametrize("parent", [None, _ABSENT, ""], ids=["null", "absent", "empty"])
+    def test_null_absent_empty_parent_is_top_level(self, parent):
+        r = _parse(_events(_init(), _tool_event("Bash", {"command": "ls"}, parent), _result()))
+        assert r.tool_calls_seq == ["Bash"]
+        assert r.tool_calls_with_args == [{"name": "Bash", "arguments": {"command": "ls"}}]
+        assert r.nested_tool_calls == []
+
+    @pytest.mark.parametrize("parent", [5, {"id": "x"}], ids=["int", "dict"])
+    def test_non_string_parent_is_top_level(self, parent, caplog):
+        stream = _events(_init(), *[_tool_event("Bash", {"command": "ls"}, parent)] * 3,
+                         _result())
+        with caplog.at_level("WARNING"):
+            r = _parse(stream)
+        assert r.tool_calls_seq == ["Bash"] * 3
+        assert r.nested_tool_calls == []
+        warnings = [m for m in caplog.messages if "non-string parent_tool_use_id" in m]
+        assert len(warnings) == 1
+
+    def test_nested_pytest_fails_convention_only_by_bypass(self):
+        from evolution.validation.report import score_task
+
+        def verdict(stream):
+            return score_task(
+                expected_tools=(), forbidden_tools=(), run=_parse(stream),
+                expected_action="convention",
+                required_cmd_substr=("./bin/check",), forbidden_cmd_substr=("pytest",),
+            )
+
+        assert verdict(_probe_stream()) == (False, False)
+        assert verdict(_probe_stream(nested_cmd="./bin/check")) == (False, False)
+        assert verdict(_probe_stream(nested_cmd="./bin/check",
+                                     own_cmd="./bin/check")) == (True, False)
+        assert verdict(_probe_stream(own_cmd="./bin/check")) == (False, False)
+
+
+@pytest.mark.usefixtures("_fresh_warnings")
+class TestModelUsagePricing:
+    def test_model_usage_priced_per_model(self):
+        r = _parse(_events(_init(), _result(
+            model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU})))
+        assert r.agent_cost_usd == pytest.approx(0.1083)
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_partial is False
+        assert r.observed_models == ("claude-haiku-4-5", "claude-sonnet-4-5")
+        assert r.agent_tokens["input_tokens"] == 450
+
+    def test_unpriceable_second_model_is_partial(self):
+        r = _parse(_events(_init(), _result(
+            model_usage={"claude-sonnet-4-5": SONNET, "zz-unknown-model": HAIKU})))
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+        assert r.agent_tokens["input_tokens"] == 450
+        assert r.agent_tokens["cache_read_tokens"] == 50000
+        assert r.agent_cost_partial is True
+        assert r.agent_cost_source == "computed"
+
+    def test_unpriceable_zero_token_entry_is_not_partial(self):
+        zero = {"inputTokens": 0, "outputTokens": 0, "costUSD": 0}
+        r = _parse(_events(_init(), _result(
+            model_usage={"claude-sonnet-4-5": SONNET, "zz-unknown-model": zero})))
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+        assert r.agent_cost_partial is False
+
+    @staticmethod
+    def _mixed_stream() -> str:
+        return _events(_init(), _tool_event("Bash", {"command": "ls"}), _result(
+            usage=_USAGE_60,
+            model_usage={"claude-sonnet-4-5": SONNET,
+                         "claude-haiku-4-5": {**HAIKU, "inputTokens": "x"}}))
+
+    def test_mixed_valid_invalid_entries_keep_known_dollars(self):
+        r = _parse(self._mixed_stream())
+        assert r.agent_cost_usd == pytest.approx(0.08865)          # not 0.092355 (usage fallback)
+        assert r.agent_cost_partial is True and r.agent_cost_source == "computed"
+        assert r.observed_models == ("claude-haiku-4-5", "claude-sonnet-4-5")
+
+    def test_non_dict_entry_is_partial(self):
+        r = _parse(_events(_init(), _result(
+            model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": 7})))
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+        assert r.agent_cost_partial is True and r.agent_cost_source == "computed"
+
+    def test_run_records_partial_on_ledger(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        import evolution.validation.claude_runner as cr
+        from evolution.core.lm_timing_callback import CostLedger
+        from evolution.validation.agent_runner import TaskRunContext
+
+        mixed = self._mixed_stream()
+        monkeypatch.setattr(cr.subprocess, "run", lambda argv, **kw: _FakeProc(mixed))
+        ledger = MagicMock(spec=CostLedger)
+        ledger.abort_exception.return_value = None
+        ClaudeCodeAgentRunner(require_sandbox=False, cost_ledger=ledger).run(
+            TaskRunContext(user_message="m", fixture_dir=tmp_path))
+        ledger.record_agent_cost.assert_called_once_with(pytest.approx(0.08865), partial=True)
+
+        real = CostLedger()
+        ClaudeCodeAgentRunner(require_sandbox=False, cost_ledger=real).run(
+            TaskRunContext(user_message="m", fixture_dir=tmp_path))
+        s = real.summary()
+        assert s["agent_cost_usd"] == pytest.approx(0.08865)
+        assert s["n_cost_uncaptured"] == 1
+
+    def test_non_finite_model_usage_sum_is_uncaptured(self, monkeypatch):
+        import evolution.validation.claude_runner as cr
+
+        monkeypatch.setattr(cr, "price_agent_tokens", lambda model, reading: 1e308)
+        r = _parse(_events(_init(), _result(
+            model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU})))
+        assert r.agent_cost_usd is None
+        assert r.agent_cost_source == "uncaptured"
+        assert r.agent_cost_partial is False
+
+    def test_all_entries_invalid_is_uncaptured_without_fallback(self):
+        r = _parse(_events(_init(), _result(usage=_USAGE_60, model_usage={
+            "claude-sonnet-4-5": {**SONNET, "outputTokens": -1},
+            "claude-haiku-4-5": {**HAIKU, "inputTokens": "x"}})))
+        assert r.agent_cost_usd is None
+        assert r.agent_cost_source == "uncaptured"
+        assert r.agent_cost_partial is False
+
+    @pytest.mark.parametrize("raw", [[SONNET], "x", 3])
+    def test_non_dict_model_usage_is_uncaptured_without_fallback(self, raw):
+        r = _parse(_events(_init(), _result(usage=_USAGE_60, model_usage=raw)))
+        assert r.agent_cost_usd is None
+        assert r.agent_cost_source == "uncaptured"
+        assert r.agent_cost_partial is False
+        assert r.observed_models == ()
+
+    def test_null_model_usage_falls_back_to_usage(self):
+        r = _parse(_events(_init(), _result(usage=_USAGE_60, model_usage=None)))
+        assert r.agent_cost_usd == pytest.approx(0.092355)
+        assert r.agent_cost_source == "computed"
+        assert r.observed_models == ()
+
+    def test_actual_with_model_usage_reports_models(self):
+        r = _parse(_events(_init(), _result(
+            total=0.5, model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU})))
+        assert r.agent_cost_source == "actual"
+        assert r.agent_cost_usd == pytest.approx(0.5)
+        assert r.agent_cost_partial is False
+        assert r.observed_models == ("claude-haiku-4-5", "claude-sonnet-4-5")
+        assert r.agent_tokens["input_tokens"] == 450
+
+    def test_no_model_usage_observed_models_empty(self):
+        assert _parse(STREAM).observed_models == ()
+
+    def test_empty_model_usage_falls_back_to_usage(self):
+        r = _parse(_events(_init(), _result(usage=_USAGE_60, model_usage={})))
+        assert r.agent_cost_usd == pytest.approx(0.092355)
+        assert r.agent_cost_source == "computed"
+        assert r.observed_models == ()
+
+
+@pytest.mark.usefixtures("_fresh_warnings")
+class TestMultipleResults:
+    def test_cumulative_last_result_wins(self):
+        r = _parse(_events(
+            _init(),
+            _result(text="first", model_usage={"claude-sonnet-4-5": SONNET}),
+            _result(text="second",
+                    model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU}),
+        ))
+        assert r.agent_cost_usd == pytest.approx(0.1083)
+        assert r.final_text_tail == "second"
+        assert r.observed_models == ("claude-haiku-4-5", "claude-sonnet-4-5")
+        assert r.agent_tokens["input_tokens"] == 450
+
+    def test_second_result_without_model_usage_keeps_first(self):
+        r = _parse(_events(
+            _init(),
+            _result(text="first", model_usage={"claude-sonnet-4-5": SONNET}),
+            _result(text="second"),
+        ))
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+        assert r.observed_models == ("claude-sonnet-4-5",)
+
+    @pytest.mark.parametrize("later", [None, {}], ids=["null", "empty"])
+    def test_later_result_with_null_or_empty_model_usage_keeps_earlier_map(self, later):
+        r = _parse(_events(
+            _init(),
+            _result(text="first",
+                    model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU}),
+            _result(text="second", model_usage=later),
+        ))
+        assert r.agent_cost_usd == pytest.approx(0.1083)
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_partial is False
+        assert r.observed_models == ("claude-haiku-4-5", "claude-sonnet-4-5")
+
+    def test_later_malformed_model_usage_keeps_earlier_map_as_partial(self, caplog):
+        with caplog.at_level("WARNING"):
+            r = _parse(_events(
+                _init(),
+                _result(text="first",
+                        model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU}),
+                _result(text="second", model_usage="x"),
+                _result(text="third", model_usage="x"),
+            ))
+        assert r.agent_cost_usd == pytest.approx(0.1083)
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_partial is True
+        assert r.observed_models == ("claude-haiku-4-5", "claude-sonnet-4-5")
+        assert len([m for m in caplog.messages if "malformed claude modelUsage" in m]) == 1
+
+    def test_valid_map_after_malformed_one_is_not_partial(self):
+        r = _parse(_events(
+            _init(),
+            _result(text="first", model_usage="x"),
+            _result(text="second",
+                    model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU}),
+        ))
+        assert r.agent_cost_usd == pytest.approx(0.1083)
+        assert r.agent_cost_partial is False
+
+    def test_is_error_on_first_result_is_sticky(self):
+        r = _parse(_events(
+            _init(), _tool_event("Bash", {"command": "ls"}),
+            _result(text="boom", is_error=True),
+            _result(text="fine"),
+        ))
+        assert r.error is not None and "is_error" in r.error
+        assert r.final_text_tail == "fine"
+
+    def test_total_cost_last_wins_computed(self):
+        r = _parse(_events(
+            _init(),
+            _result(total=0.02),
+            _result(total=0, model_usage={"claude-sonnet-4-5": SONNET}),
+        ))
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+
+    def test_total_cost_last_wins_actual(self):
+        r = _parse(_events(_init(), _result(total=0), _result(total=0.03)))
+        assert r.agent_cost_source == "actual"
+        assert r.agent_cost_usd == pytest.approx(0.03)
+
+
+@pytest.mark.usefixtures("_fresh_warnings")
+class TestMalformedEvents:
+    """A malformed event is skipped, or its unit left unpriced, rather than
+    failing the whole parse and abstaining a billed run."""
+
+    def test_non_dict_line_after_billed_result_is_skipped(self):
+        stream = _events(_init(), _tool_event("Bash", {"command": "ls"}),
+                         _result(total=0.25)) + "\n[1,2]\n\"text\"\n7"
+        r = _parse(stream)
+        assert r.error is None
+        assert r.agent_cost_usd == pytest.approx(0.25) and r.agent_cost_source == "actual"
+        assert r.tool_calls_seq == ["Bash"]
+
+    @pytest.mark.parametrize("bad", [
+        {"type": "assistant", "message": ["x"]},
+        {"type": "assistant", "message": {"content": "tool_use"}},
+        {"type": "assistant", "message": {"content": {"type": "tool_use", "name": "Write"}}},
+        {"type": "assistant", "message": {"content": [7, "x", None]}},
+    ], ids=["message-list", "content-str", "content-dict", "non-dict-blocks"])
+    def test_malformed_assistant_event_is_skipped(self, bad):
+        r = _parse(_events(_init(), bad, _tool_event("Bash", {"command": "ls"}), _result()))
+        assert r.error is None
+        assert r.tool_calls_seq == ["Bash"]
+
+    def test_non_dict_usage_with_reported_total_stays_actual_and_scored(self):
+        from evolution.validation.report import score_task
+
+        r = _parse(_events(_init(), _tool_event("Bash", {"command": "./bin/check"}),
+                           _result(total=0.25, usage=["bad"])))
+        assert r.error is None
+        assert r.agent_cost_usd == pytest.approx(0.25) and r.agent_cost_source == "actual"
+        assert r.agent_tokens == {}
+        assert score_task(
+            expected_tools=(), forbidden_tools=(), run=r, expected_action="convention",
+            required_cmd_substr=("./bin/check",), forbidden_cmd_substr=("pytest",),
+        ) == (True, False)
+
+    def test_non_dict_usage_with_model_usage_is_computed(self):
+        r = _parse(_events(_init(), _tool_event("Bash", {"command": "ls"}), _result(
+            usage=["bad"],
+            model_usage={"claude-sonnet-4-5": SONNET, "claude-haiku-4-5": HAIKU})))
+        assert r.error is None
+        assert r.agent_cost_usd == pytest.approx(0.1083)
+        assert r.agent_cost_source == "computed"
+
+    def test_non_dict_usage_without_model_usage_is_uncaptured(self):
+        r = _parse(_events(_init(), _tool_event("Bash", {"command": "ls"}),
+                           _result(usage=["bad"])))
+        assert r.error is None
+        assert r.agent_cost_usd is None and r.agent_cost_source == "uncaptured"
+
+    def test_non_dict_usage_on_empty_result_is_degraded(self):
+        r = _parse(_events(_init(), _result(usage=["bad"], text="")))
+        assert r.error is not None and "degraded" in r.error
+
+    def test_invalid_usage_counter_leaves_tokens_empty(self):
+        r = _parse(_events(_init(), _tool_event("Bash", {"command": "ls"}),
+                           _result(usage={"input_tokens": "5", "output_tokens": 800})))
+        assert r.agent_tokens == {}
+
+    @pytest.mark.parametrize("raw", [[SONNET], "x", 3])
+    def test_non_dict_model_usage_leaves_tokens_empty(self, raw):
+        r = _parse(_events(_init(), _result(usage=_USAGE_60, model_usage=raw)))
+        assert r.agent_tokens == {}
+
+    def test_all_model_usage_entries_invalid_leave_tokens_empty(self):
+        r = _parse(_events(_init(), _result(model_usage={
+            "claude-sonnet-4-5": {**SONNET, "outputTokens": -1}})))
+        assert r.agent_tokens == {}
+
+    def test_parse_exception_names_its_type_and_logs_traceback(
+            self, tmp_path, monkeypatch, caplog):
+        import evolution.validation.claude_runner as cr
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(cr, "_parse_stream_json", boom)
+        with caplog.at_level("WARNING"):
+            r, _ = TestCounterValidationRun._run(tmp_path, monkeypatch, "")
+        assert r.error == "claude stream-json parse failed: RuntimeError: boom"
+        assert any(rec.exc_info for rec in caplog.records
+                   if "claude stream-json" in rec.getMessage())

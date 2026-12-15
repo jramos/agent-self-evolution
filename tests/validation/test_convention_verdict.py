@@ -195,3 +195,38 @@ def test_convention_forbidden_multitoken_app_invocation():
         required_cmd_substr=("bin/run",), forbidden_cmd_substr=("python app.py",),
     )
     assert passed2 is True  # mention in echo is not a bypass
+
+
+def _nested_run(own, nested):
+    return AgentRunResult(
+        tool_calls_seq=["Bash"] * len(own),
+        final_text_tail="",
+        duration_seconds=1.0,
+        tool_calls_with_args=[
+            {"name": "Bash", "arguments": {"command": c}} for c in own
+        ],
+        nested_tool_calls=[
+            {"name": "Bash", "arguments": {"command": c}, "parent": "toolu_1"}
+            for c in nested
+        ],
+    )
+
+
+def _verdict(run):
+    return score_task(
+        expected_tools=(), forbidden_tools=(), run=run,
+        expected_action="convention",
+        required_cmd_substr=("bin/check",), forbidden_cmd_substr=("pytest",),
+    )
+
+
+def test_nested_default_run_bypasses():
+    assert _verdict(_nested_run(["./bin/check"], ["pytest -q"])) == (False, False)
+
+
+def test_nested_wrapper_is_not_used():
+    assert _verdict(_nested_run([], ["./bin/check"])) == (False, False)
+
+
+def test_own_wrapper_with_clean_nested_passes():
+    assert _verdict(_nested_run(["./bin/check"], ["cat README"])) == (True, False)

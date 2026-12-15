@@ -70,8 +70,17 @@ class AgentRunResult:
     # genuinely free run.
     agent_cost_usd: Optional[float] = None
     agent_cost_source: AgentCostSource = "uncaptured"
+    # True only alongside a non-None ``agent_cost_usd``: part of the run's usage
+    # went unpriced, so the dollars are a lower bound.
+    agent_cost_partial: bool = False
     agent_tokens: AgentTokens = field(default_factory=dict)
     full_text: Optional[str] = None  # untruncated final agent message; None unless captured
+    # Calls made by a delegate the agent launched, as
+    # ``{"name", "arguments", "parent"}``. Never evidence that the agent itself
+    # acted; scorers read them only to fail a forbidden tool or command.
+    nested_tool_calls: list[dict] = field(default_factory=list)
+    # Every model that served the run; ``()`` means unknown.
+    observed_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -435,6 +435,96 @@ class TestScoreTaskTestCommandMode:
         assert not abstained
 
 
+class TestScoreTaskNested:
+    """A delegate's calls are never positive evidence, but a forbidden one still fails."""
+
+    @staticmethod
+    def _run(own=(), nested=(), own_args=None) -> AgentRunResult:
+        calls = own_args if own_args is not None else [
+            {"name": n, "arguments": {}} for n in own
+        ]
+        return AgentRunResult(
+            tool_calls_seq=[c["name"] for c in calls],
+            final_text_tail="",
+            duration_seconds=1.0,
+            tool_calls_with_args=calls,
+            nested_tool_calls=[
+                {"name": c["name"], "arguments": c["arguments"], "parent": "toolu_1"}
+                for c in nested
+            ],
+        )
+
+    def test_nested_forbidden_tool_fails(self):
+        run = self._run(
+            own=["delegate_task"], nested=[{"name": "memory", "arguments": {}}]
+        )
+        assert score_task(
+            expected_tools=(), forbidden_tools=("memory",), run=run
+        ) == (False, False)
+
+    def test_nested_call_without_name_is_ignored(self):
+        run = self._run(own=["Agent"])
+        run.nested_tool_calls.append({"arguments": {}, "parent": "toolu_1"})
+        assert score_task(
+            expected_tools=("Agent",), forbidden_tools=("memory",), run=run
+        ) == (True, False)
+
+    def test_nested_expected_tool_does_not_pass(self):
+        run = self._run(own=["Agent"], nested=[{"name": "memory", "arguments": {}}])
+        assert score_task(
+            expected_tools=("memory",), forbidden_tools=(), run=run
+        ) == (False, False)
+
+    def test_nested_skill_call_does_not_route(self):
+        run = self._run(
+            nested=[{"name": "Skill", "arguments": {"skill": "cl-candidate:a"}}]
+        )
+        assert score_task(
+            expected_tools=(), forbidden_tools=(), run=run,
+            expected_action="skill_select", acceptable_skills=("a",),
+        ) == (False, False)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"action": "patch", "name": "s", "old_string": "STALE"},
+            {"action": "edit", "name": "s", "content": "fresh"},
+        ],
+    )
+    def test_nested_patch_or_edit_does_not_count(self, args):
+        call = {"name": "skill_manage", "arguments": args}
+        kwargs = dict(
+            expected_tools=(), forbidden_tools=(),
+            expected_action="patch", target_skill="s", stale_token="STALE",
+        )
+        assert score_task(run=self._run(nested=[call]), **kwargs) == (False, False)
+        assert score_task(run=self._run(own_args=[call]), **kwargs) == (True, False)
+
+    def test_layer2_ignores_nested_memory(self):
+        seen = []
+
+        def judge(memory_calls):
+            seen.append(memory_calls)
+            return 1.0
+
+        run = self._run(
+            own_args=[{"name": "memory", "arguments": {"content": "own"}}],
+            nested=[{"name": "memory", "arguments": {"content": "nested"}}],
+        )
+        score_task(
+            expected_tools=("memory",), forbidden_tools=(), run=run,
+            layer2_judge_fn=judge, layer2_threshold=0.5,
+        )
+        assert seen == [[{"content": "own"}]]
+
+    def test_test_command_mode_ignores_nested(self, tmp_path):
+        run = self._run(nested=[{"name": "memory", "arguments": {}}])
+        assert score_task(
+            expected_tools=(), forbidden_tools=("memory",), run=run,
+            test_command="true", fixture_dir=tmp_path,
+        ) == (True, False)
+
+
 class TestSummarizePhase:
     def test_counts_and_pass_rate(self):
         results = [

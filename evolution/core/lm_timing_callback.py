@@ -498,18 +498,21 @@ class CostLedger:
                     model, ceiling,
                 )
 
-    def record_agent_cost(self, usd: Optional[float]) -> None:
-        """Record cost from an agent run captured out-of-process (state.db).
+    def record_agent_cost(self, usd: Optional[float], *, partial: bool = False) -> None:
+        """Record cost from an agent run captured out-of-process by an agent runner.
 
         ``usd is None`` means the run completed but its cost is uncaptured: the
         run is counted and the uncaptured counter is incremented, but $0 is added
         toward the ceiling (the recorded total becomes a lower bound). A non-None
         ``usd`` — including a genuine ``0.0`` — is added to the agent total.
+        ``partial=True`` with a non-None ``usd`` means some of the run's usage
+        could not be priced: the known dollars are a lower bound, still added
+        toward the ceiling, and the run is also counted as uncaptured.
 
-        The producer guarantees ``usd is None`` ⟺ the cost is uncaptured, so the
-        sentinel never appears in control flow. After recording, the combined
-        ceiling (in-process LM cost + agent cost) is re-checked and the abort flag
-        set if exceeded.
+        The producer passes ``usd=None`` only when nothing could be priced; a
+        partial run (``partial=True``) has a non-None ``usd`` and is also counted
+        uncaptured. After recording, the combined ceiling (in-process LM cost +
+        agent cost) is re-checked and the abort flag set if exceeded.
         """
         with self._lock:
             self._n_agent_runs += 1
@@ -517,6 +520,8 @@ class CostLedger:
                 self._n_cost_uncaptured += 1
             else:
                 self._agent_cost_usd += usd
+                if partial:
+                    self._n_cost_uncaptured += 1
             if self._ceiling_usd is not None and not self._abort_requested:
                 if self._combined_total() > self._ceiling_usd:
                     self._abort_requested = True

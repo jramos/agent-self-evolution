@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -37,8 +38,6 @@ import time
 from pathlib import Path
 from typing import Optional
 
-import litellm
-
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostLedger,
@@ -48,6 +47,13 @@ from evolution.core.sandbox import (  # noqa: F401 — re-exported at its histor
     macos_write_sandbox_profile as _macos_write_sandbox_profile,
     sandbox_available,
     wrap_argv,
+)
+from evolution.validation.agent_cost import (
+    INVALID,
+    UsageReading,
+    price_agent_tokens,
+    read_usd,
+    warn_invalid_usd,
 )
 from evolution.validation.agent_runner import (
     CANDIDATE_PLUGIN_NAME,
@@ -79,6 +85,7 @@ _LIMIT_STUB_RE = re.compile(
 # Stubs in a row mean the backend is rate-limited; every further run would abstain.
 _MAX_CONSECUTIVE_STUBS = 3
 _STUB_ERROR_PREFIX = "claude returned a usage-limit/overload stub"
+_WARNED: set[str] = set()
 
 
 class ClaudeCodeAgentRunner:
@@ -183,16 +190,26 @@ class ClaudeCodeAgentRunner:
                     error=f"claude command not found: {exc}",
                 )
             else:
-                result = _parse_stream_json(
-                    proc.stdout, duration_seconds=time.time() - start,
-                    stderr_tail=proc.stderr[-500:],
-                )
+                try:
+                    result = _parse_stream_json(
+                        proc.stdout, duration_seconds=time.time() - start,
+                        stderr_tail=proc.stderr[-500:],
+                    )
+                except Exception as exc:  # noqa: BLE001 — a billed run must still be metered
+                    logger.warning("failed to parse claude stream-json: %s", exc, exc_info=True)
+                    result = AgentRunResult(
+                        tool_calls_seq=[], final_text_tail="",
+                        duration_seconds=time.time() - start,
+                        error=f"claude stream-json parse failed: {type(exc).__name__}: {exc}",
+                    )
         finally:
             shutil.rmtree(home, ignore_errors=True)
         # Record + enforce the cost ceiling eagerly: Layer-1/convention scoring
         # makes no in-process LM call, so the BaseLM.__call__ guard would never
         # fire for an agent-cost overrun. Check + raise here instead.
-        self.cost_ledger.record_agent_cost(result.agent_cost_usd)
+        self.cost_ledger.record_agent_cost(
+            result.agent_cost_usd, partial=result.agent_cost_partial
+        )
         exc = self.cost_ledger.abort_exception()
         if exc is not None:
             raise exc
@@ -262,26 +279,58 @@ class ClaudeCodeAgentRunner:
         return claude_argv
 
 
+def _warn_once(key: str, message: str, value: object) -> None:
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    logger.warning(message, value)
 
 
-def _price_from_tokens(model: Optional[str], tokens: dict) -> Optional[float]:
-    """Compute USD cost from token counts via litellm when the agent reported $0.
+def _warn_non_str_parent(value: object) -> None:
+    _warn_once(
+        "parent_tool_use_id",
+        "non-string parent_tool_use_id=%r in claude stream-json; "
+        "its tool calls are counted as the agent's own", value,
+    )
 
-    Returns None when the model is unknown/unpriced or token counts are zero, so a
-    truly-uncaptured run stays flagged rather than being faked as $0. Mirrors the
-    Hermes runner's fallback for subscription/OAuth runs (which report $0 cost)."""
-    if not model:
-        return None
-    inp = tokens.get("input_tokens") or 0
-    out = tokens.get("output_tokens") or 0
-    if inp + out == 0:
-        return None
-    try:
-        pin, pout = litellm.cost_per_token(model=model, prompt_tokens=inp, completion_tokens=out)
-        total = pin + pout
-        return total if total > 0 else None
-    except Exception:  # noqa: BLE001 — litellm raises widely for unknown models
-        return None
+
+def _price_model_usage(model_usage: dict) -> tuple[float | None, bool, dict[str, int]]:
+    """Price a ``modelUsage`` map model by model.
+
+    Returns ``(usd, partial, tokens)``: ``usd`` sums the entries that priced
+    (``None`` when none did); ``partial`` means some entry was unreadable, or
+    had tokens but no price, so ``usd`` is a lower bound; ``tokens`` sums every
+    readable entry, priced or not, and is empty when no entry is readable.
+    ``costUSD`` is never read.
+    """
+    usd: float | None = None
+    partial = False
+    readable = False
+    tokens = UsageReading()
+    for model, entry in model_usage.items():
+        if not isinstance(entry, dict):
+            partial = True
+            continue
+        reading = UsageReading.from_counts(
+            input_tokens=entry.get("inputTokens"),
+            output_tokens=entry.get("outputTokens"),
+            cache_read_tokens=entry.get("cacheReadInputTokens"),
+            cache_write_tokens=entry.get("cacheCreationInputTokens"),
+        )
+        if reading.invalid:
+            partial = True
+            continue
+        readable = True
+        tokens = tokens + reading
+        priced = price_agent_tokens(model, reading)
+        if priced is None:
+            if reading.total() > 0:
+                partial = True
+            continue
+        usd = (usd or 0.0) + priced
+    if usd is not None and not math.isfinite(usd):
+        usd = None
+    return usd, partial and usd is not None, tokens.as_tokens() if readable else {}
 
 
 def _parse_stream_json(
@@ -290,15 +339,36 @@ def _parse_stream_json(
     """Parse ``claude -p --output-format stream-json`` events into an AgentRunResult.
 
     Events: ``system/init`` (model), ``assistant`` (content blocks incl. ``tool_use``),
-    and a final ``result`` (total_cost_usd, usage, final text, is_error). Cost resolves
-    actual(>0) → litellm-computed-from-tokens → uncaptured (a billed subscription run
-    reports $0, so we price it from tokens rather than silently counting it free).
+    and ``result`` (total_cost_usd, usage, modelUsage, final text, is_error). An
+    ``assistant`` event with a non-empty string ``parent_tool_use_id`` was forwarded
+    from a subagent, so its tool calls go to ``nested_tool_calls``.
+
+    A result's totals are cumulative, so the last result wins and none is summed;
+    a later result without a non-empty ``modelUsage`` map keeps the earlier map, and
+    ``is_error`` stays set once any result carries it. Cost resolves actual (finite,
+    >0) → computed → uncaptured. With a non-empty ``modelUsage`` map, computed prices
+    each billed model (subagents and side calls included) and never falls back to
+    ``usage``, which covers the main loop only; an unreadable entry, or one with
+    tokens but no price, keeps its siblings' dollars and marks the run partial, and
+    if no entry prices the run is uncaptured. Without a map, the ``usage`` block is
+    priced at the init model. A billed subscription run reports $0, so it is priced
+    from tokens rather than silently counted free.
+
+    A line that is not a JSON object, or an assistant event whose ``message``,
+    ``content`` or content block has the wrong shape, is skipped. A ``usage`` block
+    that is not an object is an unreadable unit: never priced, and unknown to the
+    degraded check. A ``modelUsage`` value that is not an object is malformed: an
+    earlier map is kept and the run marked partial; without one the run is
+    uncaptured with no ``usage`` fallback.
     """
     tool_calls_seq: list[str] = []
     tool_calls_with_args: list[dict] = []
+    nested_tool_calls: list[dict] = []
     final_text = ""
-    cost: Optional[float] = None
-    tokens: dict = {}
+    last_total: object = None
+    last_usage: object = None
+    last_model_usage: dict | None = None
+    model_usage_malformed = False
     model_name: Optional[str] = None
     err: Optional[str] = None
     saw_result = False
@@ -311,51 +381,101 @@ def _parse_stream_json(
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(ev, dict):
+            continue
         etype = ev.get("type")
         if etype == "system" and ev.get("subtype") == "init":
             model_name = ev.get("model") or model_name
         elif etype == "assistant":
-            for block in (ev.get("message") or {}).get("content") or []:
+            parent = ev.get("parent_tool_use_id")
+            if parent is not None and not isinstance(parent, str):
+                _warn_non_str_parent(parent)
+            nested_under = parent if isinstance(parent, str) and parent else None
+            message = ev.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            for block in content if isinstance(content, list) else []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     name = block.get("name")
                     if name:
-                        tool_calls_seq.append(str(name))
                         args = block.get("input")
-                        tool_calls_with_args.append(
-                            {"name": str(name),
-                             "arguments": args if isinstance(args, dict) else {}}
-                        )
+                        call = {"name": str(name),
+                                "arguments": args if isinstance(args, dict) else {}}
+                        if nested_under is not None:
+                            nested_tool_calls.append({**call, "parent": nested_under})
+                        else:
+                            tool_calls_seq.append(str(name))
+                            tool_calls_with_args.append(call)
         elif etype == "result":
             saw_result = True
             final_text = str(ev.get("result") or "")
-            cost = ev.get("total_cost_usd")
-            u = ev.get("usage") or {}
-            tokens = {
-                "input_tokens": u.get("input_tokens", 0),
-                "output_tokens": u.get("output_tokens", 0),
-                "cache_read_tokens": u.get("cache_read_input_tokens", 0),
-                "cache_write_tokens": u.get("cache_creation_input_tokens", 0),
-            }
+            last_total = ev.get("total_cost_usd")
+            last_usage = ev.get("usage")
+            model_usage = ev.get("modelUsage")
+            if isinstance(model_usage, dict):
+                if model_usage:
+                    last_model_usage = model_usage
+                    model_usage_malformed = False
+            elif model_usage is not None:
+                _warn_once("modelUsage", "malformed claude modelUsage=%r; ignored", model_usage)
+                model_usage_malformed = True
             if ev.get("is_error"):
                 err = f"claude result is_error: {final_text[:200]}"
+
+    reading = UsageReading()
+    tokens: dict = {}
+    if saw_result:
+        if last_usage is None or isinstance(last_usage, dict):
+            u = last_usage or {}
+            reading = UsageReading.from_counts(
+                input_tokens=u.get("input_tokens"),
+                output_tokens=u.get("output_tokens"),
+                cache_read_tokens=u.get("cache_read_input_tokens"),
+                cache_write_tokens=u.get("cache_creation_input_tokens"),
+            )
+        else:
+            _warn_once("usage", "malformed claude usage=%r; that usage is left unpriced",
+                       last_usage)
+            reading = UsageReading(invalid=True)
+        tokens = {} if reading.invalid else reading.as_tokens()
 
     if err is None and not saw_result:
         err = f"no result event in claude stream-json output (stderr: {stderr_tail[:200]})"
     # Degraded/empty completion (transport drop, interrupted run): a result event
     # that produced no tools, no text, and no tokens is not artifact-quality
-    # evidence — abstain rather than score it as a (false) loss/pass.
+    # evidence — abstain rather than score it as a (false) loss/pass. An invalid
+    # counter is unknown rather than zero, so it cannot vouch for the run.
     if err is None and not tool_calls_seq and not final_text.strip() \
-            and (tokens.get("input_tokens", 0) + tokens.get("output_tokens", 0)) == 0:
+            and (reading.invalid or reading.total() == 0):
         err = "claude returned an empty/degraded result (no tools, text, or tokens)"
     # A usage-limit or overload reply is a normal-looking result with no tool calls;
     # scored as-is it fails every positive and passes every negative routing task.
     if err is None and not tool_calls_seq and _LIMIT_STUB_RE.search(final_text.strip()):
         err = f"{_STUB_ERROR_PREFIX}: {final_text.strip()[:120]}"
 
-    if cost is not None and cost > 0:
-        agent_cost, source = cost, "actual"
+    observed_models: tuple[str, ...] = ()
+    mu_usd: float | None = None
+    mu_partial = False
+    has_model_usage = last_model_usage is not None or model_usage_malformed
+    if last_model_usage is not None:
+        observed_models = tuple(sorted(str(k) for k in last_model_usage))
+        mu_usd, mu_partial, tokens = _price_model_usage(last_model_usage)
+        # Spend the malformed later map may have added is unknown, so the earlier
+        # map's dollars are only a lower bound.
+        mu_partial = mu_partial or (model_usage_malformed and mu_usd is not None)
+    elif model_usage_malformed:
+        tokens = {}
+
+    reported_usd = read_usd(last_total)
+    if reported_usd is INVALID:
+        warn_invalid_usd("total_cost_usd", last_total)
+    partial = False
+    if isinstance(reported_usd, float) and reported_usd > 0:
+        agent_cost, source = reported_usd, "actual"
+    elif has_model_usage:
+        agent_cost, partial = mu_usd, mu_partial
+        source = "computed" if agent_cost is not None else "uncaptured"
     else:
-        computed = _price_from_tokens(model_name, tokens)
+        computed = price_agent_tokens(model_name, reading)
         agent_cost, source = (computed, "computed") if computed is not None else (None, "uncaptured")
 
     return AgentRunResult(
@@ -367,6 +487,9 @@ def _parse_stream_json(
         tool_calls_with_args=tool_calls_with_args,
         agent_cost_usd=agent_cost,
         agent_cost_source=source,  # type: ignore[arg-type]
+        agent_cost_partial=partial,
         agent_tokens=tokens,
         full_text=final_text,
+        nested_tool_calls=nested_tool_calls,
+        observed_models=observed_models,
     )

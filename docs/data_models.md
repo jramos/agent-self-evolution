@@ -445,7 +445,7 @@ Written when a cost ceiling is set and either cumulative cost exceeds it (`reaso
     "total_usd": 0.524,                          // in-process LM cost only
     "agent_cost_usd": 0.0,
     "n_agent_runs": 0,
-    "n_cost_uncaptured": 0,                      // agent runs with no priceable cost
+    "n_cost_uncaptured": 0,                      // agent runs with no, or only partly, priceable cost
     "n_lm_cost_uncaptured": 0,                   // in-process LM calls litellm could not price
     "n_stale_records_dropped": 0,                // records from an overlapping earlier run, discarded
     "total_cost_usd": 0.524,                     // total_usd + agent_cost_usd: what the ceiling meters

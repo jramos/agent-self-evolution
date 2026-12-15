@@ -479,6 +479,25 @@ class TestAgentCostCapture:
         assert summary["agent_cost_usd"] == 0.0
         assert summary["total_cost_usd"] == 0.0
 
+    def test_partial_adds_dollars_and_counts_uncaptured(self):
+        ledger = CostLedger()
+        ledger.record_agent_cost(0.02, partial=True)
+        summary = ledger.summary()
+        assert summary["agent_cost_usd"] == 0.02
+        assert summary["n_cost_uncaptured"] == 1
+        assert summary["n_agent_runs"] == 1
+
+    def test_partial_trips_ceiling(self):
+        ledger = CostLedger()
+        ledger.set_ceiling(0.01)
+        ledger.record_agent_cost(0.02, partial=True)
+        assert ledger.get_abort_state() is not None
+
+    def test_partial_none_counts_once(self):
+        ledger = CostLedger()
+        ledger.record_agent_cost(None, partial=True)
+        assert ledger.summary()["n_cost_uncaptured"] == 1
+
     def test_agent_cost_alone_trips_ceiling(self):
         ledger = CostLedger()
         ledger.set_ceiling(0.05)
