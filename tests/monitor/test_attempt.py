@@ -30,9 +30,31 @@ class TestAttempt:
                            cost_summary=lambda: {"total_usd": 0.0})
         rows = {r["fix_sha"]: r for r in payload["candidates"]}
         assert rows["sha1"]["attempt"] == {
-            "status": "attempted", "correct_seeds": 3, "seeds": 3, "deploy_reachable": True}
+            "status": "attempted", "correct_seeds": 3, "seeds": 3, "deploy_reachable": True,
+            "gate_schema_version": "2"}
         assert rows["sha2"]["attempt"]["status"] == "not_valid"
         assert payload["cost_summary"] == {"total_usd": 0.0}
+
+    def test_attempt_rows_record_the_gate_schema(self):
+        from evolution.core.lm_timing_callback import CostCeilingExceeded
+
+        payload = _payload()
+        canned = {"sha1": OrganismResult("tools/a.py", "sha1", [True]),
+                  "sha2": Skip("not_valid")}
+        attempt_candidates(Path("/r"), [_C1, _C2], payload,
+                           organism_runner=lambda repo, c: canned[c.fix_sha],
+                           cost_summary=lambda: {})
+        for row in payload["candidates"]:
+            assert row["attempt"]["gate_schema_version"] == "2"
+
+        capped = _payload()
+
+        def runner(repo, c):
+            raise CostCeilingExceeded(99.0, 1.0)
+
+        attempt_candidates(Path("/r"), [_C1], capped, organism_runner=runner,
+                           cost_summary=lambda: {})
+        assert capped["candidates"][0]["attempt"]["gate_schema_version"] == "2"
 
     def test_cost_ceiling_stops_and_marks(self):
         from evolution.core.lm_timing_callback import CostCeilingExceeded
@@ -45,7 +67,8 @@ class TestAttempt:
                            organism_runner=runner, cost_summary=lambda: {})
         rows = {r["fix_sha"]: r for r in payload["candidates"]}
         assert rows["sha1"]["attempt"] == {
-            "status": "cost_ceiling", "abort_reason": "cost_ceiling_exceeded"}
+            "status": "cost_ceiling", "abort_reason": "cost_ceiling_exceeded",
+            "gate_schema_version": "2"}
         assert "attempt" not in rows["sha2"]  # broke before reaching the second
 
     def test_unpriced_abort_marks_reason_and_model(self):
@@ -60,7 +83,7 @@ class TestAttempt:
         rows = {r["fix_sha"]: r for r in payload["candidates"]}
         assert rows["sha1"]["attempt"] == {
             "status": "cost_ceiling", "abort_reason": "unpriced_model",
-            "unpriced_model": "qwen3-8b"}
+            "unpriced_model": "qwen3-8b", "gate_schema_version": "2"}
 
 
 def _unpriced():
