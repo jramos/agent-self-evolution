@@ -46,6 +46,12 @@ from tests.hermes_state_db import (
     state_db_of_kind,
     write_legacy_session,
 )
+from tests.core.test_lm_integrity_roles import (  # noqa: F401 — fixture used by name
+    TOOL_RELEVANCE_CONTENT,
+    lm_seam,
+    reply,
+    resolved_lm,
+)
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
 
@@ -1159,6 +1165,30 @@ class TestToolLineageMining:
 
 
 _CANDIDATE = {"task_input": "Find Python tests", "invoked_tool": "search_files", "source": "hermes"}
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_truncated_relevance_reply_is_judge_error(manifest):
+    """An agreeing verdict that stopped at its output cap is a judge error, not
+    a kept example."""
+    resolved = resolved_lm(reply("length", TOOL_RELEVANCE_CONTENT))
+    with patch("evolution.tools.session_mining.resolve_default_lm", return_value=resolved):
+        examples, drops = ToolRelevanceFilter("openai/gpt-4.1", manifest).filter_and_score(
+            [dict(_CANDIDATE)], max_examples=10,
+        )
+    assert examples == []
+    assert drops["judge_error"] == 1
+
+
+@pytest.mark.usefixtures("lm_seam")
+def test_unverified_relevance_reply_is_judge_error(manifest):
+    resolved = resolved_lm(reply("content_filter", TOOL_RELEVANCE_CONTENT))
+    with patch("evolution.tools.session_mining.resolve_default_lm", return_value=resolved):
+        examples, drops = ToolRelevanceFilter("openai/gpt-4.1", manifest).filter_and_score(
+            [dict(_CANDIDATE)], max_examples=10,
+        )
+    assert examples == []
+    assert drops["judge_error"] == 1
 
 
 class TestMalformedToolScorerReply:
