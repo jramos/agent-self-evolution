@@ -35,6 +35,7 @@ from evolution.skills.evolve_skill import (
     main as evolve_skill_cli,
 )
 from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDatasetBuilder
+from evolution.core.deploy_target import text_sha256
 from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.split_snapshot import RecordedSplit, SplitDriftError, split_drift
 from evolution.core.deletion_report import build_deletion_report
@@ -304,6 +305,29 @@ class TestGrowthGateDecisionSchema:
         assert loaded["regression_guard"]["per_task"]["t1"] == {
             "baseline": [3, 3], "candidate": [0, 3],
         }
+
+    @pytest.mark.parametrize("evolved_mean, has_block", [(0.5, True), (0.0, False)])
+    def test_deploy_target_only_on_deploy_payloads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evolved_mean: float, has_block: bool,
+    ):
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+        from tests.skills.test_evolve_skill_deletion_report import _GUTTED_BODY, _run_healthy
+
+        skills_root = tmp_path / "skills"
+        (skills_root / "demo-skill").mkdir(parents=True)
+        (skills_root / "demo-skill" / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
+        )
+        monkeypatch.chdir(tmp_path)
+        _run_healthy(skills_root, _GUTTED_BODY, evolved_mean=evolved_mean)
+
+        loaded = _latest_gate_decision(tmp_path)
+        assert loaded["schema_version"] == "5"
+        assert ("deploy_target" in loaded) is has_block
+        if has_block:
+            assert set(loaded["deploy_target"]) == {
+                "unit", "path", "read_sha256", "checks", "refused",
+            }
 
     def test_cl_eval_incomplete_stage_keys(self, tmp_path: Path):
         sat_report = SimpleNamespace(
@@ -968,9 +992,9 @@ class TestDeployAutomation:
         source.parent.mkdir(parents=True)
         source.write_text("original body\n")
 
-        ok = _apply_in_place(source, "evolved body\n")
-
-        assert ok is True
+        assert _apply_in_place(
+            source, "evolved body\n", expected_sha256=text_sha256("original body\n"),
+        ) == "applied"
         assert source.read_text() == "evolved body\n"
 
     def test_apply_skips_claude_code_cache(self, tmp_path: Path):
@@ -989,9 +1013,9 @@ class TestDeployAutomation:
         cache_path.parent.mkdir(parents=True)
         cache_path.write_text("original")
 
-        ok = _apply_in_place(cache_path, "evolved")
-
-        assert ok is False
+        assert _apply_in_place(
+            cache_path, "evolved", expected_sha256=text_sha256("original"),
+        ) == "skipped_plugin_cache"
         assert cache_path.read_text() == "original"
 
 

@@ -8,13 +8,16 @@ Usage:
 import difflib
 import json
 import logging
+import os
 import random
+import shutil
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import click
 import dspy
@@ -40,6 +43,17 @@ from evolution.core.saturation_check import (
 from evolution.core.cost_advisor import (
     find_cheaper_alternative as _find_cheaper_alternative,
     render_suggestion_panel as _render_cost_suggestion_panel,
+)
+from evolution.core.deploy_target import (
+    EXIT_DEPLOY_TARGET_CHANGED,
+    DeployRefused,
+    attempt_deploy_write,
+    deploy_target_block,
+    record_check,
+    render_refusal,
+    require_path_unchanged,
+    text_sha256,
+    whole_file_renderer,
 )
 from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import (
@@ -805,13 +819,16 @@ def _load_behavioral_examples_from_suite(
     return build_behavioral_examples(suite, task_field="task_input")
 
 
-def _apply_in_place(skill_path: Path, evolved_full: str) -> bool:
-    """Overwrite ``skill_path`` with ``evolved_full``.
+def _apply_in_place(
+    skill_path: Path, evolved_full: str, *, expected_sha256: str
+) -> Literal["applied", "skipped_plugin_cache"]:
+    """Replace ``skill_path`` with ``evolved_full`` if it still has the text
+    the run scored (``expected_sha256``).
 
-    Returns True on success, False when the destination is under
-    ``~/.claude/plugins/cache`` (Claude Code's plugin cache, which is
-    externally managed) — in that case the file is left untouched and a
-    warning is logged.
+    Returns ``"skipped_plugin_cache"`` without touching the file when it is
+    under ``~/.claude/plugins/cache`` (Claude Code's plugin cache, which is
+    externally managed) and logs a warning. Raises ``DeployTargetChanged``
+    when the file changed, was deleted or no longer decodes since the read.
     """
     if _is_claude_code_plugin_cache_path(skill_path):
         logging.getLogger(__name__).warning(
@@ -820,9 +837,27 @@ def _apply_in_place(skill_path: Path, evolved_full: str) -> bool:
             "Claude Code and writing to them is unsafe.",
             skill_path,
         )
-        return False
-    skill_path.write_text(evolved_full)
-    return True
+        return "skipped_plugin_cache"
+    require_path_unchanged(
+        writer="apply",
+        target=str(skill_path),
+        unit="file",
+        expected_sha256=expected_sha256,
+        path=skill_path,
+    )
+    # Replacing the link itself would turn a symlinked SKILL.md into a copy.
+    dest = skill_path.resolve()
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(evolved_full.encode("utf-8"))
+        shutil.copymode(dest, tmp_path)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return "applied"
 
 
 def evolve(
@@ -2365,6 +2400,11 @@ def evolve(
             # outcome lands in the same single-write block — calibration
             # scripts grepping pr_created don't have to special-case a
             # re-write or missing key.
+            read_sha = text_sha256(skill["raw"])
+            deploy_block = deploy_target_block(
+                unit="file", path=str(skill_path), read_sha256=read_sha
+            )
+            held: Optional[BaseException] = None
             pr_created_block: dict[str, Any] = disabled_pr_block()
             if growth_pass and create_pr_flag:
                 source_repo_root = find_git_root(skill_path)
@@ -2373,6 +2413,7 @@ def evolve(
                     if source_repo_root is not None
                     else str(skill_path)
                 )
+                pr_against = f"origin/{pr_base_branch}:{source_artifact_relpath}"
                 pr_result = create_pr(
                     source_repo_root=source_repo_root,
                     source_artifact_relpath=source_artifact_relpath,
@@ -2389,9 +2430,46 @@ def evolve(
                     draft=pr_draft,
                     allow_dirty=pr_allow_dirty,
                     console=console,
+                    render_artifact=whole_file_renderer(
+                        expected_sha256=read_sha,
+                        new_text=deployed_full,
+                        target=pr_against,
+                    ),
                 )
                 pr_created_block = pr_block_from_result(pr_result)
+                if pr_result.refusal is not None:
+                    record_check(
+                        deploy_block,
+                        writer="create_pr",
+                        against=pr_against,
+                        found_sha256=pr_result.refusal.found_sha256,
+                        result="refused",
+                        reason="target_changed",
+                    )
+                    held = pr_result.refusal
+                # A base hash exists only once the renderer read and accepted
+                # origin/<base>; a result without one stopped before the check.
+                elif pr_result.status == "created" or pr_result.base_sha256 is not None:
+                    record_check(
+                        deploy_block,
+                        writer="create_pr",
+                        against=pr_against,
+                        found_sha256=read_sha,
+                        result="matched",
+                    )
             decision_payload["pr_created"] = pr_created_block
+
+            if growth_pass and apply_in_place:
+                held = held or attempt_deploy_write(
+                    deploy_block,
+                    writer="apply",
+                    against=str(skill_path),
+                    write=lambda: _apply_in_place(
+                        skill_path, deployed_full, expected_sha256=read_sha
+                    ),
+                )
+            if growth_pass:
+                decision_payload["deploy_target"] = deploy_block
 
             gate_path = write_gate_decision(output_dir, decision_payload)
             console.print(f"  [dim]Gate decision logged to {gate_path}[/dim]")
@@ -2540,10 +2618,9 @@ def evolve(
                     sys.stdout.write(patch_text)
                     if patch_text and not patch_text.endswith("\n"):
                         sys.stdout.write("\n")
-                if apply_in_place:
-                    applied = _apply_in_place(skill_path, deployed_full)
-                    if applied:
-                        console.print(f"  --apply: wrote {'baseline+floor' if floor_deployed else 'evolved'} skill to {skill_path}")
+                apply_checks = [c for c in deploy_block["checks"] if c["writer"] == "apply"]
+                if apply_checks and apply_checks[0]["result"] == "matched":
+                    console.print(f"  --apply: wrote {'baseline+floor' if floor_deployed else 'evolved'} skill to {skill_path}")
 
             if floor_deployed:
                 _fb = decision_payload["floor_fallback"]
@@ -2566,6 +2643,11 @@ def evolve(
             else:
                 console.print(f"\n[yellow]⚠ Evolution did not improve skill (change: {improvement:+.3f})[/yellow]")
                 console.print("  Try: more iterations, better eval dataset, or different optimizer model")
+
+            if held is not None:
+                if isinstance(held, DeployRefused):
+                    held.run_dir = output_dir
+                raise held
         except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
             logger.error("Run stopped: %s", exc)
             raise
@@ -3153,6 +3235,8 @@ def main(skill, iterations, eval_source, accept_split_drift, dataset_path, outpu
         )
         if problem is not None:
             raise click.UsageError(problem)
+    if apply and create_pr_flag:
+        raise click.UsageError("--apply and --create-pr are mutually exclusive")
     try:
         evolve(
             skill_name=skill,
@@ -3229,6 +3313,14 @@ def main(skill, iterations, eval_source, accept_split_drift, dataset_path, outpu
     except UnpricedModelRefused as exc:
         console.print(Panel(escape(str(exc)), title="[bold]Unpriced model[/bold]", border_style="red"))
         sys.exit(2)
+    except DeployRefused as exc:
+        message = render_refusal(
+            exc,
+            run_dir=exc.run_dir,
+            kept=[Path("evolved_skill.md"), Path("baseline_skill.md")],
+        )
+        console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]", border_style="red"))
+        sys.exit(EXIT_DEPLOY_TARGET_CHANGED)
 
 
 if __name__ == "__main__":
