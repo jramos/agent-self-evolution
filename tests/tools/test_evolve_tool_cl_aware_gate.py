@@ -1164,3 +1164,131 @@ class TestClEvalCostIncludesAgentSpend:
         payload = json.loads((run_dir / "gate_decision.json").read_text())
         assert payload["reason"] == "cl_eval_failed"
         assert payload["evolved_cl_eval_cost_usd"] == pytest.approx(0.40)
+
+
+class TestNoiseSidecarScope:
+    """--noise-aware-gate uses a sidecar only when it measured the gate's
+    suite at the gate's reps, and only over the gate's tasks."""
+
+    def _run(
+        self, temp_manifest: Path, tmp_path: Path, sidecar: Optional[dict],
+        *, agent_model: Optional[str] = None,
+    ) -> dict:
+        fake_cache = MagicMock()
+        fake_cache.reps = 1
+        fake_cache.agent_model = agent_model
+        fake_cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True, True, True, True, True, False, False],
+            evolved_pass=[True] * 7,
+        )
+        run_dir = tmp_path / "run"
+        with _patch_stack(
+            sat_report=_weak_signal_report(), fake_cache=fake_cache,
+            evolved_description=_LOW_GROWTH_EVOLVED,
+        ), patch(
+            "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+        ):
+            _run_evolve(
+                manifest_path=temp_manifest, output_dir=run_dir,
+                extra_kwargs={"noise_aware_gate": True},
+            )
+        return json.loads((run_dir / "gate_decision.json").read_text())
+
+    @staticmethod
+    def _suite_sha() -> str:
+        from evolution.validation.task import TaskSuite
+
+        return TaskSuite.from_jsonl(SUITE_FIXTURE).sha256
+
+    def test_stale_sidecar_floor_ignored_and_recorded(self, temp_manifest, tmp_path, capsys):
+        payload = self._run(temp_manifest, tmp_path, {
+            "per_task_flip": {"t1": 0.5, "t2": 0.5}, "mean_per_task_flip": 0.5,
+            "runs": 2, "reps": 2, "suite_sha256": self._suite_sha(), "is_degenerate": False,
+        })
+
+        reason = "measured at reps=2, gate runs reps=1"
+        assert payload["noise_floor_ignored_reason"] == reason
+        assert payload["cl_noise_floor_passes"] == 0.0
+        assert (
+            f"⚠ noise sidecar ignored ({reason}); the CL-primary gate uses the +1 rule"
+            in " ".join(capsys.readouterr().out.split())
+        )
+
+    def test_suite_sha_mismatch_reason_recorded(self, temp_manifest, tmp_path):
+        payload = self._run(temp_manifest, tmp_path, {
+            "per_task_flip": {"t1": 0.5, "t2": 0.5}, "mean_per_task_flip": 0.5,
+            "runs": 2, "reps": 1, "suite_sha256": "0" * 64, "is_degenerate": False,
+        })
+
+        assert payload["noise_floor_ignored_reason"] == (
+            f"measured on suite {'0' * 12}, gate runs suite {self._suite_sha()[:12]}"
+        )
+        assert payload["cl_noise_floor_passes"] == 0.0
+
+    def test_model_mismatch_reason_recorded(self, temp_manifest, tmp_path):
+        payload = self._run(temp_manifest, tmp_path, {
+            "per_task_flip": {"t1": 0.5, "t2": 0.5}, "mean_per_task_flip": 0.5,
+            "runs": 2, "reps": 1, "suite_sha256": self._suite_sha(), "is_degenerate": False,
+            "agent_model": "haiku",
+        }, agent_model="sonnet")
+
+        assert payload["noise_floor_ignored_reason"] == (
+            "measured on agent model 'haiku', gate runs 'sonnet'"
+        )
+        assert payload["cl_noise_floor_passes"] == 0.0
+
+    def test_absent_sidecar_reason_recorded(self, temp_manifest, tmp_path):
+        payload = self._run(temp_manifest, tmp_path, None)
+
+        assert payload["noise_floor_ignored_reason"] == "no two_tasks.jsonl.noise.json sidecar"
+        assert payload["cl_noise_floor_passes"] == 0.0
+
+    def test_matched_sidecar_scoped_to_gate_tasks(self, temp_manifest, tmp_path, capsys):
+        payload = self._run(temp_manifest, tmp_path, {
+            "per_task_flip": {"t1": 0.5, "train_x": 0.5, "stale_y": 0.5},
+            "mean_per_task_flip": 0.5, "runs": 2, "reps": 1,
+            "suite_sha256": self._suite_sha(), "is_degenerate": False,
+        })
+
+        assert payload["cl_noise_floor_passes"] == 0.5
+        assert payload["noise_floor_missing_task_ids"] == ["t2"]
+        assert "noise_floor_ignored_reason" not in payload
+        assert "missing from the noise sidecar (t2)" in " ".join(capsys.readouterr().out.split())
+
+    def test_exact_integer_floor_rejects_plus_one(self, temp_manifest, tmp_path):
+        from evolution.validation.task import TaskSuite
+        from tests.validation.test_noise_calibration import FLIPS_SUMMING_TO_ONE
+
+        ids = [f"t{i}" for i in range(6)]
+        suite = tmp_path / "six_tasks.jsonl"
+        suite.write_text("".join(
+            json.dumps({"task_id": tid, "user_message": "do it", "test_command": "true"}) + "\n"
+            for tid in ids
+        ))
+        fake_cache = MagicMock()
+        fake_cache.reps = 1
+        fake_cache.agent_model = None
+        fake_cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True] * 5 + [False] * 2,
+            evolved_pass=[True] * 6 + [False],
+        )
+        sidecar = {
+            "per_task_flip": dict(zip(ids, FLIPS_SUMMING_TO_ONE)), "is_degenerate": False,
+            "runs": 3, "reps": 1, "suite_sha256": TaskSuite.from_jsonl(suite).sha256,
+        }
+        run_dir = tmp_path / "run"
+        with _patch_stack(
+            sat_report=_weak_signal_report(), fake_cache=fake_cache,
+            evolved_description=_LOW_GROWTH_EVOLVED,
+        ), patch(
+            "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+        ):
+            _run_evolve(
+                manifest_path=temp_manifest, output_dir=run_dir,
+                extra_kwargs={"closed_loop_suite_path": suite, "noise_aware_gate": True},
+            )
+
+        payload = json.loads((run_dir / "gate_decision.json").read_text())
+        assert payload["decision"] == "reject"
+        assert payload["cl_required_gain"] == 2
+        assert payload["cl_noise_floor_passes"] == 1.0

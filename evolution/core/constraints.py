@@ -10,6 +10,7 @@ from typing import Any, Optional
 from evolution.core.config import EvolutionConfig
 from evolution.core.credentials import find_credentials
 from evolution.core.frontmatter import parse_frontmatter
+from evolution.core.stats import SCORE_TIE_TOLERANCE, above, at_least
 
 
 @dataclass
@@ -29,6 +30,17 @@ class ConstraintResult:
 # chars needs ~16778 to fit observed +30% compression-direction
 # variants without auto-rejecting on absolute size.
 _BASELINE_CEILING_MULTIPLIER = 1.5
+
+
+def _fmt_score(x: float) -> str:
+    """Format a judge-score mean or bound: a score tie prints ``+0.000``, and a
+    nonzero value too small for three places prints in scientific notation."""
+    if abs(x) <= SCORE_TIE_TOLERANCE:
+        return "+0.000"
+    fixed = f"{x:+.3f}"
+    if fixed in ("+0.000", "-0.000"):
+        return f"{x:+.1e}"
+    return fixed
 
 
 def effective_absolute_char_ceiling(static_ceiling: int, baseline_chars: int) -> int:
@@ -224,39 +236,40 @@ class ConstraintValidator:
                 return ConstraintResult(
                     passed=False, constraint_name="growth_quality_gate", message=no_interval,
                 )
-            if lower >= -tol:
+            if at_least(lower, -tol):
                 return ConstraintResult(
                     passed=True,
                     constraint_name="growth_quality_gate",
                     message=(
                         f"Growth {growth:+.1%}: non-inferior — lower-bound "
-                        f"{lower:+.3f} ≥ -{tol:.3f} tolerance (n={n}, conf={conf:.2f})"
+                        f"{_fmt_score(lower)} ≥ -{tol:.3f} tolerance (n={n}, conf={conf:.2f})"
                     ),
                 )
             return ConstraintResult(
                 passed=False,
                 constraint_name="growth_quality_gate",
                 message=(
-                    f"Growth {growth:+.1%}: lower-bound {lower:+.3f} < "
+                    f"Growth {growth:+.1%}: lower-bound {_fmt_score(lower)} < "
                     f"-{tol:.3f} tolerance (n={n}, conf={conf:.2f})"
                 ),
             )
 
         if rule == "no_regression_only":
-            if mean >= 0.0:
+            if at_least(mean, 0.0):
                 return ConstraintResult(
                     passed=True,
                     constraint_name="growth_quality_gate",
                     message=(
                         f"Growth {growth:+.1%}: no improvement required; "
-                        f"mean {mean:+.3f} ≥ 0 (n={n}{sessions})"
+                        f"mean {_fmt_score(mean)} ≥ 0 (n={n}{sessions})"
                     ),
                 )
             return ConstraintResult(
                 passed=False,
                 constraint_name="growth_quality_gate",
                 message=(
-                    f"Growth {growth:+.1%}: regression — mean {mean:+.3f} < 0 (n={n}{sessions})"
+                    f"Growth {growth:+.1%}: regression — mean {_fmt_score(mean)} < 0 "
+                    f"(n={n}{sessions})"
                 ),
             )
 
@@ -265,20 +278,20 @@ class ConstraintValidator:
             0.0,
             self.config.growth_quality_slope * (growth - self.config.growth_free_threshold),
         )
-        mean_ok = mean >= required
+        mean_ok = at_least(mean, required)
         if lower is None and mean_ok:
             return ConstraintResult(
                 passed=False, constraint_name="growth_quality_gate", message=no_interval,
             )
-        lower_ok = lower is not None and lower > 0.0
+        lower_ok = lower is not None and above(lower, 0.0)
 
         if mean_ok and lower_ok:
             return ConstraintResult(
                 passed=True,
                 constraint_name="growth_quality_gate",
                 message=(
-                    f"Growth {growth:+.1%}: mean {mean:+.3f} ≥ required {required:+.3f}; "
-                    f"lower-bound {lower:+.3f} > 0 (n={n}, conf={conf:.2f})"
+                    f"Growth {growth:+.1%}: mean {_fmt_score(mean)} ≥ required {required:+.3f}; "
+                    f"lower-bound {_fmt_score(lower)} > 0 (n={n}, conf={conf:.2f})"
                 ),
             )
         if not mean_ok:
@@ -286,14 +299,15 @@ class ConstraintValidator:
                 passed=False,
                 constraint_name="growth_quality_gate",
                 message=(
-                    f"Growth {growth:+.1%}: mean {mean:+.3f} < required {required:+.3f} (n={n})"
+                    f"Growth {growth:+.1%}: mean {_fmt_score(mean)} < required {required:+.3f} "
+                    f"(n={n})"
                 ),
             )
         return ConstraintResult(
             passed=False,
             constraint_name="growth_quality_gate",
             message=(
-                f"Growth {growth:+.1%}: lower-bound {lower:+.3f} ≤ 0 "
+                f"Growth {growth:+.1%}: lower-bound {_fmt_score(lower)} ≤ 0 "
                 f"(regression risk; n={n}, conf={conf:.2f})"
             ),
         )

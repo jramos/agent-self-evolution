@@ -1181,14 +1181,35 @@ def evolve(
             # spurious pass-count gain from the suite's A/A floor. 0.0 → the gate
             # is byte-identical to the legacy +1-task rule.
             cl_noise_floor_passes = 0.0
-            if noise_aware_gate and closed_loop_suite_path is not None:
+            cl_noise_missing_task_ids: list[str] = []
+            cl_noise_ignored_reason: Optional[str] = None
+            if (
+                noise_aware_gate
+                and closed_loop_suite is not None
+                and closed_loop_cache is not None
+            ):
                 from evolution.validation.noise_calibration import (
                     load_noise_sidecar,
                     noise_floor_pass_count,
+                    noise_sidecar_unusable_reason,
+                    unmeasured_task_ids,
                 )
                 _sidecar = load_noise_sidecar(closed_loop_suite_path)
-                if _sidecar is not None:
-                    cl_noise_floor_passes = noise_floor_pass_count(_sidecar)
+                if _sidecar is None:
+                    cl_noise_ignored_reason = (
+                        f"no {Path(closed_loop_suite_path).name}.noise.json sidecar"
+                    )
+                else:
+                    cl_noise_ignored_reason = noise_sidecar_unusable_reason(
+                        _sidecar,
+                        suite_sha256=closed_loop_suite.sha256,
+                        reps=closed_loop_cache.reps,
+                        agent_model=closed_loop_cache.agent_model,
+                    )
+                if cl_noise_ignored_reason is None:
+                    _gate_ids = [t.task_id for t in closed_loop_suite.tasks]
+                    cl_noise_floor_passes = noise_floor_pass_count(_sidecar, task_ids=_gate_ids)
+                    cl_noise_missing_task_ids = unmeasured_task_ids(_sidecar, _gate_ids)
 
             evolved_cl_report = None
             evolved_cl_per_example: Optional[list[float]] = None
@@ -1604,6 +1625,19 @@ def evolve(
                         else "fresh_gate_draw"
                     ),
                 )
+                if cl_noise_ignored_reason is not None:
+                    decision_payload["noise_floor_ignored_reason"] = cl_noise_ignored_reason
+                    console.print(
+                        f"  [yellow]⚠ noise sidecar ignored ({cl_noise_ignored_reason}); "
+                        "the CL-primary gate uses the +1 rule[/yellow]"
+                    )
+                if cl_noise_missing_task_ids:
+                    decision_payload["noise_floor_missing_task_ids"] = cl_noise_missing_task_ids
+                    console.print(
+                        f"  [yellow]⚠ {len(cl_noise_missing_task_ids)} gate task(s) missing "
+                        f"from the noise sidecar ({', '.join(cl_noise_missing_task_ids)}); "
+                        "the noise bar counts only the tasks it measured[/yellow]"
+                    )
 
             if not use_cl_primary and preflight_band is None:
                 # User passed --no-saturation-check; record why CL-primary

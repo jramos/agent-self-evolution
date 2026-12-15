@@ -61,6 +61,40 @@ class TestEpsilon:
         assert pick.band_size == 1
         assert pick.picked_idx == 0
 
+    @pytest.mark.parametrize("best,behind", [(0.4, 0.3), (0.8, 0.7)])
+    def test_one_behind_stays_in_band(self, best, behind):
+        candidates = [_FakeModule("x" * 500), _FakeModule("x" * 100)]
+        pick = select_knee_point(
+            candidates, [best, behind], n_val=10,
+            static_validator=_all_pass, gepa_default_idx=0,
+            strategy="smallest",
+        )
+        assert pick.picked_idx == 1
+        assert 1 in [r["idx"] for r in pick.band_roster]
+
+    def test_two_behind_stays_out(self):
+        candidates = [_FakeModule("x" * 500), _FakeModule("x" * 100)]
+        pick = select_knee_point(
+            candidates, [0.4, 0.2], n_val=10,
+            static_validator=_all_pass, gepa_default_idx=0,
+            strategy="smallest",
+        )
+        assert pick.picked_idx == 0
+
+    @pytest.mark.parametrize(
+        "offset,in_band",
+        [(-5e-13, True), (5e-13, True), (-2e-12, False)],
+    )
+    def test_band_edge_uses_score_tie_tolerance(self, offset, in_band):
+        edge = 0.4 - 1.0 / 10
+        candidates = [_FakeModule("x" * 500), _FakeModule("x" * 100)]
+        pick = select_knee_point(
+            candidates, [0.4, edge + offset], n_val=10,
+            static_validator=_all_pass, gepa_default_idx=0,
+            strategy="smallest",
+        )
+        assert pick.picked_idx == (1 if in_band else 0)
+
     def test_explicit_epsilon_override(self):
         candidates = [_FakeModule("x" * 100), _FakeModule("x" * 50)]
         scores = [1.0, 0.95]

@@ -8,6 +8,7 @@ tests/tools/test_evolve_tool_cl_aware_gate.py.
 
 from __future__ import annotations
 
+import pytest
 
 from evolution.core.quality_gate import (
     CL_PRIMARY_GROWTH_FREE_THRESHOLD,
@@ -83,6 +84,17 @@ class TestCheckClPrimaryGate:
             baseline_synth_mean=1.000,
             evolved_synth_mean=0.961,
             growth_pct=0.20,
+        )
+        assert result.passed is True
+
+    def test_synthetic_delta_exactly_at_tolerance_passes(self):
+        # 0.09 - 0.14 is -0.05000000000000002 in floats: a decimal tie with the tolerance.
+        result = _check_cl_primary_gate(
+            baseline_cl_passes=0,
+            evolved_cl_passes=2,
+            baseline_synth_mean=0.14,
+            evolved_synth_mean=0.09,
+            growth_pct=0.0,
         )
         assert result.passed is True
 
@@ -181,6 +193,33 @@ class TestNoiseAwareClPrimaryGate:
             noise_floor_passes=1.5,
         )
         assert clears.passed
+
+    def test_integer_floor_requires_strictly_more(self):
+        from evolution.core.quality_gate import _cl_required_gain
+        from evolution.validation.noise_calibration import noise_floor_pass_count
+        from tests.validation.test_noise_calibration import FLIPS_SUMMING_TO_ONE
+
+        ids = [f"t{i}" for i in range(len(FLIPS_SUMMING_TO_ONE))]
+        floor = noise_floor_pass_count(
+            {"per_task_flip": dict(zip(ids, FLIPS_SUMMING_TO_ONE)), "runs": 3}, task_ids=ids,
+        )
+        assert _cl_required_gain(0.0, noise_floor_passes=floor) == 2
+        assert _check_cl_primary_gate(
+            baseline_cl_passes=0, evolved_cl_passes=1,
+            baseline_synth_mean=0.5, evolved_synth_mean=0.5, growth_pct=0.0,
+            noise_floor_passes=floor,
+        ).passed is False
+
+    @pytest.mark.parametrize("flip, required", [(0.1, 2), (0.3, 4)])
+    def test_ten_flips_floor_requires_strictly_more(self, flip, required):
+        from evolution.core.quality_gate import _cl_required_gain
+        from evolution.validation.noise_calibration import noise_floor_pass_count
+
+        ids = [f"t{i}" for i in range(10)]
+        floor = noise_floor_pass_count(
+            {"per_task_flip": {tid: flip for tid in ids}, "runs": 5}, task_ids=ids,
+        )
+        assert _cl_required_gain(0.0, noise_floor_passes=floor) == required
 
     def test_growth_term_still_dominates_when_larger(self):
         from evolution.core.quality_gate import _cl_required_gain

@@ -578,6 +578,33 @@ def test_cl_primary_decision_persists_to_gate_decision_json(
     assert isinstance(payload["validator_agent_model"], str)
 
 
+def test_weak_signal_sanity_record_not_neutralized(
+    skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """weak_signal keeps the synthetic floor: a collapsed evolved mean
+    rejects, and the sanity record agrees with the gate."""
+    monkeypatch.chdir(tmp_path)
+    fake_cache = MagicMock()
+    fake_cache.force_run.return_value = _fake_validation_report(
+        baseline_pass=[True, True, True, True, True, False, False],
+        evolved_pass=[True, True, True, True, True, True, True],
+    )
+
+    with _patch_stack(
+        sat_report=_weak_signal_report(),
+        fake_cache=fake_cache,
+        evolved_body=_LOW_GROWTH_BODY,
+        holdout_evolved_mean=0.70,
+    ):
+        _run_evolve(skill_dir=skill_dir)
+
+    payload = _latest_gate_decision(tmp_path)
+    sanity = payload["synthetic_sanity_check"]
+    assert payload["decision"] == "reject"
+    assert sanity["neutralized"] is False
+    assert sanity["passed"] is False
+
+
 def test_synthetic_only_decision_unchanged_in_gate_decision_json(
     skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):

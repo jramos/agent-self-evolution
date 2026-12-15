@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol
 
+from evolution.core.stats import at_least
+
 
 class _SupportsSkillText(Protocol):
     @property
@@ -121,7 +123,7 @@ def select_knee_point(
     band_threshold = best_score - eps
 
     band_indices = [
-        i for i, s in enumerate(val_aggregate_scores) if s >= band_threshold
+        i for i, s in enumerate(val_aggregate_scores) if at_least(s, band_threshold)
     ]
 
     band_roster_by_score = sorted(

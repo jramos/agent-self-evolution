@@ -11,8 +11,9 @@ import re
 import shlex
 import subprocess
 from dataclasses import asdict, dataclass, field, replace
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from rich.console import Console
 from rich.table import Table
@@ -403,12 +404,23 @@ def summarize_phase(task_results: list[TaskResult]) -> PhaseResult:
     )
 
 
+def _exact_rate(t: TaskResult) -> Fraction:
+    if t.n_passed is not None and t.n_scored:
+        return Fraction(t.n_passed, t.n_scored)
+    return Fraction(t.pass_rate)
+
+
+def _phase_rate(p: PhaseResult) -> Fraction:
+    scored = p.n_passed + p.n_failed
+    return Fraction(p.n_passed, scored) if scored else Fraction(0)
+
+
 def compute_win_loss(
     baseline: PhaseResult,
     evolved: PhaseResult,
     *,
-    per_task_tolerance: Optional[dict[str, float]] = None,
-    default_tolerance: float = 0.0,
+    per_task_tolerance: Optional[Mapping[str, Fraction | float]] = None,
+    default_tolerance: Fraction | float = 0.0,
 ) -> WinLoss:
     """Per-task win/loss: how the evolved phase moved vs baseline on
     each task_id. Abstained tasks count as ties here.
@@ -419,10 +431,14 @@ def compute_win_loss(
     A per-task movement counts only if it exceeds the task's noise tolerance:
     win iff ``e - b > tol``, loss iff ``b - e > tol``, else tie. ``tol`` is
     ``per_task_tolerance.get(task_id, default_tolerance)``. The default
-    tolerance of 0.0 reduces ``>`` to the legacy ``e.pass_rate > b.pass_rate``,
-    so the no-tolerance gate is byte-for-byte unchanged. Tolerances come from
-    the A/A noise floor (a task's measured spurious flip rate) so stochastic
-    movement smaller than the floor isn't scored as signal.
+    tolerance of 0.0 reduces ``>`` to a strict comparison of the two rates.
+    Tolerances come from the A/A noise floor (a task's measured spurious flip
+    rate) so stochastic movement no larger than the floor isn't scored as
+    signal.
+
+    Rates are compared exactly: a task's rep counts when it has them, else its
+    ``pass_rate``. A float tolerance enters as its exact binary value, so pass
+    a ``Fraction`` for a rational one (``Fraction(1, 5)``, not ``0.2``).
     """
     by_id_baseline = {r.task_id: r for r in baseline.tasks}
     by_id_evolved = {r.task_id: r for r in evolved.tasks}
@@ -438,9 +454,10 @@ def compute_win_loss(
             if per_task_tolerance is not None
             else default_tolerance
         )
-        if e.pass_rate - b.pass_rate > tol:
+        move = _exact_rate(e) - _exact_rate(b)
+        if move > Fraction(tol):
             n_wins += 1
-        elif b.pass_rate - e.pass_rate > tol:
+        elif -move > Fraction(tol):
             n_losses += 1
         else:
             n_ties += 1
@@ -457,22 +474,23 @@ def decide(
     evolved: PhaseResult,
     wl: WinLoss,
     *,
-    aggregate_tolerance: float = 0.0,
-    per_task_tolerance: Optional[dict[str, float]] = None,
+    aggregate_tolerance: Fraction | float = 0.0,
+    per_task_tolerance: Optional[Mapping[str, Fraction | float]] = None,
 ) -> tuple[str, list[str]]:
     """Decide ``pass``, ``regression``, ``no_evidence`` or ``incomplete``.
 
     The two-condition rule:
 
     1) ``evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance``
-       (aggregate no-regression, within a noise tolerance).
+       (aggregate no-regression, within a noise tolerance), compared exactly
+       on the arms' passed-task fractions.
     2) ``n_losses == 0`` OR ``n_wins >= 2 * n_losses`` (no per-task
        regression unless offset 2:1 by wins).
 
     Ties (equal pass-rate, no per-task losses) decide as ``pass`` —
     same semantics as the ``--benchmark-cmd`` no-regression rule.
     ``aggregate_tolerance`` defaults to 0.0 (strict, legacy behavior); when set
-    from the A/A noise floor, an aggregate dip smaller than the floor isn't
+    from the A/A noise floor, an aggregate dip no larger than the floor isn't
     scored as a regression.
 
     A phase with no scored task (every task abstained) decides ``no_evidence``
@@ -534,12 +552,12 @@ def _rule(
     baseline: PhaseResult,
     evolved: PhaseResult,
     wl: WinLoss,
-    aggregate_tolerance: float,
+    aggregate_tolerance: Fraction | float,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
-    aggregate_ok = evolved.pass_rate >= baseline.pass_rate - aggregate_tolerance
+    aggregate_ok = _phase_rate(evolved) >= _phase_rate(baseline) - Fraction(aggregate_tolerance)
     tol_note = (
-        f" (tolerance {aggregate_tolerance:.2f})" if aggregate_tolerance else ""
+        f" (tolerance {float(aggregate_tolerance):.2f})" if aggregate_tolerance else ""
     )
     if aggregate_ok:
         reasons.append(
@@ -568,8 +586,8 @@ def _bound(
     baseline: PhaseResult,
     evolved: PhaseResult,
     *,
-    aggregate_tolerance: float,
-    per_task_tolerance: Optional[dict[str, float]],
+    aggregate_tolerance: Fraction | float,
+    per_task_tolerance: Optional[Mapping[str, Fraction | float]],
 ) -> str:
     wl = compute_win_loss(baseline, evolved, per_task_tolerance=per_task_tolerance)
     return _rule(baseline, evolved, wl, aggregate_tolerance)[0]

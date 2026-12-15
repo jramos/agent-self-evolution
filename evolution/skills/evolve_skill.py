@@ -1678,19 +1678,34 @@ def evolve(
             # is byte-identical to the legacy +1-task rule.
             cl_noise_floor_passes = 0.0
             cl_noise_missing_task_ids: list[str] = []
-            if noise_aware_gate and closed_loop_suite_path is not None:
+            cl_noise_ignored_reason: Optional[str] = None
+            if (
+                noise_aware_gate
+                and closed_loop_suite_path is not None
+                and closed_loop_cache is not None
+            ):
                 from evolution.validation.noise_calibration import (
                     load_noise_sidecar,
                     noise_floor_pass_count,
+                    noise_sidecar_unusable_reason,
+                    unmeasured_task_ids,
                 )
                 _sidecar = load_noise_sidecar(closed_loop_suite_path)
-                if _sidecar is not None:
+                if _sidecar is None:
+                    cl_noise_ignored_reason = (
+                        f"no {Path(closed_loop_suite_path).name}.noise.json sidecar"
+                    )
+                else:
+                    cl_noise_ignored_reason = noise_sidecar_unusable_reason(
+                        _sidecar,
+                        suite_sha256=cl_holdout_suite.sha256,
+                        reps=closed_loop_cache.reps,
+                        agent_model=closed_loop_cache.agent_model,
+                    )
+                if cl_noise_ignored_reason is None:
                     _gate_ids = [t.task_id for t in cl_holdout_suite.tasks]
                     cl_noise_floor_passes = noise_floor_pass_count(_sidecar, task_ids=_gate_ids)
-                    if not _sidecar.get("is_degenerate"):
-                        cl_noise_missing_task_ids = sorted(
-                            set(_gate_ids) - set(_sidecar.get("per_task_flip") or {})
-                        )
+                    cl_noise_missing_task_ids = unmeasured_task_ids(_sidecar, _gate_ids)
 
             evolved_cl_report = None
             evolved_cl_per_example: Optional[list[float]] = None
@@ -1818,18 +1833,19 @@ def evolve(
 
                 baseline_cl_passes = int(sum(gate_baseline_cl_per_example))
                 evolved_cl_passes = int(sum(evolved_cl_per_example))
+                # Under --closed-loop-gate-primary the behavioral oracle is the
+                # gate; a synthetic-judge regression must not veto a real CL win,
+                # so neutralize the synth Δ (pass the baseline mean — same trick
+                # the floor gate below uses). In the weak_signal band the synth
+                # floor still guards against a quality collapse.
+                gate_synth_evolved_mean = (
+                    avg_baseline if closed_loop_gate_primary else avg_evolved
+                )
                 cl_constraint = _check_cl_primary_gate(
                     baseline_cl_passes=baseline_cl_passes,
                     evolved_cl_passes=evolved_cl_passes,
                     baseline_synth_mean=avg_baseline,
-                    # Under --closed-loop-gate-primary the behavioral oracle is the
-                    # gate; a synthetic-judge regression must not veto a real CL win,
-                    # so neutralize the synth Δ (pass the baseline mean — same trick
-                    # the floor gate below uses). In the weak_signal band the synth
-                    # floor still guards against a quality collapse.
-                    evolved_synth_mean=(
-                        avg_baseline if closed_loop_gate_primary else avg_evolved
-                    ),
+                    evolved_synth_mean=gate_synth_evolved_mean,
                     growth_pct=growth_pct,
                     noise_floor_passes=cl_noise_floor_passes,
                 )
@@ -2266,6 +2282,7 @@ def evolve(
                     baseline_cl_pairing="gate_paired",
                     preflight_baseline_cl_per_example=cached_baseline_cl_per_example,
                     n_gate_tasks=len(cl_holdout_suite.tasks),
+                    synth_neutralized=closed_loop_gate_primary,
                 )
                 decision_payload["closed_loop_gate_scope"] = {
                     "split": "holdout" if split_cl else "whole_suite",
@@ -2280,6 +2297,12 @@ def evolve(
                         f"({_null_pass['n_gate_tasks']} gate task(s), reps=1, gain ≥ "
                         f"{_null_pass['required_gain']}; worst case "
                         f"p={_null_pass['worst_case_p']})[/yellow]"
+                    )
+                if cl_noise_ignored_reason is not None:
+                    decision_payload["noise_floor_ignored_reason"] = cl_noise_ignored_reason
+                    console.print(
+                        f"  [yellow]⚠ noise sidecar ignored ({cl_noise_ignored_reason}); "
+                        "the CL-primary gate uses the +1 rule[/yellow]"
                     )
                 if cl_noise_missing_task_ids:
                     decision_payload["noise_floor_missing_task_ids"] = cl_noise_missing_task_ids

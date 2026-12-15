@@ -1,4 +1,21 @@
-"""Statistical helpers used by the deploy-gate decision logic."""
+"""Statistical helpers used by the deploy-gate decision logic.
+
+Score-tie policy: judge scores are decimals computed in binary floats, so two
+arms with the same decimal total can differ by float rounding alone. A
+judge-score value within ``SCORE_TIE_TOLERANCE`` (1e-12) of a gate threshold
+counts as meeting it (``at_least``) and not as clearing it (``above``).
+
+- Tie guarantee: a decimal tie over n ≤ 4,000 rows lands inside the
+  tolerance, so it is never read as a regression.
+- Resolution guarantee: for a judge reporting d decimal places, the
+  smallest nonzero real mean difference is one decimal step in one row's
+  sub-score, w_min·10^-d/n, where w_min ≥ 0.1 is the smallest nonzero
+  composite weight (the profile weights have one decimal). It stays at
+  least 10× above the tolerance while n·10^(d+1) ≤ 10^11. The bound covers
+  sub-scores with a nonzero weight; a zero-weight sub-score never moves the
+  composite. Past that bound a real mean difference under 1e-12 is treated
+  as a tie.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +25,18 @@ from statistics import NormalDist
 from typing import Optional
 
 import numpy as np
+
+SCORE_TIE_TOLERANCE: float = 1e-12
+
+
+def at_least(value: float, threshold: float) -> bool:
+    """Whether ``value`` meets ``threshold`` under the score-tie policy."""
+    return value >= threshold - SCORE_TIE_TOLERANCE
+
+
+def above(value: float, threshold: float) -> bool:
+    """Whether ``value`` clears ``threshold`` by more than a score tie."""
+    return value > threshold + SCORE_TIE_TOLERANCE
 
 
 def paired_bootstrap(

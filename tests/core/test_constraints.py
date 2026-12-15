@@ -4,6 +4,24 @@ import pytest
 
 from evolution.core.constraints import ConstraintValidator
 from evolution.core.config import EvolutionConfig
+from evolution.core.fitness import FitnessScore
+from evolution.core.stats import paired_bootstrap
+from tests.core.test_stats import _envelope_tie_composites, _six_place_step_composites
+
+# The same ten sub-score triples in a different order: the arms tie exactly in
+# decimal, but their float composites do not sum to the same value.
+SHUFFLED_TIE_BASELINE = [
+    (0.1, 0.2, 0.4), (0.0, 0.0, 0.0), (0.3, 1.0, 0.4), (0.8, 0.5, 0.5), (0.9, 0.0, 0.9),
+    (1.0, 0.7, 1.0), (0.7, 1.0, 0.6), (0.5, 0.8, 0.2), (0.3, 0.6, 0.9), (0.4, 0.0, 0.2),
+]
+SHUFFLED_TIE_EVOLVED = [
+    (0.0, 0.0, 0.0), (0.3, 0.6, 0.9), (0.8, 0.5, 0.5), (0.5, 0.8, 0.2), (0.1, 0.2, 0.4),
+    (0.7, 1.0, 0.6), (0.4, 0.0, 0.2), (1.0, 0.7, 1.0), (0.9, 0.0, 0.9), (0.3, 1.0, 0.4),
+]
+
+
+def _composites(triples: list[tuple[float, float, float]]) -> list[float]:
+    return [FitnessScore(*t).composite for t in triples]
 
 
 def _no_interval(mean: float, n_groups: int = 9) -> dict:
@@ -299,6 +317,74 @@ class TestGrowthQualityGate:
         assert not result.passed
         assert "regression risk" in result.message
 
+    def test_shuffled_exact_tie_passes_no_regression(self, validator):
+        bs = paired_bootstrap(_composites(SHUFFLED_TIE_BASELINE), _composites(SHUFFLED_TIE_EVOLVED))
+        result = validator._check_growth_with_quality_gate("x" * 100, "x" * 100, bs)
+        assert result.passed
+        assert result.message == "Growth +0.0%: no improvement required; mean +0.000 ≥ 0 (n=10)"
+
+    def test_different_breakdown_decimal_tie_passes(self, validator):
+        baseline = [
+            (0.0, 0.4, 0.2), (0.2, 0.9, 0.4), (0.5, 0.6, 0.8), (0.2, 0.4, 0.1), (0.7, 0.3, 0.0),
+            (0.4, 0.2, 0.8), (0.1, 0.4, 0.6), (0.5, 0.4, 0.6), (0.1, 0.1, 0.8), (0.7, 0.7, 0.5),
+        ]
+        evolved = [
+            (0.0, 0.4, 0.2), (0.2, 0.9, 0.4), (0.5, 0.8, 0.5), (0.2, 0.4, 0.1), (0.7, 0.3, 0.0),
+            (0.4, 0.4, 0.5), (0.1, 0.6, 0.3), (0.5, 0.6, 0.3), (0.1, 0.3, 0.5), (0.7, 0.9, 0.2),
+        ]
+        bs = paired_bootstrap(_composites(baseline), _composites(evolved))
+        result = validator._check_growth_with_quality_gate("x" * 100, "x" * 100, bs)
+        assert result.passed
+
+    def test_tie_envelope_n4000_passes(self, validator):
+        bs = paired_bootstrap(*_envelope_tie_composites(), n_resamples=10)
+        result = validator._check_growth_with_quality_gate("x" * 100, "x" * 100, bs)
+        assert result.passed
+        assert result.message == "Growth +0.0%: no improvement required; mean +0.000 ≥ 0 (n=4000)"
+
+    def test_real_regression_at_envelope_rejects(self, validator):
+        bs = paired_bootstrap(*_six_place_step_composites(), n_resamples=10)
+        result = validator._check_growth_with_quality_gate("x" * 100, "x" * 100, bs)
+        assert not result.passed
+        assert result.message == "Growth +0.0%: regression — mean -2.0e-11 < 0 (n=10000)"
+
+    def test_tiny_nonzero_mean_prints_scientific(self, validator):
+        bs = {"mean": 1e-10, "lower_bound": -0.1, "upper_bound": 0.1, "n_examples": 10, "confidence": 0.9}
+        result = validator._check_growth_with_quality_gate("x" * 100, "x" * 100, bs)
+        assert result.passed
+        assert result.message == "Growth +0.0%: no improvement required; mean +1.0e-10 ≥ 0 (n=10)"
+
+    def test_dual_check_zero_lower_bound_fails(self, validator):
+        bs = {"mean": 0.5, "lower_bound": 1e-17, "upper_bound": 0.6, "n_examples": 10, "confidence": 0.9}
+        result = validator._check_growth_with_quality_gate("x" * 200, "x" * 100, bs)
+        assert not result.passed
+        assert "lower-bound +0.000 ≤ 0" in result.message
+
+    @staticmethod
+    def _required_at_double(validator) -> float:
+        cfg = validator.config
+        return max(0.0, cfg.growth_quality_slope * (1.0 - cfg.growth_free_threshold))
+
+    def test_dual_check_mean_within_tie_of_required_passes(self, validator):
+        required = self._required_at_double(validator)
+        assert required == pytest.approx(0.24)
+        bs = {
+            "mean": required - 1e-15, "lower_bound": 0.1, "upper_bound": 0.5,
+            "n_examples": 10, "confidence": 0.9,
+        }
+        result = validator._check_growth_with_quality_gate("x" * 200, "x" * 100, bs)
+        assert result.passed
+
+    def test_dual_check_mean_below_required_beyond_tie_fails(self, validator):
+        required = self._required_at_double(validator)
+        bs = {
+            "mean": required - 1e-9, "lower_bound": 0.1, "upper_bound": 0.5,
+            "n_examples": 10, "confidence": 0.9,
+        }
+        result = validator._check_growth_with_quality_gate("x" * 200, "x" * 100, bs)
+        assert not result.passed
+        assert result.message == "Growth +100.0%: mean +0.240 < required +0.240 (n=10)"
+
 
 class TestNonInferiorityGate:
     """Non-inferiority decision rule (gate_mode='non_inferiority').
@@ -348,6 +434,13 @@ class TestNonInferiorityGate:
         # lower_bound exactly at -tolerance → boundary inclusive
         result = validator._check_growth_with_quality_gate(
             evolved, baseline, self._bootstrap(mean=-0.01, lower=-0.02),
+        )
+        assert result.passed
+
+    def test_lower_bound_at_tolerance_within_rounding_passes(self):
+        validator = self._validator(tolerance=0.02)
+        result = validator._check_growth_with_quality_gate(
+            "x" * 800, "x" * 1000, self._bootstrap(mean=-0.01, lower=-0.02 - 1e-17),
         )
         assert result.passed
 

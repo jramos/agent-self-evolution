@@ -23,6 +23,7 @@ import os
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
@@ -154,7 +155,7 @@ class ClosedLoopValidator:
 
         baseline = summarize_phase(baseline_results)
         evolved = summarize_phase(evolved_results)
-        per_task_tol, aggregate_tol = self._resolve_noise_tolerances(inputs.suite)
+        per_task_tol, aggregate_tol, noise_notes = self._resolve_noise_tolerances(inputs.suite)
         delta = compute_win_loss(
             baseline, evolved, per_task_tolerance=per_task_tol,
         )
@@ -171,6 +172,15 @@ class ClosedLoopValidator:
                 f"noise-aware: per-task + aggregate tolerance from A/A floor "
                 f"neutralized {neutralized} within-noise movement(s)"
             )
+        reasons.extend(noise_notes)
+        if self.reps > 1 and per_task_tol:
+            units_note = (
+                f"noise-aware: per-task tolerances are verdict flip rates applied to "
+                f"rep-rate movement at reps={self.reps}; miscalibrated "
+                "(see docs/components.md)"
+            )
+            logger.warning(units_note)
+            reasons.append(units_note)
         return ValidationReport(
             schema_version=_SCHEMA_VERSION,
             tool=inputs.tool_name,
@@ -185,18 +195,27 @@ class ClosedLoopValidator:
 
     def _resolve_noise_tolerances(
         self, suite: TaskSuite
-    ) -> tuple[dict[str, float], float]:
+    ) -> tuple[dict[str, Fraction], Fraction | float, list[str]]:
         """Load A/A noise tolerances for ``suite`` when noise-aware gating is on.
 
-        Returns ({}, 0.0) — a no-op equal to the legacy gate — when disabled,
-        when no sidecar exists, or when the sidecar is degenerate. Lazy import
-        breaks the validator↔noise_calibration cycle.
+        Returns (per_task, aggregate, notes). Measured tolerances are exact
+        ``Fraction``s; they are ({}, 0.0) — a no-op equal to the legacy gate —
+        when disabled, when no sidecar exists, or when the sidecar is unusable
+        for this gate (see ``noise_sidecar_unusable_reason``); ``notes`` are
+        decision-reason lines saying why, and which gated tasks the floor never
+        measured. Lazy import breaks the validator↔noise_calibration cycle.
         """
-        if not self.noise_aware or suite.path is None:
-            return {}, 0.0
+        if not self.noise_aware:
+            return {}, 0.0, []
+        if suite.path is None:
+            return {}, 0.0, [
+                "noise-aware: no usable A/A floor (suite has no file path); zero tolerance"
+            ]
         from evolution.validation.noise_calibration import (
             load_noise_sidecar,
+            noise_sidecar_unusable_reason,
             noise_tolerances,
+            unmeasured_task_ids,
         )
 
         sidecar = load_noise_sidecar(suite.path)
@@ -207,21 +226,34 @@ class ClosedLoopValidator:
                 "python -m evolution.validation.noise_calibration.",
                 suite.path.name,
             )
-            return {}, 0.0
-        if sidecar.get("is_degenerate"):
+            return {}, 0.0, [
+                f"noise-aware: no usable A/A floor (no {suite.path.name}.noise.json "
+                "sidecar); zero tolerance"
+            ]
+        reason = noise_sidecar_unusable_reason(
+            sidecar,
+            suite_sha256=suite.sha256,
+            reps=self.reps,
+            agent_model=getattr(self.runner, "model", None),
+        )
+        if reason is not None:
             logger.warning(
-                "noise sidecar for %s is degenerate (probe mostly abstained); "
-                "ignoring it — gate runs with zero tolerance.", suite.path.name,
+                "noise sidecar for %s ignored: %s; gate runs with zero tolerance.",
+                suite.path.name, reason,
             )
-            return {}, 0.0
-        sidecar_model = sidecar.get("agent_model")
-        runner_model = getattr(self.runner, "model", None)
-        if sidecar_model and runner_model and sidecar_model != runner_model:
-            logger.warning(
-                "noise floor was measured on agent model %r but the gate runs on "
-                "%r; the tolerance may not transfer.", sidecar_model, runner_model,
+            return {}, 0.0, [f"noise-aware: no usable A/A floor ({reason}); zero tolerance"]
+        task_ids = [t.task_id for t in suite.tasks]
+        per_task, aggregate = noise_tolerances(
+            sidecar, task_ids=task_ids, multiplier=self.noise_tolerance_multiplier,
+        )
+        notes: list[str] = []
+        unmeasured = unmeasured_task_ids(sidecar, task_ids)
+        if unmeasured:
+            notes.append(
+                f"noise-aware: {len(unmeasured)} gate task(s) not measured by the A/A floor "
+                f"({', '.join(unmeasured)}); tolerance 0 for them"
             )
-        return noise_tolerances(sidecar, multiplier=self.noise_tolerance_multiplier)
+        return per_task, aggregate, notes
 
     def _run_phase(
         self, suite: TaskSuite, *, artifact: Path, suite_dir: Optional[Path]

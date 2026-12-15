@@ -243,6 +243,16 @@ class ClosedLoopFeedbackCache:
         file as it is now."""
         return self._suite.sha256
 
+    @property
+    def reps(self) -> int:
+        """Per-task reps the cache's validator runs each arm at."""
+        return self._validator.reps
+
+    @property
+    def agent_model(self) -> Optional[str]:
+        """The model the cache's validator runner runs, or None when it names none."""
+        return getattr(self._validator.runner, "model", None)
+
     def is_cached(self, candidate_text: str) -> bool:
         """Report whether ``candidate_text`` already has a cached report.
 

@@ -1376,3 +1376,51 @@ class TestGroupedDatasetConsoleWiring:
         assert code == 1
         assert "Holdout has only 4 examples" in out
         assert "Mined rows are split by session, so a few long sessions can leave the holdout short." in out
+
+
+class TestScoreTieDeploys:
+    """A candidate whose holdout composites tie the baseline's in decimal
+    deploys on the default no-regression gate."""
+
+    @pytest.fixture
+    def skill_dir(self, tmp_path):
+        skills_root = tmp_path / "skills"
+        skill_path = skills_root / "demo-skill"
+        skill_path.mkdir(parents=True)
+        (skill_path / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: a test skill\n---\n\nDo X.\n"
+        )
+        return skills_root
+
+    def test_shuffled_tie_deploys_on_default_gate(self, skill_dir, tmp_path, monkeypatch):
+        import dataclasses
+
+        from tests.core.test_constraints import (
+            SHUFFLED_TIE_BASELINE,
+            SHUFFLED_TIE_EVOLVED,
+            _composites,
+        )
+        from tests.skills.test_evolve_skill_cl_aware_gate import (
+            _healthy_report,
+            _latest_gate_decision,
+            _patch_stack,
+            _run_evolve,
+        )
+
+        monkeypatch.chdir(tmp_path)
+        comp_b = _composites(SHUFFLED_TIE_BASELINE)
+        comp_e = _composites(SHUFFLED_TIE_EVOLVED)
+        sat = dataclasses.replace(
+            _healthy_report(), holdout_per_example=comp_b, holdout_score=sum(comp_b) / 10,
+        )
+        with _patch_stack(sat_report=sat, fake_cache=None), patch(
+            "evolution.skills.evolve_skill._holdout_evaluate_with_metric",
+            return_value=(sum(comp_e) / 10, comp_e),
+        ):
+            _run_evolve(skill_dir=skill_dir, extra_kwargs={"quality_gate": "default"})
+
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["decision"] == "deploy"
+        assert payload["decision_rule_used"] == "no_regression_only"
+        assert payload["reason"] == "passed"
+        assert "growth_quality_gate" not in payload["failed_constraints"]

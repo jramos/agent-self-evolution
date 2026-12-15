@@ -708,6 +708,31 @@ class TestSuiteSha256:
         assert cache.suite_sha256 != TaskSuite.from_jsonl(tmp_path / "suite.jsonl").sha256
 
 
+
+class TestGateIdentity:
+    """The reps and agent model a noise floor must match are the ones the
+    cache's validator actually runs."""
+
+    def _cache(self, tmp_path, runner):
+        from evolution.validation.validator import ClosedLoopValidator
+
+        return ClosedLoopFeedbackCache(
+            validator=ClosedLoopValidator(MagicMock(), runner, reps=3),
+            suite=_build_suite(tmp_path), artifact_name="write_file",
+            baseline_artifact_text="baseline desc",
+        )
+
+    def test_reps_and_agent_model_come_from_the_validator(self, tmp_path):
+        class _Runner:
+            model = "sonnet"
+
+        cache = self._cache(tmp_path, _Runner())
+        assert (cache.reps, cache.agent_model) == (3, "sonnet")
+
+    def test_runner_without_a_model_reports_none(self, tmp_path):
+        assert self._cache(tmp_path, object()).agent_model is None
+
+
 class TestTaskMessages:
     def _changed_report(self, suite_path: str) -> ValidationReport:
         return _build_report(
