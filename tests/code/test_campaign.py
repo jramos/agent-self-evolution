@@ -6,13 +6,16 @@ ledger, resume, stratification, and futility-stop logic deterministically.
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from click.testing import CliRunner
 
+from evolution.code import campaign as camp
 from evolution.code.campaign import Skip, main, run_campaign
 from evolution.code.campaign_report import OrganismResult
 from evolution.code.harvest import Candidate, stratify
+from tests.code.conftest import make_outcomes
 
 
 def _cands(n, tool="tools/t.py"):
@@ -121,6 +124,51 @@ class TestCampaignOrchestration:
         saved = json.loads((tmp_path / "campaign_report.json").read_text())
         assert saved["abort_reason"] == "unpriced_model"
         assert saved["unpriced_model"] == "qwen3-8b"
+
+
+class TestRunOrganism:
+    """Organism setup and gating, with the worktree and git replaced."""
+
+    _C = Candidate("tools/t.py", "tests/tools/test_t.py", "f" * 40, "p" * 40)
+
+    def _run(self, monkeypatch, established, gate=None):
+        class _Env:
+            def assert_authoritative(self, *a, **k): ...
+            def destroy(self): ...
+            def write_tool(self, *a, **k): ...
+
+        class _Engine:
+            def repair(self, *a, **k):
+                return object()
+
+        monkeypatch.setattr(camp, "_git_show", lambda *a, **k: "def add(a, b): return a\n")
+        monkeypatch.setattr(camp.WorktreeEnv, "create",
+                            classmethod(lambda cls, *a, **k: _Env()))
+        monkeypatch.setattr(camp, "establish_organism", lambda *a, **k: established)
+        if gate is not None:
+            monkeypatch.setattr(camp, "run_code_oracle_gate", gate)
+        return camp.run_organism(Path("/repo"), self._C, _Engine(), seeds=1,
+                                 base_python=None)
+
+    def test_organism_whose_bug_tests_the_oracle_never_passes_is_not_valid(self, monkeypatch):
+        oracle = make_outcomes(0, {"t::a": "skipped"})
+
+        assert self._run(monkeypatch, ((), oracle)) == Skip("not_valid")
+
+    def test_oracle_outcomes_reach_the_gate(self, monkeypatch):
+        oracle = make_outcomes(0, {"t::a": "passed"})
+        seen = []
+
+        def gate(env, **kw):
+            seen.append(kw)
+            return SimpleNamespace(deploy=True)
+
+        result = self._run(monkeypatch, (("t::a",), oracle), gate=gate)
+
+        assert result.seeds == [True]
+        assert seen[0]["oracle_outcomes"] is oracle
+        assert seen[0]["bug_tests"] == ("t::a",)
+        assert "oracle_failures" not in seen[0]
 
 
 class TestCampaignCli:

@@ -103,7 +103,7 @@ class TestCostCeiling:
         gate = _gate(tmp_path)
         assert gate["decision"] == "aborted"
         assert gate["reason"] == "cost_ceiling_exceeded"
-        assert gate["schema_version"] == "1"
+        assert gate["schema_version"] == "2"
         assert gate["artifact_type"] == "code"
         assert gate["target_tool"] == "tools/t.py"
         assert gate["cost_ceiling_usd"] == 1.5

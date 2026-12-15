@@ -32,10 +32,11 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from evolution.code.freeze_check import DEFAULT_MIN_RETAIN_RATIO, freeze_violations
+from evolution.code.outcomes import OutcomeDiff, RunOutcomes, compare, observed_pass
 from evolution.code.repair import RepairResult
-from evolution.code.worktree import NonAuthoritativeRunError, WorktreeEnv
+from evolution.code.worktree import NonAuthoritativeRunError, TestRun, WorktreeEnv
 
-GATE_SCHEMA_VERSION = "1"
+GATE_SCHEMA_VERSION = "2"
 DEFAULT_FLOOR_PATHS = ("tests/tools",)
 _PYTEST_NO_TESTS_COLLECTED = 5
 # The only pytest exits that state completely what failed: all-passed, ran-and-some-
@@ -71,6 +72,20 @@ def _incomplete_hint(output: str) -> str:
     return f"Could not collect: {shown}."
 
 
+def _outcome_hint(o: RunOutcomes) -> str:
+    """Name what kept a run from being complete, so the operator can act on it."""
+    if o.collect_errors:
+        return f"Could not collect: {', '.join(sorted(o.collect_errors)[:5])}."
+    if o.unreported:
+        return f"Did not report: {', '.join(o.unreported[:5])}."
+    if not o.recorded:
+        return "No outcomes were recorded (timeout, crash, or the process exited early)."
+    why = o.exit_disagreement()
+    if why:
+        return f"The exit status disagrees with the record: {why}."
+    return "No collection errors were named; check the output tail."
+
+
 def _is_authoritative(run) -> bool:
     return run.exit_code in _AUTHORITATIVE_EXITS
 
@@ -99,7 +114,7 @@ def _parse_pytest_failures(output: str) -> set[str]:
 
     pytest prints ``FAILED <nodeid> - <reason>`` / ``ERROR <nodeid> ...`` lines;
     we take the node id so two runs can be compared by identity. Used by the
-    baseline-diff floor to isolate failures the repair introduced from
+    product gate's floor to isolate failures the repair introduced from
     environment-level ones present on both runs."""
     failures: set[str] = set()
     for line in output.splitlines():
@@ -351,51 +366,103 @@ def _base_source(env: WorktreeEnv, tool_relpath: str) -> str:
     )
 
 
-def _baseline_diff_floor(
-    env: WorktreeEnv, tool_relpath: str, repaired: str, base_src: str,
-    floor_paths: tuple[str, ...],
-) -> tuple[list[str], dict, str]:
-    """Run the regression floor on repaired vs base source; return the failures
-    the repair INTRODUCED (not pre-existing), a guard dict, and the repaired
-    output tail. Shared by the campaign's oracle gate; the held-out gate keeps
-    its own inline copy so it stays byte-identical."""
-    repaired_floor = env.run_test(*floor_paths, extra_args=["--tb=no"], full_output=True)
-    if repaired_floor.exit_code == _PYTEST_NO_TESTS_COLLECTED:
-        return (["<no tests collected>"],
-                {"ran": list(floor_paths), "collected": 0}, repaired_floor.output[-2000:])
-    if not _is_authoritative(repaired_floor):
-        # Same refusal as the held-out gate's inline copy: a floor that answered
-        # nothing must not be scored as green.
-        raise NonAuthoritativeRunError(
-            f"regression floor exited {repaired_floor.exit_code} after "
-            f"{round(repaired_floor.duration_seconds, 1)}s; it made no statement about "
-            f"what failed: {repaired_floor.output[-500:]}"
-        )
-    repaired_failures = _parse_pytest_failures(repaired_floor.output)
-    if base_src == "":
-        base_failures: set[str] = set()
+@dataclass(frozen=True)
+class _FloorResult:
+    """One regression-floor comparison: a refusal, or the diff of base vs repaired."""
+
+    refusal: Optional[str]
+    diff: Optional[OutcomeDiff]
+    guard: dict
+    tail: str
+
+    def __post_init__(self) -> None:
+        if (self.refusal is None) == (self.diff is None):
+            raise ValueError("a floor result is either a refusal or a diff")
+        if self.refusal is not None and not self.refusal:
+            raise ValueError("a floor refusal must say why")
+
+
+def _floor_arm_refusal(run: TestRun, floor_paths: tuple[str, ...],
+                       label: str) -> Optional[str]:
+    """Why one floor run cannot be diffed, or None when it can."""
+    o = run.outcomes if run.outcomes is not None else RunOutcomes(
+        recorded=False, process_exit=run.exit_code)
+    if not o.complete:
+        return (f"{label} exited {run.exit_code} after {round(run.duration_seconds, 1)}s "
+                f"— it did not finish, so its failure set is incomplete and cannot be "
+                f"diffed. {_outcome_hint(o)}")
+    if not o.roster:
+        return f"{label} {list(floor_paths)} collected no tests (check the --floor-path)"
+    if o.collect_errors:
+        return (f"{label} could not collect {sorted(o.collect_errors)[:5]}; a floor with "
+                f"collection errors is not a complete run")
+    return None
+
+
+def _outcome_floor(
+    env: WorktreeEnv, tool_relpath: str, repaired: str, base_src: Optional[str],
+    floor_paths: tuple[str, ...], *, guards: dict,
+) -> _FloorResult:
+    """Run the regression floor on the repaired source, then on the base source,
+    and diff their outcomes.
+
+    Every arm must be complete, collect at least one test and collect without
+    errors, and the two arms must deselect the same tests: a repo's own marker
+    filter applies to both and is fine, but a difference means the runs are not
+    comparable. A new file (``base_src is None``) has no base, so its floor must
+    pass outright.
+    """
+    rep_run = env.run_test(*floor_paths, extra_args=["--tb=no"])
+    rep = rep_run.outcomes
+    base: Optional[RunOutcomes] = None
+    guard = {"ran": list(floor_paths), "duration_seconds": round(rep_run.duration_seconds, 2),
+             "is_full_suite": False}
+
+    def _refused(refusal: str, tail: str) -> _FloorResult:
+        return _FloorResult(refusal=refusal, diff=None, guard=guard, tail=tail[-2000:])
+
+    refusal = _floor_arm_refusal(rep_run, floor_paths, "regression floor")
+    if refusal:
+        return _refused(refusal, rep_run.output)
+    if base_src is None:
+        if not rep.clean_pass:
+            return _refused(f"regression floor failed on a new file: {sorted(rep.failures)[:10]}",
+                            rep_run.output)
+        diff = OutcomeDiff(lost=(), new_failures=(), newly_unobserved=())
     else:
         env.write_tool(tool_relpath, base_src)
         try:
-            base_floor = env.run_test(*floor_paths, extra_args=["--tb=no"], full_output=True)
+            base_run = env.run_test(*floor_paths, extra_args=["--tb=no"])
         finally:
             env.write_tool(tool_relpath, repaired)
-        if not _is_authoritative(base_floor):
-            raise NonAuthoritativeRunError(
-                f"regression floor baseline exited {base_floor.exit_code}; without a "
-                f"baseline the diff would attribute pre-existing failures to the repair"
-            )
-        base_failures = _parse_pytest_failures(base_floor.output)
-    new_failures = sorted(repaired_failures - base_failures)
-    guard = {
-        "ran": list(floor_paths),
-        "new_failures": new_failures,
-        "base_failure_count": len(base_failures),
-        "repaired_failure_count": len(repaired_failures),
-        "duration_seconds": round(repaired_floor.duration_seconds, 2),
-        "is_full_suite": False,
-    }
-    return new_failures, guard, repaired_floor.output[-2000:]
+        refusal = _floor_arm_refusal(base_run, floor_paths, "regression floor baseline")
+        if refusal:
+            return _refused(refusal, base_run.output)
+        base = base_run.outcomes
+        if set(base.deselected) != set(rep.deselected):
+            return _refused("regression floor arms deselected different tests; the two runs "
+                            "are not comparable", rep_run.output)
+        diff = compare(base, rep)
+    guard.update({
+        "new_failures": list(diff.new_failures),
+        "lost": list(diff.lost),
+        "newly_unobserved": list(diff.newly_unobserved),
+        "base_failure_count": len(base.failures) if base is not None else 0,
+        "repaired_failure_count": len(rep.failures),
+        "base_counts": base.counts() if base is not None else None,
+        "repaired_counts": rep.counts(),
+        "collect_errors": sorted(rep.collect_errors),
+        "deselected": sorted(rep.deselected),
+    })
+    return _FloorResult(refusal=None, diff=diff, guard=guard, tail=rep_run.output[-2000:])
+
+
+def _floor_veto_reason(diff: OutcomeDiff) -> str:
+    nf = list(diff.new_failures)
+    if nf:
+        return f"regression floor introduced {len(nf)} new failure(s): {nf[:10]}"
+    ids = list(diff.lost + diff.newly_unobserved)
+    return f"regression floor stopped passing or running {len(ids)} test(s) the base ran: {ids[:10]}"
 
 
 def run_code_oracle_gate(
@@ -404,9 +471,10 @@ def run_code_oracle_gate(
     tool_relpath: str,
     test_relpath: str,
     bug_tests: tuple[str, ...],
-    oracle_failures: frozenset[str],
     base_src: str,
     repair_result: RepairResult,
+    oracle_failures: Optional[frozenset[str]] = None,
+    oracle_outcomes: Optional[RunOutcomes] = None,
     pass_to_pass: tuple[str, ...] = (),
     floor_paths: Optional[tuple[str, ...]] = None,
     min_retain_ratio: float = DEFAULT_MIN_RETAIN_RATIO,
@@ -419,14 +487,21 @@ def run_code_oracle_gate(
     harvested historical bug carries. The worktree is at ``fix_sha`` (so the
     fix-commit test file with all bug-catching tests is present) with the buggy
     parent tool written in; ``base_src`` is that buggy parent source (the repair's
-    starting point) and ``oracle_failures`` is the set of node-ids the upstream
-    fix itself fails on the full test file (env-flaky tests that cancel out).
+    starting point) and ``oracle_outcomes`` is the upstream fix's own run of the
+    full test file (see :func:`evolution.code.harvest.establish_organism`).
 
-    A repair is CORRECT iff: surface frozen + file-scope clean + it passes the
-    bug-catching tests + it introduces no failure the upstream fix does not also
-    have (matches the oracle across the full fix-commit test file). The oracle
-    match over the tool's whole test file IS the regression check for a
-    measurement run, so the broad ``tests/tools`` cross-tool floor is OFF by
+    A repair is CORRECT iff: surface frozen + file-scope clean + every bug test
+    runs and passes + a complete run of the full fix-commit test file loses
+    nothing the oracle ran: no new failure, no oracle pass that stops passing, no
+    oracle verdict that turns into a skip or disappears. A skip is never a pass.
+
+    ``oracle_failures`` is the SWE-bench form, whose env grades itself and
+    reports failure sets rather than outcomes; it keeps the failure-set
+    comparison over ``pass_to_pass`` (or ``test_relpath`` when that is empty).
+    Exactly one of ``oracle_outcomes`` and ``oracle_failures`` must be given.
+
+    The oracle match over the tool's whole test file IS the regression check for
+    a measurement run, so the broad ``tests/tools`` cross-tool floor is OFF by
     default (it is ~minutes/run and a product-deploy concern, not a
     correctness-of-re-derivation one); pass ``floor_paths`` to enable it.
 
@@ -436,6 +511,19 @@ def run_code_oracle_gate(
     deferred L3). An honest repair proposer (not adversarial) makes hardcoding
     unlikely, which is why test-match is an adequate correctness proxy here.
     """
+    if oracle_outcomes is None and oracle_failures is None:
+        raise ValueError("run_code_oracle_gate needs oracle_outcomes, or oracle_failures from "
+                         "an env that grades itself (the SWE-bench pass_to_pass form)")
+    if oracle_outcomes is not None and oracle_failures is not None:
+        raise ValueError("pass oracle_outcomes or oracle_failures, not both")
+    if oracle_outcomes is not None and not (
+            oracle_outcomes.complete and not oracle_outcomes.collect_errors
+            and not oracle_outcomes.deselected):
+        raise ValueError(
+            f"oracle_outcomes is not complete evidence: exit {oracle_outcomes.process_exit}, "
+            f"unreported {list(oracle_outcomes.unreported[:5])}, collect errors "
+            f"{sorted(oracle_outcomes.collect_errors)[:5]}, deselected "
+            f"{sorted(oracle_outcomes.deselected)[:5]}")
     guards: dict = {}
     decision: dict = {
         "schema_version": GATE_SCHEMA_VERSION,
@@ -444,7 +532,8 @@ def run_code_oracle_gate(
         "target_tool": tool_relpath,
         "test": test_relpath,
         "bug_tests": list(bug_tests),
-        "oracle_failure_count": len(oracle_failures),
+        "oracle_failure_count": (len(oracle_outcomes.failures) if oracle_outcomes is not None
+                                 else len(oracle_failures)),
         "pass_to_pass_count": len(pass_to_pass),
         "repair": {
             "fixed": repair_result.fixed,
@@ -483,39 +572,91 @@ def run_code_oracle_gate(
     if offenders:
         return _reject(f"files other than the target tool changed: {offenders}")
 
-    # the bug is actually fixed
-    bug_fail = env.failing_tests(*bug_tests)
-    guards["bug_tests_passed"] = not bug_fail
-    if bug_fail:
-        return _reject(f"repair does not pass the bug tests: {sorted(bug_fail)[:6]}")
-
-    # oracle match — the repair introduces no failure the upstream fix doesn't
-    # also have, across the FULL fix-commit test file (catches a fix that passes
-    # the bug tests but breaks other behavior the upstream fix preserves).
-    # pass_to_pass narrows the scope to specific node-ids (SWE-bench path); when
-    # empty the full test file is the scope (Hermes path, byte-identical to before).
-    oracle_scope = pass_to_pass or (test_relpath,)
-    new_vs_oracle = sorted(env.failing_tests(*oracle_scope) - set(oracle_failures))
-    guards["oracle_match"] = {"new_vs_oracle": new_vs_oracle,
-                              "oracle_failure_count": len(oracle_failures),
-                              "oracle_scope_size": len(oracle_scope)}
-    if new_vs_oracle:
-        return _reject(f"repair fails {len(new_vs_oracle)} test(s) the upstream fix "
-                       f"passes: {new_vs_oracle[:6]}")
+    if oracle_outcomes is not None:
+        refusal = _oracle_outcome_checks(env, test_relpath, bug_tests, oracle_outcomes, guards)
+        if refusal:
+            return _reject(refusal)
+    else:
+        # The SWE-bench form: failure sets from the env's own grading seam.
+        bug_fail = env.failing_tests(*bug_tests)
+        guards["bug_tests_passed"] = not bug_fail
+        if bug_fail:
+            return _reject(f"repair does not pass the bug tests: {sorted(bug_fail)[:6]}")
+        oracle_scope = pass_to_pass or (test_relpath,)
+        new_vs_oracle = sorted(env.failing_tests(*oracle_scope) - set(oracle_failures))
+        guards["oracle_match"] = {"new_vs_oracle": new_vs_oracle,
+                                  "oracle_failure_count": len(oracle_failures),
+                                  "oracle_scope_size": len(oracle_scope)}
+        if new_vs_oracle:
+            return _reject(f"repair fails {len(new_vs_oracle)} test(s) the upstream fix "
+                           f"passes: {new_vs_oracle[:6]}")
 
     # optional broad cross-tool regression floor (off by default — oracle-match
     # above is the regression check for a measurement run)
     if floor_paths:
-        new_failures, floor_guard, tail = _baseline_diff_floor(
-            env, tool_relpath, repaired, base_src, floor_paths)
-        guards["floor"] = floor_guard
-        if new_failures:
-            decision["floor_output_tail"] = tail
-            return _reject(f"regression floor introduced {len(new_failures)} new "
-                           f"failure(s): {new_failures[:10]}")
+        floor = _outcome_floor(env, tool_relpath, repaired, base_src, floor_paths,
+                               guards=guards)
+        guards["floor"] = floor.guard
+        if floor.refusal:
+            decision["floor_output_tail"] = floor.tail
+            return _reject(floor.refusal)
+        if floor.diff.veto:
+            decision["floor_output_tail"] = floor.tail
+            return _reject(_floor_veto_reason(floor.diff))
     else:
         guards["floor"] = None
 
     decision["decision"] = "correct"
     decision["reason"] = "bug fixed, matches upstream-fix oracle, surface frozen, floor green"
     return CodeGateResult(deploy=True, reason=decision["reason"], decision=decision)
+
+
+def _oracle_outcome_checks(
+    env: WorktreeEnv, test_relpath: str, bug_tests: tuple[str, ...],
+    oracle: RunOutcomes, guards: dict,
+) -> Optional[str]:
+    """The bug-test and oracle-scope checks on recorded outcomes; the reject
+    reason, or None when the repair matches the oracle."""
+    b_run = env.run_test(*bug_tests, extra_args=["--tb=no"])
+    b = _recorded(b_run, "bug-test run")
+    unobserved = [t for t in bug_tests if not observed_pass(b, t)]
+    guards["bug_tests_passed"] = b.clean_pass and not unobserved
+    guards["bug_tests_unobserved"] = unobserved
+    if b.failures:
+        return f"repair does not pass the bug tests: {sorted(b.failures)[:6]}"
+    if not b.clean_pass:
+        return (f"repair does not pass the bug tests: the bug-test run exited "
+                f"{b_run.exit_code} and is not complete evidence. {_outcome_hint(b)}")
+    if not guards["bug_tests_passed"]:
+        return (f"repair does not pass the bug tests: {unobserved[:6]} did not run and pass "
+                f"(skipped, xfailed, deselected or not reported)")
+
+    s_run = env.run_test(test_relpath, extra_args=["--tb=no"])
+    s = _recorded(s_run, "oracle scope run")
+    if not s.complete or s.deselected or s.collect_errors:
+        guards["oracle_match"] = {"comparable": False, "deselected": sorted(s.deselected),
+                                  "collect_errors": sorted(s.collect_errors)}
+        return (f"oracle scope run is not comparable: exit {s_run.exit_code}, unreported "
+                f"{list(s.unreported[:5])}, collect errors {sorted(s.collect_errors)[:5]}, "
+                f"deselected {sorted(s.deselected)[:5]}")
+    d = compare(oracle, s)
+    guards["oracle_match"] = {
+        "comparable": True, "new_vs_oracle": list(d.new_failures),
+        "lost": list(d.lost), "newly_unobserved": list(d.newly_unobserved),
+        "oracle_failure_count": len(oracle.failures), "oracle_scope_size": 1,
+        "counts": s.counts(), "oracle_counts": oracle.counts(),
+    }
+    if d.veto:
+        ids = sorted(set(d.new_failures + d.lost + d.newly_unobserved))
+        return (f"repair fails, skips or stops running {len(ids)} test(s) the upstream "
+                f"fix ran: {ids[:6]}")
+    return None
+
+
+def _recorded(run: TestRun, what: str) -> RunOutcomes:
+    """The run's outcomes, or a refusal when it recorded none."""
+    if run.outcomes is None or not run.outcomes.recorded:
+        raise NonAuthoritativeRunError(
+            f"{what} exited {run.exit_code} and recorded no outcomes, so it established nothing"
+        )
+    return run.outcomes

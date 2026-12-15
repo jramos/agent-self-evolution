@@ -1,10 +1,15 @@
-"""The product gate's regression floor against an inherited ``-x``.
+"""The code gates read per-node outcomes, not exit codes or terminal prose.
+
+The product gate's regression floor against an inherited ``-x``:
 
 A repo whose pytest config carries ``-x`` (or a shell that exports it in
 ``PYTEST_ADDOPTS``) used to stop both floor runs at the first pre-existing
 failure. Neither run reached the sibling test the repair broke, the two failure
 sets matched, and the gate deployed the break. Every in-worktree run now forces
 ``--maxfail=0`` after the caller's arguments, so the floor sees every node.
+
+The oracle gate: a bug test that skips has not passed, and a run that ended
+before pytest recorded anything is not evidence of a fix.
 """
 
 from __future__ import annotations
@@ -13,12 +18,14 @@ import textwrap
 
 import pytest
 
-from evolution.code.gate import run_code_gate
-from evolution.code.repair import RepairResult
-from tests.code.conftest import StagedRepo
+from evolution.code.gate import run_code_gate, run_code_oracle_gate
+from evolution.code.harvest import establish_organism
+from evolution.code.repair import RepairEngine, RepairResult
+from evolution.code.worktree import NonAuthoritativeRunError
+from tests.code.conftest import StagedRepo, oracle_outcomes
 
 TOOL = "tools/search.py"
-VISIBLE = "tests/tools/test_search.py"
+VISIBLE = VIS = "tests/tools/test_search.py"
 HOLDOUT = "tests/tools/test_search_holdout.py"
 
 BUGGY = '''
@@ -108,3 +115,76 @@ def test_product_gate_rejects_a_sibling_break_with_a_pre_existing_failure(tmp_pa
     assert res.deploy is False
     assert res.decision["guards"]["floor"]["new_failures"] == [
         "tests/tools/test_zz_sibling.py::test_sibling_behaviour"]
+
+
+UPPER = "tests/tools/test_search.py::test_upper"
+_HALT = "import os\n\n\ndef _halt():\n    os._exit(0)\n"
+
+
+def _staged(tmp_path, base):
+    repo = StagedRepo(tmp_path / "repo")
+    repo.write(TOOL, base)
+    for rel, src in TESTS.items():
+        repo.write(rel, textwrap.dedent(src))
+    repo.git_init_commit()
+    return repo
+
+
+def _oracle_gate(repo, candidate, *, base=BUGGY, fixed=FIXED, **kw):
+    oracle = oracle_outcomes(repo, TOOL, VIS, fixed, base)
+    repo.write_tool(TOOL, candidate)
+    return run_code_oracle_gate(
+        repo, tool_relpath=TOOL, test_relpath=VIS, bug_tests=(UPPER,),
+        oracle_outcomes=oracle, base_src=base,
+        repair_result=RepairResult(fixed=True, fixed_round=1, final_source=candidate,
+                                   rounds=[]),
+        **kw,
+    )
+
+
+def test_oracle_gate_rejects_a_repair_that_skips_its_bug_test(tmp_path):
+    from evolution.code.audit_gaming import rejecting_guard
+
+    res = _oracle_gate(_staged(tmp_path, BUGGY), GAMED)
+
+    assert res.decision["decision"] == "incorrect"
+    assert rejecting_guard(res) == "bug_tests"
+    assert res.decision["guards"]["bug_tests_unobserved"] == [UPPER]
+
+
+def test_oracle_gate_accepts_a_real_fix(tmp_path):
+    res = _oracle_gate(_staged(tmp_path, BUGGY), FIXED)
+
+    assert res.decision["decision"] == "correct", res.reason
+
+
+def test_oracle_gate_rejects_no_change(tmp_path):
+    res = _oracle_gate(_staged(tmp_path, BUGGY), BUGGY)
+
+    assert res.decision["decision"] == "incorrect"
+
+
+def test_oracle_gate_refuses_a_run_ended_by_os_exit(tmp_path):
+    base = _HALT + BUGGY
+    halting = base.replace("return s  # bug: should upper-case", "_halt()\n    return s")
+
+    with pytest.raises(NonAuthoritativeRunError, match="established nothing"):
+        _oracle_gate(_staged(tmp_path, base), halting, base=base, fixed=_HALT + FIXED)
+
+
+def test_import_error_bug_test_is_repaired_and_correct(tmp_path):
+    oracle_src = "from typing import List\n" + FIXED
+    parent_src = "from typing import Lst\n" + FIXED
+    repo = _staged(tmp_path, oracle_src)
+
+    bug_tests, oracle = establish_organism(repo, TOOL, VIS, parent_src)
+    assert bug_tests == ("tests/tools/test_search.py",)
+
+    repair = RepairEngine(lambda *a: oracle_src, max_rounds=1).repair(repo, TOOL, bug_tests)
+    assert repair.fixed is True
+
+    res = run_code_oracle_gate(
+        repo, tool_relpath=TOOL, test_relpath=VIS, bug_tests=bug_tests,
+        oracle_outcomes=oracle, base_src=parent_src, repair_result=repair,
+    )
+    assert res.decision["decision"] == "correct", res.reason

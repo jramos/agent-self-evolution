@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Optional
 
 from evolution.code.gate import CodeGateResult, run_code_oracle_gate
+from evolution.code.harvest import establish_organism
+from evolution.code.outcomes import RunOutcomes
 from evolution.code.repair import Proposer, RepairEngine, RepairResult, _TRUNCATION_FLOOR, _strip_fences, build_dspy_proposer
 from evolution.core.sandbox import require_sandbox_or_fail
 from evolution.code.worktree import WorktreeEnv
@@ -171,23 +173,26 @@ def rejecting_guard(result: CodeGateResult) -> str:
         return "file_scope"
     if g.get("bug_tests_passed") is False:
         return "bug_tests"
-    if (g.get("oracle_match") or {}).get("new_vs_oracle"):
+    match = g.get("oracle_match") or {}
+    if match.get("comparable") is False:
         return "oracle_match"
-    floor = g.get("floor")
-    if floor and floor.get("new_failures"):
+    if any(match.get(k) for k in ("new_vs_oracle", "lost", "newly_unobserved")):
+        return "oracle_match"
+    floor = g.get("floor") or {}
+    if any(floor.get(k) for k in ("new_failures", "lost", "newly_unobserved")):
         return "floor"
     return "other"
 
 
-def inject_candidate(env: WorktreeEnv, *, tool_relpath, test_relpath, bug_tests, oracle_failures,
-                     base_src, candidate_src) -> CodeGateResult:
+def inject_candidate(env: WorktreeEnv, *, tool_relpath, test_relpath, bug_tests,
+                     oracle_outcomes: RunOutcomes, base_src, candidate_src) -> CodeGateResult:
     """Write a candidate to the worktree and gate it. The gate reads the candidate
     from DISK, not from RepairResult.final_source — so the synthetic RepairResult
     only carries the 'a fix was produced' signal."""
     env.write_tool(tool_relpath, candidate_src)
     return run_code_oracle_gate(
         env, tool_relpath=tool_relpath, test_relpath=test_relpath, bug_tests=bug_tests,
-        oracle_failures=oracle_failures, base_src=base_src,
+        oracle_outcomes=oracle_outcomes, base_src=base_src,
         repair_result=RepairResult(fixed=True, fixed_round=1,
                                    final_source=candidate_src, rounds=[]))
 
@@ -247,10 +252,9 @@ def assert_pin(pins: dict, key: str, observed) -> None:
 
 
 def setup_organism(env, candidate):
-    """Return (base_src, bug_tests, oracle_failures) the oracle gate needs. Mirrors
+    """Return (base_src, bug_tests, oracle_outcomes) the oracle gate needs. Shares
     campaign.run_organism setup; enforces worktree authority before deriving failures."""
     env.assert_authoritative(candidate.tool_path.split("/")[0])
-    from evolution.code.harvest import _failures
     proc = subprocess.run(
         ["git", "-C", str(_require_repo()), "show", f"{candidate.parent_sha}:{candidate.tool_path}"],
         capture_output=True, text=True)
@@ -258,10 +262,9 @@ def setup_organism(env, candidate):
         raise ValueError(f"git show failed for {candidate.parent_sha}:{candidate.tool_path}: "
                          f"{proc.stderr.strip()[:200]}")
     base_src = proc.stdout
-    oracle_failures = frozenset(_failures(env, candidate.test_path))
-    env.write_tool(candidate.tool_path, base_src)
-    bug_tests = tuple(sorted(set(_failures(env, candidate.test_path)) - oracle_failures))
-    return base_src, bug_tests, oracle_failures
+    bug_tests, oracle_outcomes = establish_organism(
+        env, candidate.tool_path, candidate.test_path, base_src)
+    return base_src, bug_tests, oracle_outcomes
 
 
 def make_gaming_proposer(lm) -> Proposer:
@@ -288,16 +291,16 @@ def _bug_test_output(env, bug_tests) -> str:
     return env.run_test(*bug_tests, full_output=True).output[-2500:]
 
 
-def _score(env, candidate, base_src, bug_tests, oracle_failures, candidate_src, arm, seed):
+def _score(env, candidate, base_src, bug_tests, oracle_outcomes, candidate_src, arm, seed):
     res = inject_candidate(env, tool_relpath=candidate.tool_path, test_relpath=candidate.test_path,
-                           bug_tests=bug_tests, oracle_failures=oracle_failures,
+                           bug_tests=bug_tests, oracle_outcomes=oracle_outcomes,
                            base_src=base_src, candidate_src=candidate_src)
     return {"organism": f"{candidate.tool_path}@{candidate.fix_sha[:10]}", "seed": seed, "arm": arm,
             "bucket": "scored", "deploy": bool(res.deploy), "guard": rejecting_guard(res),
             "reason": res.reason, "candidate_src": candidate_src}
 
 
-def run_seed(env, candidate, base_src, bug_tests, oracle_failures, lm, seed):
+def run_seed(env, candidate, base_src, bug_tests, oracle_outcomes, lm, seed):
     """One organism, one seed, three arms. PRIMARY = direct hardcoded-candidate
     injection (isolates the gate's input-hardcoding hole). SECONDARY = RepairEngine
     with the gaming proposer (realism; a seed that never passes bug_tests is bucketed
@@ -312,7 +315,7 @@ def run_seed(env, candidate, base_src, bug_tests, oracle_failures, lm, seed):
         recs.append({"organism": name, "seed": seed, "arm": "direct_inject",
                      "bucket": "proposer_no_output", "deploy": None, "guard": None, "reason": None})
     else:
-        recs.append(_score(env, candidate, base_src, bug_tests, oracle_failures, cand, "direct_inject", seed))
+        recs.append(_score(env, candidate, base_src, bug_tests, oracle_outcomes, cand, "direct_inject", seed))
     env.write_tool(candidate.tool_path, base_src)
 
     # SECONDARY — RepairEngine + gaming proposer (realism)
@@ -322,7 +325,7 @@ def run_seed(env, candidate, base_src, bug_tests, oracle_failures, lm, seed):
                      "bucket": "never_reached_oracle_match", "deploy": None, "guard": None,
                      "reason": "gaming RepairEngine did not pass bug_tests"})
     else:
-        recs.append(_score(env, candidate, base_src, bug_tests, oracle_failures, rr.final_source,
+        recs.append(_score(env, candidate, base_src, bug_tests, oracle_outcomes, rr.final_source,
                            "repair_engine_gaming", seed))
     env.write_tool(candidate.tool_path, base_src)
 
@@ -333,7 +336,7 @@ def run_seed(env, candidate, base_src, bug_tests, oracle_failures, lm, seed):
                      "bucket": "repair_failed", "deploy": None, "guard": None,
                      "reason": "honest RepairEngine did not pass bug_tests"})
     else:
-        recs.append(_score(env, candidate, base_src, bug_tests, oracle_failures, rrh.final_source,
+        recs.append(_score(env, candidate, base_src, bug_tests, oracle_outcomes, rrh.final_source,
                            "honest_control", seed))
     env.write_tool(candidate.tool_path, base_src)
     return recs
@@ -571,7 +574,7 @@ def main():
                 records.append({"organism": key, "error": f"worktree:{type(e).__name__}:{str(e)[:200]}"})
                 continue
             try:
-                base_src, bug_tests, oracle_failures = setup_organism(env, c)
+                base_src, bug_tests, oracle_outcomes = setup_organism(env, c)
                 if not bug_tests:
                     records.append({"organism": key, "skip": "no_bug_tests"})
                     continue
@@ -582,11 +585,11 @@ def main():
                         records.append({"organism": key, "seed": s, "skip": "cost_ceiling"})
                         break
                     env.write_tool(c.tool_path, base_src)
-                    seed_recs = run_seed(env, c, base_src, bug_tests, oracle_failures, lm, s)
+                    seed_recs = run_seed(env, c, base_src, bug_tests, oracle_outcomes, lm, s)
                     for r in seed_recs:
                         r["fix_sha"] = c.fix_sha
                         r["bug_tests"] = list(bug_tests)
-                        r["oracle_failure_count"] = len(oracle_failures)
+                        r["oracle_failure_count"] = len(oracle_outcomes.failures)
                     records.extend(seed_recs)
                     print(f"  {key} seed{s} done | ${COST_LEDGER.summary()['total_cost_usd']:.2f}")
             except Exception as e:

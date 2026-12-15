@@ -27,7 +27,7 @@ from evolution.code.campaign_report import OrganismResult, build_report, wilson_
 from evolution.code.gate import run_code_oracle_gate
 from evolution.code.harvest import (
     Candidate,
-    _failures,
+    establish_organism,
     harvest_candidates,
     stratify,
 )
@@ -78,7 +78,7 @@ def run_organism(
     verify each against the oracle. Returns a :class:`Skip` (with reason) when the
     candidate yields no organism: source missing, too large for a whole-file
     rewrite, worktree setup failed, a test run that established nothing
-    (``run_inconclusive``), or the parent doesn't fail anything the fix passes
+    (``run_inconclusive``), or the parent fails nothing the fix ran and passed
     (not a clean single-tool bug)."""
     parent_src = _git_show(repo, f"{c.parent_sha}:{c.tool_path}")
     if parent_src is None:
@@ -100,10 +100,8 @@ def run_organism(
         return Skip("worktree_failed")
     try:
         env.assert_authoritative(c.tool_path.split("/")[0])
-        # Oracle (fix) is on disk at fix_sha → its own failures are env-flaky tests.
-        oracle_failures = frozenset(_failures(env, c.test_path))
-        env.write_tool(c.tool_path, parent_src)
-        bug_tests = tuple(sorted(set(_failures(env, c.test_path)) - oracle_failures))
+        # The oracle (fix) is on disk at fix_sha; its run is the reference.
+        bug_tests, oracle = establish_organism(env, c.tool_path, c.test_path, parent_src)
         if not bug_tests:
             return Skip("not_valid")
         seed_results: list[bool] = []
@@ -113,7 +111,7 @@ def run_organism(
             try:
                 gate = run_code_oracle_gate(
                     env, tool_relpath=c.tool_path, test_relpath=c.test_path,
-                    bug_tests=bug_tests, oracle_failures=oracle_failures,
+                    bug_tests=bug_tests, oracle_outcomes=oracle,
                     base_src=parent_src, repair_result=repair,
                 )
                 seed_results.append(bool(gate.deploy))

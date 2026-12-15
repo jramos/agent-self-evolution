@@ -96,7 +96,7 @@ def test_oracle_gate_cannot_certify_a_timed_out_run(tmp_path, monkeypatch):
             tool_relpath="tools/calc.py",
             test_relpath="tests/test_calc.py",
             bug_tests=("tests/test_calc.py::test_add",),
-            oracle_failures=frozenset(),
+            oracle_outcomes=make_outcomes(0, {"tests/test_calc.py::test_add": "passed"}),
             base_src="def add(a, b):\n    return a\n",
             repair_result=RepairResult(
                 fixed=True, fixed_round=1, rounds=[], final_source=_WRONG_REPAIR
@@ -114,7 +114,6 @@ def test_campaign_records_an_inconclusive_run_honestly(monkeypatch, tmp_path):
     from pathlib import Path
 
     from evolution.code import campaign as camp
-    from evolution.code.worktree import NonAuthoritativeRunError
 
     class _Candidate:
         tool_path = "tools/x.py"
@@ -127,9 +126,8 @@ def test_campaign_records_an_inconclusive_run_honestly(monkeypatch, tmp_path):
         def assert_authoritative(self, *a, **k): ...
         def destroy(self): ...
         def run_test(self, *a, **k):
-            raise AssertionError("_failures must go through the failing_tests seam")
-        def failing_tests(self, *a, **k):
-            raise NonAuthoritativeRunError("pytest exited None")
+            return TestRun(passed=False, output="pytest timed out", duration_seconds=600.0,
+                           exit_code=None, outcomes=RunOutcomes(recorded=False))
 
     monkeypatch.setattr(camp, "_git_show", lambda *a, **k: "def add(a, b): return a")
     monkeypatch.setattr(camp.WorktreeEnv, "create", classmethod(lambda cls, *a, **k: _Env()))
@@ -308,15 +306,10 @@ def test_inconclusive_while_scoring_is_a_failed_seed_not_a_skip(monkeypatch, tmp
 
     monkeypatch.setattr(camp, "_git_show", lambda *a, **k: "def add(a, b): return a")
     monkeypatch.setattr(camp.WorktreeEnv, "create", classmethod(lambda cls, *a, **k: _Env()))
-    # First call is the oracle (fix) run, second is the buggy parent: their
-    # difference is what makes a valid organism with real bug tests.
-    calls = {"n": 0}
-
-    def failures(env, path):
-        calls["n"] += 1
-        return set() if calls["n"] == 1 else {"tests/test_x.py::test_bug"}
-
-    monkeypatch.setattr(camp, "_failures", failures)
+    monkeypatch.setattr(camp, "establish_organism", lambda *a, **k: (
+        ("tests/test_x.py::test_bug",),
+        make_outcomes(0, {"tests/test_x.py::test_bug": "passed"}),
+    ))
 
     def boom(*a, **k):
         raise NonAuthoritativeRunError("oracle scope hung")

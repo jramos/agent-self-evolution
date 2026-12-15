@@ -119,6 +119,22 @@ class StagedRepo:
         return self._git("diff").stdout
 
 
+def oracle_outcomes(repo: "StagedRepo", tool: str, test: str, fixed_src: str,
+                    buggy_src: str) -> RunOutcomes:
+    """The upstream fix's own run of ``test``, taken the way the campaign takes it.
+
+    Writes ``fixed_src``, runs ``test``, then puts ``buggy_src`` back so the repo
+    is left at the state the repair starts from.
+    """
+    repo.write_tool(tool, fixed_src)
+    try:
+        o = repo.run_test(test, extra_args=["--tb=no"]).outcomes
+    finally:
+        repo.write_tool(tool, buggy_src)
+    assert o is not None and o.complete, o
+    return o
+
+
 # Buggy and fixed are equal-length (only the operator differs) so the toy
 # fixture stays above the realistic 0.8 retain floor — real tool files are large
 # and a one-operator fix never trips it; a 2-line toy would without this care.
