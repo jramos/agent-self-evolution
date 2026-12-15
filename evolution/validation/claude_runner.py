@@ -37,8 +37,6 @@ import time
 from pathlib import Path
 from typing import Optional
 
-import litellm
-
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostLedger,
@@ -48,6 +46,13 @@ from evolution.core.sandbox import (  # noqa: F401 — re-exported at its histor
     macos_write_sandbox_profile as _macos_write_sandbox_profile,
     sandbox_available,
     wrap_argv,
+)
+from evolution.validation.agent_cost import (
+    INVALID,
+    UsageReading,
+    price_agent_tokens,
+    read_usd,
+    warn_invalid_usd,
 )
 from evolution.validation.agent_runner import (
     CANDIDATE_PLUGIN_NAME,
@@ -183,10 +188,18 @@ class ClaudeCodeAgentRunner:
                     error=f"claude command not found: {exc}",
                 )
             else:
-                result = _parse_stream_json(
-                    proc.stdout, duration_seconds=time.time() - start,
-                    stderr_tail=proc.stderr[-500:],
-                )
+                try:
+                    result = _parse_stream_json(
+                        proc.stdout, duration_seconds=time.time() - start,
+                        stderr_tail=proc.stderr[-500:],
+                    )
+                except Exception as exc:  # noqa: BLE001 — a billed run must still be metered
+                    logger.warning("failed to parse claude stream-json: %s", exc)
+                    result = AgentRunResult(
+                        tool_calls_seq=[], final_text_tail="",
+                        duration_seconds=time.time() - start,
+                        error=f"claude stream-json parse failed: {exc}",
+                    )
         finally:
             shutil.rmtree(home, ignore_errors=True)
         # Record + enforce the cost ceiling eagerly: Layer-1/convention scoring
@@ -262,28 +275,6 @@ class ClaudeCodeAgentRunner:
         return claude_argv
 
 
-
-
-def _price_from_tokens(model: Optional[str], tokens: dict) -> Optional[float]:
-    """Compute USD cost from token counts via litellm when the agent reported $0.
-
-    Returns None when the model is unknown/unpriced or token counts are zero, so a
-    truly-uncaptured run stays flagged rather than being faked as $0. Mirrors the
-    Hermes runner's fallback for subscription/OAuth runs (which report $0 cost)."""
-    if not model:
-        return None
-    inp = tokens.get("input_tokens") or 0
-    out = tokens.get("output_tokens") or 0
-    if inp + out == 0:
-        return None
-    try:
-        pin, pout = litellm.cost_per_token(model=model, prompt_tokens=inp, completion_tokens=out)
-        total = pin + pout
-        return total if total > 0 else None
-    except Exception:  # noqa: BLE001 — litellm raises widely for unknown models
-        return None
-
-
 def _parse_stream_json(
     stdout: str, *, duration_seconds: float, stderr_tail: str = ""
 ) -> AgentRunResult:
@@ -291,13 +282,16 @@ def _parse_stream_json(
 
     Events: ``system/init`` (model), ``assistant`` (content blocks incl. ``tool_use``),
     and a final ``result`` (total_cost_usd, usage, final text, is_error). Cost resolves
-    actual(>0) → litellm-computed-from-tokens → uncaptured (a billed subscription run
-    reports $0, so we price it from tokens rather than silently counting it free).
+    actual(finite, >0) → litellm-computed-from-tokens (cache reads and writes included)
+    → uncaptured (a billed subscription run reports $0, so we price it from tokens
+    rather than silently counting it free). An invalid usage counter leaves the run
+    uncaptured unless a valid actual cost was reported.
     """
     tool_calls_seq: list[str] = []
     tool_calls_with_args: list[dict] = []
     final_text = ""
-    cost: Optional[float] = None
+    total_usd: float | None = None
+    reading = UsageReading()
     tokens: dict = {}
     model_name: Optional[str] = None
     err: Optional[str] = None
@@ -328,14 +322,18 @@ def _parse_stream_json(
         elif etype == "result":
             saw_result = True
             final_text = str(ev.get("result") or "")
-            cost = ev.get("total_cost_usd")
+            reported_usd = read_usd(ev.get("total_cost_usd"))
+            if reported_usd is INVALID:
+                warn_invalid_usd("total_cost_usd", ev.get("total_cost_usd"))
+            total_usd = reported_usd if isinstance(reported_usd, float) else None
             u = ev.get("usage") or {}
-            tokens = {
-                "input_tokens": u.get("input_tokens", 0),
-                "output_tokens": u.get("output_tokens", 0),
-                "cache_read_tokens": u.get("cache_read_input_tokens", 0),
-                "cache_write_tokens": u.get("cache_creation_input_tokens", 0),
-            }
+            reading = UsageReading.from_counts(
+                input_tokens=u.get("input_tokens"),
+                output_tokens=u.get("output_tokens"),
+                cache_read_tokens=u.get("cache_read_input_tokens"),
+                cache_write_tokens=u.get("cache_creation_input_tokens"),
+            )
+            tokens = reading.as_tokens()
             if ev.get("is_error"):
                 err = f"claude result is_error: {final_text[:200]}"
 
@@ -343,19 +341,20 @@ def _parse_stream_json(
         err = f"no result event in claude stream-json output (stderr: {stderr_tail[:200]})"
     # Degraded/empty completion (transport drop, interrupted run): a result event
     # that produced no tools, no text, and no tokens is not artifact-quality
-    # evidence — abstain rather than score it as a (false) loss/pass.
+    # evidence — abstain rather than score it as a (false) loss/pass. An invalid
+    # counter is unknown rather than zero, so it cannot vouch for the run.
     if err is None and not tool_calls_seq and not final_text.strip() \
-            and (tokens.get("input_tokens", 0) + tokens.get("output_tokens", 0)) == 0:
+            and (reading.invalid or reading.total() == 0):
         err = "claude returned an empty/degraded result (no tools, text, or tokens)"
     # A usage-limit or overload reply is a normal-looking result with no tool calls;
     # scored as-is it fails every positive and passes every negative routing task.
     if err is None and not tool_calls_seq and _LIMIT_STUB_RE.search(final_text.strip()):
         err = f"{_STUB_ERROR_PREFIX}: {final_text.strip()[:120]}"
 
-    if cost is not None and cost > 0:
-        agent_cost, source = cost, "actual"
+    if total_usd is not None and total_usd > 0:
+        agent_cost, source = total_usd, "actual"
     else:
-        computed = _price_from_tokens(model_name, tokens)
+        computed = price_agent_tokens(model_name, reading)
         agent_cost, source = (computed, "computed") if computed is not None else (None, "uncaptured")
 
     return AgentRunResult(

@@ -20,10 +20,10 @@ import pytest
 
 from evolution.core.hermes_home import HermesHomeError
 from evolution.validation import hermes_runner
+from evolution.validation.agent_cost import UsageReading, price_agent_tokens
 from evolution.validation.agent_runner import TaskRunContext
 from evolution.validation.hermes_runner import (
     HermesAgentRunner,
-    _price_from_tokens,
     _strip_litellm_provider_prefix,
     parse_session_from_db,
     parse_session_result,
@@ -575,18 +575,20 @@ class TestPriceFromTokens:
 
     def test_litellm_zero_price_returns_none(self):
         with patch(
-            "evolution.validation.hermes_runner.litellm.cost_per_token",
+            "litellm.cost_per_token",
             return_value=(0.0, 0.0),
         ):
-            assert _price_from_tokens("some-model", {"input_tokens": 100, "output_tokens": 50}) is None
+            assert price_agent_tokens(
+                "some-model", UsageReading(input_tokens=100, output_tokens=50)
+            ) is None
 
     def test_litellm_positive_price_returned(self):
         with patch(
-            "evolution.validation.hermes_runner.litellm.cost_per_token",
+            "litellm.cost_per_token",
             return_value=(0.001, 0.002),
         ):
-            assert _price_from_tokens(
-                "some-model", {"input_tokens": 100, "output_tokens": 50}
+            assert price_agent_tokens(
+                "some-model", UsageReading(input_tokens=100, output_tokens=50)
             ) == pytest.approx(0.003)
 
     def test_full_parse_with_litellm_zero_price_is_uncaptured(self, tmp_path):
@@ -600,7 +602,7 @@ class TestPriceFromTokens:
             input_tokens=1000, output_tokens=100,
         )
         with patch(
-            "evolution.validation.hermes_runner.litellm.cost_per_token",
+            "litellm.cost_per_token",
             return_value=(0.0, 0.0),
         ):
             result = parse_session_from_db(db, duration_seconds=1.0)
@@ -1289,6 +1291,78 @@ class TestHermesAgentRunnerCostLedger:
         assert result.error is not None
         assert "session db parse failed" in result.error
         fake_ledger.record_agent_cost.assert_called_once_with(None)
+
+
+class TestCounterValidationRun:
+    """A malformed token or cost cell leaves the run uncaptured but still
+    scored and metered, never priced from garbage."""
+
+    @staticmethod
+    def _run(tmp_path, *, update_sql: str | None = None, params: tuple = (), **row):
+        from evolution.core.lm_timing_callback import CostLedger
+
+        fixture = tmp_path / "fixture"
+        fixture.mkdir()
+
+        def _fake_run(*args, **kwargs):
+            db = Path(kwargs["env"]["HERMES_HOME"]) / "state.db"
+            _make_state_db_with_cost(
+                db, session_id="s1", model="gpt-5.4-mini",
+                messages=[{"role": "assistant", "content": "ok"}], **row,
+            )
+            if update_sql is not None:
+                conn = sqlite3.connect(db)
+                conn.execute(update_sql, params)
+                conn.commit()
+                conn.close()
+            return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        ledger = CostLedger()
+        runner = HermesAgentRunner(user_config_path=tmp_path / "nonexistent", cost_ledger=ledger)
+        with patch("evolution.validation.hermes_runner.subprocess.run", side_effect=_fake_run):
+            result = runner.run(TaskRunContext(user_message="m", fixture_dir=fixture))
+        return result, ledger
+
+    @pytest.mark.parametrize("bad", ["abc", -1, 1.5])
+    def test_bad_token_cells(self, tmp_path, bad):
+        result, ledger = self._run(
+            tmp_path, update_sql="UPDATE sessions SET input_tokens = ?", params=(bad,),
+            input_tokens=5000, output_tokens=100,
+        )
+        assert result.error is None
+        assert result.agent_cost_usd is None and result.agent_cost_source == "uncaptured"
+        assert result.agent_tokens == {}
+        s = ledger.summary()
+        assert s["n_agent_runs"] == 1 and s["n_cost_uncaptured"] == 1
+
+    def test_bad_token_cell_ignores_reported_actual(self, tmp_path):
+        result, _ = self._run(
+            tmp_path, update_sql="UPDATE sessions SET input_tokens = 'abc'",
+            actual_cost_usd=0.02, input_tokens=5000, output_tokens=100,
+        )
+        assert result.agent_cost_usd is None and result.agent_cost_source == "uncaptured"
+
+    def test_null_vs_zero_token_cells(self, tmp_path):
+        null_dir, zero_dir = tmp_path / "null", tmp_path / "zero"
+        null_dir.mkdir()
+        zero_dir.mkdir()
+        null_result, _ = self._run(null_dir, input_tokens=5000, output_tokens=100,
+                                   cache_write_tokens=None)
+        zero_result, _ = self._run(zero_dir, input_tokens=5000, output_tokens=100,
+                                   cache_write_tokens=0)
+        assert "cache_write_tokens" not in null_result.agent_tokens
+        assert zero_result.agent_tokens["cache_write_tokens"] == 0
+        assert null_result.agent_cost_source == zero_result.agent_cost_source == "computed"
+        assert null_result.agent_cost_usd == pytest.approx(zero_result.agent_cost_usd)
+
+    def test_inf_actual_cost_ignored(self, tmp_path):
+        result, ledger = self._run(
+            tmp_path, update_sql="UPDATE sessions SET actual_cost_usd = 9e999",
+            input_tokens=5000, output_tokens=100,
+        )
+        assert result.agent_cost_source == "computed"
+        assert result.agent_cost_usd == pytest.approx(0.0042)
+        assert ledger.summary()["agent_cost_usd"] == pytest.approx(0.0042)
 
 
 class TestDefaultUserConfigPath:

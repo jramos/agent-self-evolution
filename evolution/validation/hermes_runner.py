@@ -25,12 +25,17 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-import litellm
-
 from evolution.core.hermes_home import display_path, get_hermes_home
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostLedger,
+)
+from evolution.validation.agent_cost import (
+    INVALID,
+    UsageReading,
+    price_agent_tokens,
+    read_usd,
+    warn_invalid_usd,
 )
 from evolution.validation.agent_runner import (
     AgentCostSource,
@@ -63,35 +68,6 @@ _LITELLM_PROVIDER_PREFIXES = (
     "bedrock/",
     "mistral/",
 )
-
-
-def _price_from_tokens(model: Optional[str], agent_tokens: dict) -> Optional[float]:
-    """Price a run from captured token counts via litellm when hermes didn't report a cost.
-
-    Returns None if the model is unknown, unset, token counts are zero, or
-    litellm prices the run at $0 (recognized-but-unpriced model — a $0 here is a
-    pricing gap, not a free run, so it must flow to the uncaptured flag rather
-    than be trusted).
-
-    The computed cost is a **lower bound**: it prices ``input_tokens`` +
-    ``output_tokens`` only and omits cache/reasoning tokens, so it may UNDER-count
-    cache- or reasoning-heavy runs (a known follow-up). Adding those tokens here
-    risks double-counting against litellm's own cache accounting, so it's deferred.
-    """
-    if not model:
-        return None
-    input_t = agent_tokens.get("input_tokens") or 0
-    output_t = agent_tokens.get("output_tokens") or 0
-    if input_t + output_t == 0:
-        return None
-    try:
-        pin, pout = litellm.cost_per_token(
-            model=model, prompt_tokens=input_t, completion_tokens=output_t
-        )
-        total = pin + pout
-        return total if total > 0 else None
-    except Exception:  # noqa: BLE001 — litellm raises widely for unknown models
-        return None
 
 
 def _strip_litellm_provider_prefix(model: str) -> str:
@@ -288,6 +264,14 @@ def parse_session_result(
     )
 
 
+def _row_usd(session: sqlite3.Row, column: str) -> Optional[float]:
+    usd = read_usd(session[column])
+    if usd is INVALID:
+        warn_invalid_usd(column, session[column])
+        return None
+    return usd
+
+
 def parse_session_from_db(
     db_path: Path,
     *,
@@ -367,11 +351,16 @@ def parse_session_from_db(
 
     # Resolve cost fields from the session row (or leave uncaptured on drift).
     if _has_cost_cols:
-        actual = session["actual_cost_usd"]
-        estimated = session["estimated_cost_usd"]
-        _tok_keys = ("input_tokens", "output_tokens", "cache_read_tokens",
-                     "cache_write_tokens", "reasoning_tokens")
-        agent_tokens = {k: session[k] for k in _tok_keys if session[k] is not None}
+        reading = UsageReading.from_counts(
+            input_tokens=session["input_tokens"],
+            output_tokens=session["output_tokens"],
+            cache_read_tokens=session["cache_read_tokens"],
+            cache_write_tokens=session["cache_write_tokens"],
+            reasoning_tokens=session["reasoning_tokens"],
+        )
+        actual = _row_usd(session, "actual_cost_usd")
+        estimated = _row_usd(session, "estimated_cost_usd")
+        agent_tokens = {} if reading.invalid else reading.as_tokens(reported_only=True)
 
         # Resolution order:
         #   actual (> 0, or == 0 with zero tokens as genuine-zero) →
@@ -380,14 +369,17 @@ def parse_session_from_db(
         #   uncaptured
         # A $0 hermes cost alongside real token usage is an unpriced model, not a
         # free run, so it flows into the computed or uncaptured path rather than
-        # being trusted as $0.
-        _total_tokens = sum(agent_tokens.values())
+        # being trusted as $0. A row with an invalid counter is never priced, its
+        # reported costs included: they describe the same malformed row.
         model_name: Optional[str] = session["model"]
-        if actual is not None and (actual > 0.0 or _total_tokens == 0):
-            agent_cost_usd: Optional[float] = actual
+        if reading.invalid:
+            agent_cost_usd: Optional[float] = None
+            agent_cost_source = "uncaptured"
+        elif actual is not None and (actual > 0.0 or reading.total() == 0):
+            agent_cost_usd = actual
             agent_cost_source = "actual"
         else:
-            computed = _price_from_tokens(model_name, agent_tokens)
+            computed = price_agent_tokens(model_name, reading)
             if computed is not None:
                 agent_cost_usd = computed
                 agent_cost_source = "computed"

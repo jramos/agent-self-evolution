@@ -8,8 +8,8 @@ from evolution.validation.claude_runner import (
     SandboxUnavailableError,
     _macos_write_sandbox_profile,
     _parse_stream_json,
-    _price_from_tokens,
 )
+from evolution.validation.agent_cost import UsageReading, price_agent_tokens
 
 STREAM = "\n".join([
     '{"type":"system","subtype":"init","model":"claude-sonnet-4-6","tools":["Bash"]}',
@@ -100,8 +100,8 @@ def test_parse_degraded_empty_result_is_error():
 
 
 def test_price_from_tokens_none_when_unpriceable():
-    assert _price_from_tokens(None, {"input_tokens": 5, "output_tokens": 5}) is None
-    assert _price_from_tokens("claude-x", {"input_tokens": 0, "output_tokens": 0}) is None
+    assert price_agent_tokens(None, UsageReading(input_tokens=5, output_tokens=5)) is None
+    assert price_agent_tokens("claude-x", UsageReading(input_tokens=0, output_tokens=0)) is None
 
 
 def test_sandbox_profile_denies_writes_outside_roots(tmp_path):
@@ -344,4 +344,82 @@ class TestEagerCostCeiling:
         with pytest.raises(CostCeilingExceeded):
             runner.run(TaskRunContext(user_message="spend", fixture_dir=tmp_path))
         assert spawned == []
+        assert ledger.summary()["n_agent_runs"] == 1
+
+
+class TestCounterValidationRun:
+    """A malformed counter or reported cost reaches the ledger as uncaptured
+    rather than crashing the run before it is metered."""
+
+    _PROBE_USAGE = ('{"input_tokens":50,"output_tokens":800,'
+                    '"cache_read_input_tokens":30000,"cache_creation_input_tokens":18000}')
+
+    @staticmethod
+    def _stream(*, usage: str, total_cost_usd: str = "0", tool_call: bool = True,
+                result: str = "done") -> str:
+        events = ['{"type":"system","subtype":"init","model":"claude-sonnet-4-5"}']
+        if tool_call:
+            events.append('{"type":"assistant","message":{"content":[{"type":"tool_use",'
+                          '"name":"Bash","input":{"command":"ls"}}]}}')
+        events.append('{"type":"result","subtype":"success","is_error":false,'
+                      f'"result":"{result}","total_cost_usd":{total_cost_usd},"usage":{usage}}}')
+        return "\n".join(events)
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch, stream, *, ceiling=None):
+        import evolution.validation.claude_runner as cr
+        from evolution.core.lm_timing_callback import CostLedger
+        from evolution.validation.agent_runner import TaskRunContext
+
+        monkeypatch.setattr(cr.subprocess, "run", lambda argv, **kw: _FakeProc(stream))
+        ledger = CostLedger()
+        if ceiling is not None:
+            ledger.set_ceiling(ceiling)
+        runner = ClaudeCodeAgentRunner(require_sandbox=False, cost_ledger=ledger)
+        return runner.run(TaskRunContext(user_message="m", fixture_dir=tmp_path)), ledger
+
+    @pytest.mark.parametrize("raw", ['"5"', "true", "-1", "NaN"])
+    def test_string_bool_negative_nan_counter(self, tmp_path, monkeypatch, raw):
+        usage = f'{{"input_tokens":{raw},"output_tokens":800}}'
+        r, ledger = self._run(tmp_path, monkeypatch, self._stream(usage=usage))
+        assert r.error is None and r.tool_calls_seq == ["Bash"]
+        assert r.agent_cost_usd is None and r.agent_cost_source == "uncaptured"
+        s = ledger.summary()
+        assert s["n_agent_runs"] == 1 and s["n_cost_uncaptured"] == 1
+
+    @pytest.mark.parametrize("raw_total", ["Infinity", "NaN", "-1"])
+    def test_non_finite_or_negative_total_cost_not_actual(self, tmp_path, monkeypatch, raw_total):
+        stream = self._stream(usage=self._PROBE_USAGE, total_cost_usd=raw_total)
+        r, ledger = self._run(tmp_path, monkeypatch, stream, ceiling=1.0)
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+        assert ledger.get_abort_state() is None
+
+    def test_probe_stream_cache_aware_vs_today(self, tmp_path, monkeypatch):
+        r, _ = self._run(tmp_path, monkeypatch, self._stream(usage=self._PROBE_USAGE))
+        assert r.agent_cost_source == "computed"
+        assert r.agent_cost_usd == pytest.approx(0.08865)
+
+    def test_valid_total_stays_actual_with_invalid_counter(self, tmp_path, monkeypatch):
+        usage = '{"input_tokens":"5","output_tokens":800}'
+        stream = self._stream(usage=usage, total_cost_usd="0.02")
+        r, _ = self._run(tmp_path, monkeypatch, stream)
+        assert r.agent_cost_usd == pytest.approx(0.02) and r.agent_cost_source == "actual"
+
+    def test_empty_result_with_invalid_counter_is_degraded(self, tmp_path, monkeypatch):
+        usage = '{"input_tokens":"x","output_tokens":5}'
+        stream = self._stream(usage=usage, tool_call=False, result="")
+        r, _ = self._run(tmp_path, monkeypatch, stream)
+        assert r.error is not None and "degraded" in r.error
+
+    def test_parse_exception_abstains_and_is_metered(self, tmp_path, monkeypatch):
+        import evolution.validation.claude_runner as cr
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(cr, "_parse_stream_json", boom)
+        r, ledger = self._run(tmp_path, monkeypatch, self._stream(usage=self._PROBE_USAGE))
+        assert r.error.startswith("claude stream-json parse failed")
+        assert r.agent_cost_usd is None and r.agent_cost_source == "uncaptured"
         assert ledger.summary()["n_agent_runs"] == 1
