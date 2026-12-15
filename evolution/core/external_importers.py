@@ -52,6 +52,7 @@ from evolution.core.dataset_builder import (
     prompt_dedup_key,
     split_examples,
 )
+from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX, mined_turn_text
 from evolution.core.hermes_home import HermesHomeError, get_hermes_home
 from evolution.core.hermes_provider import instantiate_lm, resolve_default_lm
 from evolution.core.split_snapshot import SplitDriftError, accepted_drift_notice, save_mined_split
@@ -557,6 +558,7 @@ def _read_hermes_state_db(
     except sqlite3.Error as exc:
         return "unreadable", [], exc
     out: list[tuple[str, str, list[dict]]] = []
+    decoded = blanked = 0
     try:
         conn.row_factory = sqlite3.Row
         # Hand-built or very old databases have no parent_session_id column.
@@ -588,8 +590,13 @@ def _read_hermes_state_db(
                 content = m["content"] or ""
                 if not isinstance(content, str):
                     continue
+                structured = content.startswith(HERMES_CONTENT_JSON_PREFIX)
+                content = mined_turn_text(role, content) or ""
                 if role == "user":
                     content = _strip_model_switch_note(content)
+                if structured:
+                    decoded += 1
+                    blanked += role == "user" and not content
                 raw_tc = m["tool_calls"]
                 tool_calls = None
                 if raw_tc:
@@ -606,6 +613,10 @@ def _read_hermes_state_db(
         return "unreadable", [], exc
     finally:
         conn.close()
+    if decoded:
+        logger.info(
+            "Decoded %d structured Hermes messages (%d user turns blanked)", decoded, blanked
+        )
     return ("ok" if out else "empty"), out, None
 
 
@@ -754,12 +765,17 @@ def iter_hermes_session_lineages() -> Iterator[tuple[str, str, list[dict]]]:
                 session_dir,
             )
             warned = True
-        yield session_id, session_id, [
-            {**m, "content": _strip_model_switch_note(m["content"])}
-            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
-            else m
-            for m in msg_list
-        ]
+        yield session_id, session_id, [_legacy_message(m) for m in msg_list]
+
+
+def _legacy_message(m: object) -> object:
+    if not isinstance(m, dict):
+        return m
+    if isinstance(m.get("content"), list):
+        m = {**m, "content": mined_turn_text(str(m.get("role")), m["content"])}
+    if m.get("role") == "user" and isinstance(m.get("content"), str):
+        return {**m, "content": _strip_model_switch_note(m["content"])}
+    return m
 
 
 def dedupe_mined_messages(messages: list[dict]) -> tuple[list[dict], int]:

@@ -61,6 +61,7 @@ from evolution.core.dataset_builder import (
     split_for_group,
     split_group_counts,
 )
+from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX
 from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.core.stats import paired_bootstrap
@@ -871,6 +872,126 @@ class TestIterHermesSessionsFromDb:
              "tool_calls": [{"function": {"name": "read_file"}}]},
         ]
         assert [m["content"] for m in sessions["good"]] == [m["content"] for m in MINEABLE_TURNS]
+
+
+_ENVELOPE = HERMES_CONTENT_JSON_PREFIX
+_USER_A = "Please summarise the open issues list"
+_USER_C = "Thanks, that is everything for today"
+
+
+def _envelope_session(user_b: str, *, with_reply_a: bool) -> list[dict]:
+    turns = [{"role": "user", "content": _USER_A}]
+    if with_reply_a:
+        turns.append({"role": "assistant", "content": "reply A"})
+    turns += [
+        {"role": "user", "content": user_b},
+        {
+            "role": "assistant",
+            "content": "reply B",
+            "tool_calls": [{"function": {"name": "search_files"}}],
+        },
+        {"role": "user", "content": _USER_C},
+    ]
+    return turns
+
+
+def _mined_pairs(tmp_path, monkeypatch, turns: list[dict]) -> list[tuple[str, str]]:
+    db = tmp_path / "state.db"
+    make_hermes_state_db(db, [("s1", "cli", 1.0, turns)])
+    monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+    return [
+        (m["task_input"], m["assistant_response"])
+        for m in HermesSessionImporter.extract_messages()
+    ]
+
+
+class TestHermesContentEnvelope:
+    def test_envelope_text_is_mined_without_the_tag(self, tmp_path, monkeypatch):
+        parts = [{"type": "text", "text": "Compare the two deployment options"}]
+        image = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        mined = _mined_pairs(tmp_path, monkeypatch, [
+            {"role": "user", "content": _ENVELOPE + json.dumps(parts)},
+            {"role": "assistant", "content": "Option two is cheaper."},
+            {"role": "user", "content": _ENVELOPE + json.dumps(image)},
+            {"role": "assistant", "content": "A rising trend."},
+        ])
+        assert mined == [("Compare the two deployment options", "Option two is cheaper.")]
+        assert all("\x00" not in task and "base64" not in task for task, _ in mined)
+
+    def test_image_turn_is_not_mined(self, tmp_path, monkeypatch):
+        parts = [
+            {"type": "text", "text": "What does this chart show?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+        mined = _mined_pairs(tmp_path, monkeypatch, [
+            {"role": "user", "content": _ENVELOPE + json.dumps(parts)},
+            {"role": "assistant", "content": "A rising trend."},
+        ])
+        assert mined == []
+
+    def test_model_switch_note_is_stripped_after_decode(self, tmp_path, monkeypatch):
+        text = "[Note: model was just switched from a to b]\n\nList the failing tests now"
+        mined = _mined_pairs(tmp_path, monkeypatch, [
+            {"role": "user", "content": _ENVELOPE + json.dumps([{"type": "text", "text": text}])},
+            {"role": "assistant", "content": "Three tests fail."},
+        ])
+        assert mined == [("List the failing tests now", "Three tests fail.")]
+
+    def test_assistant_envelope_keeps_tool_calls(self, tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        parts = [{"type": "output_text", "text": "Searched the tree."}]
+        make_hermes_state_db(db, [("s1", "cli", 1.0, [
+            {"role": "user", "content": "Find every TODO comment in the source tree"},
+            {
+                "role": "assistant",
+                "content": _ENVELOPE + json.dumps(parts),
+                "tool_calls": [{"function": {"name": "search_files"}}],
+            },
+        ])])
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        (_, _, msgs), = external_importers.iter_hermes_session_lineages()
+        assistant = msgs[1]
+        assert assistant["content"] == "Searched the tree."
+        assert assistant["tool_calls"] == [{"function": {"name": "search_files"}}]
+
+    def test_legacy_list_content_is_projected(self, tmp_path):
+        session_dir = HermesSessionImporter.SESSION_DIR
+        session_dir.mkdir(parents=True)
+        (session_dir / "s.json").write_text(json.dumps({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Explain the retry policy"}]},
+            {"role": "assistant", "content": "It backs off twice."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "And what about this screenshot"},
+                {"type": "image_url", "image_url": {"url": "x"}},
+            ]},
+            {"role": "assistant", "content": "It shows a timeout."},
+        ]}))
+        mined = [
+            (m["task_input"], m["assistant_response"])
+            for m in HermesSessionImporter.extract_messages()
+        ]
+        assert mined == [("Explain the retry policy", "It backs off twice.")]
+
+    def test_approved_fixture_keeps_a_response_and_b_boundary(self, tmp_path, monkeypatch):
+        turns = _envelope_session(_ENVELOPE + "{not json", with_reply_a=True)
+        assert _mined_pairs(tmp_path, monkeypatch, turns) == [
+            (_USER_A, "reply A"),
+            (_USER_C, ""),
+        ]
+
+    def test_malformed_envelope_row_stays_a_boundary(self, tmp_path, monkeypatch):
+        turns = _envelope_session(_ENVELOPE + "{not json", with_reply_a=False)
+        assert _mined_pairs(tmp_path, monkeypatch, turns) == [
+            (_USER_A, ""),
+            (_USER_C, ""),
+        ]
+
+    def test_malformed_part_row_stays_a_boundary(self, tmp_path, monkeypatch):
+        turns = _envelope_session(_ENVELOPE + json.dumps([{"type": "text"}]), with_reply_a=False)
+        assert _mined_pairs(tmp_path, monkeypatch, turns) == [
+            (_USER_A, ""),
+            (_USER_C, ""),
+        ]
 
 
 class TestStateDbBoundary:

@@ -20,6 +20,7 @@ from evolution.core.dataset_builder import (
 )
 from evolution.core import external_importers
 from evolution.core.external_importers import HermesSessionImporter
+from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX
 from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.tools.session_mining import (
@@ -1013,6 +1014,72 @@ def _chain_turns(prompt: str) -> list[dict]:
         {"role": "assistant", "content": "done",
          "tool_calls": [{"function": {"name": "search_files"}}]},
     ]
+
+
+class TestToolMinerEnvelopeBoundary:
+    USER_A = "Please summarise the open issues list"
+    USER_C = "Thanks, that is everything for today"
+
+    def _candidates(self, manifest, tmp_path, user_b: str, *, with_reply_a: bool):
+        turns = [{"role": "user", "content": self.USER_A}]
+        if with_reply_a:
+            turns.append({"role": "assistant", "content": "reply A"})
+        turns += [
+            {"role": "user", "content": user_b},
+            {
+                "role": "assistant",
+                "content": "reply B",
+                "tool_calls": [{"function": {"name": "search_files"}}],
+            },
+            {"role": "user", "content": self.USER_C},
+        ]
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [("s1", "cli", 1.0, turns)])
+        with patch.object(HermesSessionImporter, "STATE_DB", db):
+            return HermesToolImporter.extract_candidates(manifest)
+
+    def test_approved_fixture_gives_no_candidate(self, manifest, tmp_path):
+        candidates, drops = self._candidates(
+            manifest, tmp_path, HERMES_CONTENT_JSON_PREFIX + "{not json", with_reply_a=True
+        )
+        assert candidates == []
+        assert drops["short_task"] == 1
+        assert drops["no_tool_calls"] == 2
+
+    def test_malformed_envelope_row_stays_a_boundary(self, manifest, tmp_path):
+        candidates, drops = self._candidates(
+            manifest, tmp_path, HERMES_CONTENT_JSON_PREFIX + "{not json", with_reply_a=False
+        )
+        assert candidates == []
+        assert drops["short_task"] == 1
+        assert drops["no_tool_calls"] == 2
+
+    def test_malformed_part_row_stays_a_boundary(self, manifest, tmp_path):
+        candidates, drops = self._candidates(
+            manifest,
+            tmp_path,
+            HERMES_CONTENT_JSON_PREFIX + json.dumps([{"type": "text"}]),
+            with_reply_a=False,
+        )
+        assert candidates == []
+        assert drops["short_task"] == 1
+        assert drops["no_tool_calls"] == 2
+
+    def test_image_turn_does_not_lend_its_tool_to_the_previous_prompt(self, manifest, tmp_path):
+        image = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [("s1", "cli", 1.0, [
+            {"role": "user", "content": self.USER_A},
+            {"role": "user", "content": HERMES_CONTENT_JSON_PREFIX + json.dumps(image)},
+            {
+                "role": "assistant",
+                "content": "reply B",
+                "tool_calls": [{"function": {"name": "search_files"}}],
+            },
+        ])])
+        with patch.object(HermesSessionImporter, "STATE_DB", db):
+            candidates, _ = HermesToolImporter.extract_candidates(manifest)
+        assert candidates == []
 
 
 class TestToolLineageMining:
