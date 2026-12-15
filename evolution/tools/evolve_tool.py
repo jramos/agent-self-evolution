@@ -46,6 +46,7 @@ from evolution.core.deploy_target import (
     DeployTargetLocked,
     attempt_deploy_write,
     deploy_target_block,
+    record_check,
     render_refusal,
 )
 from evolution.core.hermes_home import HermesHomeError
@@ -88,6 +89,7 @@ from evolution.core.lm_timing_callback import (
 from evolution.core.pr_automation import (
     create_pr,
     disabled_pr_block,
+    PRResult,
     find_git_root,
     pr_block_from_result,
 )
@@ -1751,34 +1753,6 @@ def evolve(
             # outcome lands in the same single-write block — calibration
             # scripts grepping pr_created don't have to special-case a
             # re-write or missing key.
-            pr_created_block: dict[str, Any] = disabled_pr_block()
-            if growth_pass and create_pr_flag:
-                source_repo_root = find_git_root(manifest_path)
-                source_artifact_relpath = (
-                    str(manifest_path.relative_to(source_repo_root))
-                    if source_repo_root is not None
-                    else str(manifest_path)
-                )
-                pr_result = create_pr(
-                    source_repo_root=source_repo_root,
-                    source_artifact_relpath=source_artifact_relpath,
-                    evolved_artifact_path=evolved_manifest_path,
-                    artifact_name=tool_name,
-                    gate_decision=decision_payload,
-                    metrics={
-                        "baseline_mean": avg_baseline,
-                        "evolved_mean": avg_evolved,
-                        "delta": improvement,
-                    },
-                    base_branch=pr_base_branch,
-                    branch_prefix=pr_branch_prefix,
-                    draft=pr_draft,
-                    allow_dirty=pr_allow_dirty,
-                    console=console,
-                )
-                pr_created_block = pr_block_from_result(pr_result)
-            decision_payload["pr_created"] = pr_created_block
-
             held: Optional[BaseException] = None
             deploy_block: Optional[dict[str, Any]] = None
             if growth_pass:
@@ -1786,6 +1760,79 @@ def evolve(
                 deploy_block = deploy_target_block(
                     unit="selector_surface", path=str(manifest_path), read_sha256=read_sha
                 )
+            pr_created_block: dict[str, Any] = disabled_pr_block()
+            if growth_pass and create_pr_flag:
+                if isinstance(source, HermesToolSource):
+                    pr_result = PRResult(
+                        status="skipped",
+                        reason=(
+                            "pr_unsupported_source: Python *_SCHEMA sources span several "
+                            "files; use --apply and open the PR by hand"
+                        ),
+                    )
+                    record_check(
+                        deploy_block,
+                        writer="create_pr",
+                        against=str(manifest_path),
+                        found_sha256=None,
+                        result="skipped",
+                        reason="pr_unsupported_source",
+                    )
+                else:
+                    source_repo_root = find_git_root(manifest_path)
+                    source_artifact_relpath = (
+                        str(manifest_path.relative_to(source_repo_root))
+                        if source_repo_root is not None
+                        else str(manifest_path)
+                    )
+                    pr_against = f"origin/{pr_base_branch}:{source_artifact_relpath}"
+                    pr_result = create_pr(
+                        source_repo_root=source_repo_root,
+                        source_artifact_relpath=source_artifact_relpath,
+                        evolved_artifact_path=evolved_manifest_path,
+                        artifact_name=tool_name,
+                        gate_decision=decision_payload,
+                        metrics={
+                            "baseline_mean": avg_baseline,
+                            "evolved_mean": avg_evolved,
+                            "delta": improvement,
+                        },
+                        base_branch=pr_base_branch,
+                        branch_prefix=pr_branch_prefix,
+                        draft=pr_draft,
+                        allow_dirty=pr_allow_dirty,
+                        console=console,
+                        render_artifact=lambda base: source.render_evolved(
+                            base,
+                            tool_name,
+                            evolved_description,
+                            expected_sha256=read_sha,
+                            writer="create_pr",
+                            target=pr_against,
+                        ),
+                    )
+                    if pr_result.refusal is not None:
+                        record_check(
+                            deploy_block,
+                            writer="create_pr",
+                            against=pr_against,
+                            found_sha256=pr_result.refusal.found_sha256,
+                            result="refused",
+                            reason="target_changed",
+                        )
+                        held = pr_result.refusal
+                    elif pr_result.status == "created" or pr_result.base_sha256 is not None:
+                        record_check(
+                            deploy_block,
+                            writer="create_pr",
+                            against=pr_against,
+                            found_sha256=read_sha,
+                            result="matched",
+                        )
+                pr_created_block = pr_block_from_result(pr_result)
+            decision_payload["pr_created"] = pr_created_block
+
+            if growth_pass:
                 if apply:
                     if isinstance(source, HermesToolSource):
                         def write() -> ApplyStatus:
@@ -1799,7 +1846,7 @@ def evolve(
                                 manifest_path, tool_name, evolved_description,
                                 expected_sha256=read_sha,
                             )
-                    held = attempt_deploy_write(
+                    held = held or attempt_deploy_write(
                         deploy_block, writer="apply", against=str(manifest_path), write=write,
                     )
                 decision_payload["deploy_target"] = deploy_block

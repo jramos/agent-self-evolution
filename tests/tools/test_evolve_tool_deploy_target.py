@@ -9,7 +9,9 @@ manifest and before the deploy.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 from typing import Callable
 from unittest.mock import MagicMock, patch
@@ -206,9 +208,12 @@ class TestApplyDeployTarget:
         run_dir = tmp_path / "run"
         with patch.object(
             MCPManifestSource, "apply_evolved", side_effect=OSError("disk full"),
-        ), pytest.raises(OSError, match="disk full"):
+        ), patch(
+            "evolution.tools.evolve_tool.write_gate_decision", wraps=write_gate_decision,
+        ) as gate_spy, pytest.raises(OSError, match="disk full"):
             _run_deploy(temp_manifest, run_dir)
 
+        assert gate_spy.call_count == 1
         block = _gate(run_dir)["deploy_target"]
         assert block["refused"] is False
         assert block["checks"][0]["result"] == "error"
@@ -242,3 +247,208 @@ class TestCli:
         assert result.exit_code == EXIT_DEPLOY_TARGET_CHANGED == 4
         assert "Deploy refused" in result.output
         assert "--apply refused" in result.output
+
+
+class TestCreatePr:
+    @pytest.fixture(autouse=True)
+    def _git_env(self, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+        for who in ("AUTHOR", "COMMITTER"):
+            monkeypatch.setenv(f"GIT_{who}_NAME", "t")
+            monkeypatch.setenv(f"GIT_{who}_EMAIL", "t@t")
+
+    @staticmethod
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+        ).stdout
+
+    @staticmethod
+    def _rich_manifest() -> str:
+        data = json.loads((FIXTURES / "multiple_tools.json").read_text())
+        data["server"] = {"name": "demo", "version": "1.0"}
+        for tool in data["tools"]:
+            tool["annotations"] = {"readOnlyHint": True}
+        return json.dumps(data, indent=2) + "\n"
+
+    def _repo(self, tmp_path: Path, text: str | None = None, *, attributes: str | None = None):
+        text = self._rich_manifest() if text is None else text
+        bare, clone = tmp_path / "remote.git", tmp_path / "clone"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(clone)], check=True, capture_output=True)
+        self._git(clone, "checkout", "-b", "main")
+        if attributes is not None:
+            (clone / ".gitattributes").write_text(attributes)
+        (clone / "tools.json").write_bytes(text.encode("utf-8"))
+        self._git(clone, "add", ".")
+        self._git(clone, "commit", "-m", "manifest")
+        self._git(clone, "push", "-u", "origin", "main")
+        return bare, clone
+
+    def _push_from_other(self, tmp_path: Path, bare: Path, edit: Callable[[str], str]) -> None:
+        other = tmp_path / "other"
+        subprocess.run(["git", "clone", str(bare), str(other)], check=True, capture_output=True)
+        self._git(other, "checkout", "main")
+        path = other / "tools.json"
+        path.write_bytes(edit(path.read_bytes().decode("utf-8")).encode("utf-8"))
+        self._git(other, "commit", "-am", "upstream edit")
+        self._git(other, "push", "origin", "main")
+
+    def _run_pr(self, manifest_path: Path, run_dir: Path):
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "gh":
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="https://example.invalid/pr/1\n", stderr=""
+                )
+            return real_run(cmd, *args, **kwargs)
+
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(),
+            evolved_description=EVOLVED_DESCRIPTION, holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.tools.evolve_tool._holdout_evaluate_with_metric",
+            return_value=HoldoutRows(0.5, [0.5] * 10),
+        ), patch(
+            "evolution.tools.evolve_tool.dspy.GEPA", new=_drifting_gepa(lambda: None),
+        ), patch("evolution.core.pr_automation.subprocess.run", side_effect=fake_run):
+            return _run_evolve(
+                manifest_path=manifest_path, output_dir=run_dir,
+                extra_kwargs={"create_pr_flag": True, "pr_base_branch": "main"},
+            )
+
+    def test_neighbour_edit_upstream_is_base_changed(self, tmp_path: Path):
+        bare, clone = self._repo(tmp_path)
+        self._push_from_other(tmp_path, bare, lambda t: t.replace("Run grep over", "Run ripgrep over"))
+        run_dir = tmp_path / "run"
+
+        with pytest.raises(DeployTargetChanged) as excinfo:
+            self._run_pr(clone / "tools.json", run_dir)
+
+        assert excinfo.value.run_dir == run_dir
+        gate = _gate(run_dir)
+        assert gate["pr_created"]["status"] == "skipped"
+        assert gate["pr_created"]["reason"].startswith("base_changed: ")
+        check = gate["deploy_target"]["checks"][0]
+        assert check["writer"] == "create_pr"
+        assert check["against"] == "origin/main:tools.json"
+        assert check["result"] == "refused"
+        assert gate["deploy_target"]["refused"] is True
+
+    def test_pr_keeps_unknown_keys_and_touches_only_target(self, tmp_path: Path):
+        _, clone = self._repo(tmp_path)
+        run_dir = tmp_path / "run"
+
+        self._run_pr(clone / "tools.json", run_dir)
+
+        gate = _gate(run_dir)
+        assert gate["pr_created"]["status"] == "created"
+        check = gate["deploy_target"]["checks"][0]
+        assert (check["writer"], check["result"]) == ("create_pr", "matched")
+        assert check["found_sha256"] == gate["deploy_target"]["read_sha256"]
+        diff = self._git(clone, "diff", "origin/main", "HEAD", "--", "tools.json")
+        changed = [
+            ln for ln in diff.splitlines()
+            if ln[:1] in "+-" and not ln.startswith(("+++", "---"))
+        ]
+        assert len(changed) == 2
+        assert changed[0].startswith("-") and changed[1].startswith("+")
+        assert all('"description"' in ln for ln in changed)
+        assert EVOLVED_DESCRIPTION in changed[1]
+        head = self._git(clone, "show", "HEAD:tools.json")
+        assert '"annotations"' in head and '"server"' in head
+
+    def test_schema_only_upstream_edit_still_creates_pr(self, tmp_path: Path):
+        bare, clone = self._repo(tmp_path)
+        self._push_from_other(tmp_path, bare, lambda t: t.replace('"File name pattern"', '"Glob pattern"'))
+        run_dir = tmp_path / "run"
+
+        self._run_pr(clone / "tools.json", run_dir)
+
+        assert _gate(run_dir)["pr_created"]["status"] == "created"
+        head = self._git(clone, "show", "HEAD:tools.json")
+        assert "Glob pattern" in head
+        assert EVOLVED_DESCRIPTION in head
+
+    @pytest.mark.parametrize(
+        "edit",
+        [
+            lambda t: t + "{ not json",
+            lambda t: '{"server": "demo"}\n',
+            lambda t: "[" + t + "]\n",
+        ],
+        ids=["invalid_json", "no_tools_key", "top_level_list"],
+    )
+    def test_invalid_json_on_base_is_refused(self, tmp_path: Path, edit):
+        bare, clone = self._repo(tmp_path)
+        self._push_from_other(tmp_path, bare, edit)
+        base_raw = subprocess.run(
+            ["git", "-C", str(bare), "cat-file", "-p", "main:tools.json"],
+            check=True, capture_output=True,
+        ).stdout
+        run_dir = tmp_path / "run"
+
+        with pytest.raises(DeployTargetChanged):
+            self._run_pr(clone / "tools.json", run_dir)
+
+        gate = _gate(run_dir)
+        assert gate["pr_created"]["reason"].startswith("base_changed: ")
+        check = gate["deploy_target"]["checks"][0]
+        assert check["result"] == "refused"
+        assert check["found_sha256"] == hashlib.sha256(base_raw).hexdigest()
+
+    def test_pr_preserves_base_formatting_and_crlf(self, tmp_path: Path):
+        text = (
+            '{\n\t"tools": [\n\t\t{\n\t\t\t"name": "search_files",\n'
+            '\t\t\t"description": "Find things. caf\u00e9",\n'
+            '\t\t\t"inputSchema": {"type": "object", "properties": {}}\n\t\t}\n\t]\n}\n'
+        )
+        _, clone = self._repo(tmp_path, text, attributes="*.json text eol=crlf\n")
+        run_dir = tmp_path / "run"
+
+        self._run_pr(clone / "tools.json", run_dir)
+
+        assert _gate(run_dir)["pr_created"]["status"] == "created"
+        diff = self._git(clone, "diff", "origin/main", "HEAD", "--", "tools.json")
+        changed = [
+            ln for ln in diff.splitlines()
+            if ln[:1] in "+-" and not ln.startswith(("+++", "---"))
+        ]
+        assert len(changed) == 2 and all('"description"' in ln for ln in changed)
+        blob = self._git(clone, "show", "HEAD:tools.json")
+        base = self._git(clone, "show", "origin/main:tools.json")
+        assert blob == base.replace(
+            '"Find things. caf\u00e9"', json.dumps(EVOLVED_DESCRIPTION, ensure_ascii=False)
+        )
+        assert "\r" not in blob
+
+    def test_hermes_source_pr_is_skipped_without_git(self, hermes_tools: Path, tmp_path: Path):
+        run_dir = tmp_path / "run"
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(),
+            evolved_description=EVOLVED_DESCRIPTION, holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.tools.evolve_tool._holdout_evaluate_with_metric",
+            return_value=HoldoutRows(0.5, [0.5] * 10),
+        ), patch(
+            "evolution.tools.evolve_tool.dspy.GEPA", new=_drifting_gepa(lambda: None),
+        ), patch("evolution.core.pr_automation.subprocess.run") as run:
+            _run_evolve(
+                manifest_path=hermes_tools, output_dir=run_dir,
+                extra_kwargs={"create_pr_flag": True},
+            )
+
+        run.assert_not_called()
+        gate = _gate(run_dir)
+        assert gate["pr_created"]["status"] == "skipped"
+        assert gate["pr_created"]["reason"].startswith("pr_unsupported_source")
+        check = gate["deploy_target"]["checks"][0]
+        assert check == {
+            "writer": "create_pr",
+            "against": str(hermes_tools.resolve()),
+            "found_sha256": None,
+            "result": "skipped",
+            "reason": "pr_unsupported_source",
+        }
+        assert gate["deploy_target"]["refused"] is False
