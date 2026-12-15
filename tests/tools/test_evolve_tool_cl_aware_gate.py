@@ -912,6 +912,22 @@ class TestSchemaV5Regression:
         assert payload["schema_version"] == "5"
         assert payload["decision_signal"] == "synthetic"
 
+    def test_deploy_path_writes_deploy_target(
+        self, temp_manifest: Path, tmp_path: Path,
+    ):
+        run_dir = tmp_path / "run"
+        with _patch_stack(sat_report=_healthy_report(), fake_cache=MagicMock()):
+            _run_evolve(manifest_path=temp_manifest, output_dir=run_dir)
+
+        payload = json.loads((run_dir / "gate_decision.json").read_text())
+        assert payload["decision"] == "deploy"
+        assert payload["schema_version"] == "5"
+        block = payload["deploy_target"]
+        assert set(block) == {"unit", "path", "read_sha256", "checks", "refused"}
+        assert block["unit"] == "selector_surface"
+        assert block["checks"] == []
+        assert block["refused"] is False
+
     def test_cl_primary_path_writes_all_v4_fields_plus_cl_fields(
         self, temp_manifest: Path, tmp_path: Path,
     ):

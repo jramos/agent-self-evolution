@@ -135,7 +135,7 @@ class ClosedLoopValidator:
             runner=self.runner,
         )
 
-        with _exclusive_lock(target.parent):
+        with exclusive_target_lock(target.parent):
             atomic_write_bytes(backup_path, target.read_bytes())
             self.installer.verify_backup(backup_path)
             try:
@@ -445,12 +445,12 @@ def _refuse_if_stale_backup_exists(
 
 
 @contextmanager
-def _exclusive_lock(dir_path: Path) -> Iterator[None]:
-    """Hold an exclusive flock on a sentinel file inside ``dir_path`` for
-    the duration of the validator run. A second instance attempting the
-    same lock fails fast with ``ConcurrentRunError``. The lockfile
-    persists across runs; we just rely on the OS to release the flock
-    when the holder's process dies.
+def exclusive_target_lock(dir_path: Path) -> Iterator[None]:
+    """Hold an exclusive flock on a sentinel file inside ``dir_path`` while
+    the caller splices into that directory (a validator run or a deploy
+    write). A second instance attempting the same lock fails fast with
+    ``ConcurrentRunError``. The lockfile persists across runs; we just rely
+    on the OS to release the flock when the holder's process dies.
     """
     lock_path = dir_path / _LOCK_FILENAME
     lock_fd = open(lock_path, "w")

@@ -9,6 +9,7 @@ Python source files for ``*_SCHEMA`` declarations.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -16,8 +17,15 @@ import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
+from json.decoder import scanstring
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+from evolution.core.deploy_target import (
+    DeployTargetChanged,
+    Writer,
+    text_sha256,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +40,10 @@ _TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 def _normalize_tool_name(name: str) -> str:
     """Normalize a tool name for collision detection and lookup robustness."""
     return name.lower().replace("-", "_")
+
+
+class ManifestShapeError(ValueError):
+    """A JSON manifest is valid JSON but not the shape a manifest must have."""
 
 
 class SentinelParseError(ValueError):
@@ -112,10 +124,35 @@ class ToolManifest:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"manifest file not found: {path}")
-        data = json.loads(path.read_text())
-        tools = tuple(ToolEntry.from_dict(t) for t in data.get("tools", []))
+        return cls.from_json_text(path.read_text())
+
+    @classmethod
+    def from_json_text(cls, text: str) -> "ToolManifest":
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ManifestShapeError("manifest must be a JSON object")
+        raw_tools = data.get("tools", [])
+        if not isinstance(raw_tools, list):
+            raise ManifestShapeError("'tools' must be a list")
+        for i, entry in enumerate(raw_tools):
+            if not isinstance(entry, dict) or any(
+                key in entry and not isinstance(entry[key], str)
+                for key in ("name", "description")
+            ):
+                raise ManifestShapeError(
+                    f"tool entry {i} must be an object with string 'name' and 'description'"
+                )
+        tools = tuple(ToolEntry.from_dict(t) for t in raw_tools)
         metadata = data.get("_evolution_metadata", {})
+        if not isinstance(metadata, dict):
+            raise ManifestShapeError("'_evolution_metadata' must be an object")
         confusable = metadata.get("confusable_neighbors", {})
+        if not isinstance(confusable, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in confusable.items()
+        ):
+            raise ManifestShapeError(
+                "'_evolution_metadata.confusable_neighbors' must map tool names to tool names"
+            )
         return cls(tools=tools, confusable_neighbors=confusable)
 
     def find_tool(self, name: str) -> ToolEntry:
@@ -152,6 +189,104 @@ class ToolManifest:
         )
 
 
+def selector_surface_text(manifest: ToolManifest) -> str:
+    """Every tool's name and description, ordered as the selector prompt sorts
+    them: the part of a manifest a tool candidate's score depends on."""
+    return json.dumps(sorted([t.name, t.description] for t in manifest.tools))
+
+
+def selector_surface_sha256(manifest: ToolManifest) -> str:
+    return text_sha256(selector_surface_text(manifest))
+
+
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _skip_ws(s: str, i: int) -> int:
+    while i < len(s) and s[i] in " \t\n\r":
+        i += 1
+    return i
+
+
+def _expect(s: str, i: int, chars: str, what: str) -> None:
+    if i >= len(s) or s[i] not in chars:
+        raise ManifestShapeError(f"expected {what} at offset {i}")
+
+
+def _object_members(s: str, i: int) -> tuple[list[tuple[str, int, int]], int]:
+    """``[(key, value_start, value_end)]`` and the end offset of the object at ``s[i]``."""
+    _expect(s, i, "{", "an object")
+    i = _skip_ws(s, i + 1)
+    members: list[tuple[str, int, int]] = []
+    if i < len(s) and s[i] == "}":
+        return members, i + 1
+    while True:
+        _expect(s, i, '"', "a key")
+        key, i = scanstring(s, i + 1)
+        i = _skip_ws(s, i)
+        _expect(s, i, ":", "':'")
+        value_start = _skip_ws(s, i + 1)
+        _, value_end = _JSON_DECODER.raw_decode(s, value_start)
+        members.append((key, value_start, value_end))
+        i = _skip_ws(s, value_end)
+        _expect(s, i, ",}", "',' or '}'")
+        if s[i] == "}":
+            return members, i + 1
+        i = _skip_ws(s, i + 1)
+
+
+def _array_elements(s: str, i: int) -> list[tuple[int, int]]:
+    _expect(s, i, "[", "a list")
+    i = _skip_ws(s, i + 1)
+    elements: list[tuple[int, int]] = []
+    if i < len(s) and s[i] == "]":
+        return elements
+    while True:
+        _, end = _JSON_DECODER.raw_decode(s, i)
+        elements.append((i, end))
+        i = _skip_ws(s, end)
+        _expect(s, i, ",]", "',' or ']'")
+        if s[i] == "]":
+            return elements
+        i = _skip_ws(s, i + 1)
+
+
+def splice_json_description(text: str, target_tool: str, new_description: str) -> str:
+    """Replace ``target_tool``'s top-level ``"description"`` string in a JSON
+    manifest and leave every other character of ``text`` as it was.
+
+    Re-serialising would rewrite formatting, escapes and key order across the
+    whole file, so the string's span is located by walking the document and
+    only that span is replaced.
+    """
+    json.loads(text)
+    top, end = _object_members(text, _skip_ws(text, 0))
+    if _skip_ws(text, end) != len(text):
+        raise ManifestShapeError("trailing data after the manifest object")
+    tools = [(start, stop) for key, start, stop in top if key == "tools"]
+    if len(tools) != 1:
+        raise ManifestShapeError(f"manifest needs exactly one 'tools' member, found {len(tools)}")
+    hits: list[tuple[int, int]] = []
+    for element_start, _ in _array_elements(text, tools[0][0]):
+        members, _ = _object_members(text, element_start)
+        names = [(start, stop) for key, start, stop in members if key == "name"]
+        if len(names) != 1 or json.loads(text[names[0][0]:names[0][1]]) != target_tool:
+            continue
+        descriptions = [(start, stop) for key, start, stop in members if key == "description"]
+        if len(descriptions) != 1:
+            raise ManifestShapeError(
+                f"tool {target_tool!r} needs exactly one 'description', found {len(descriptions)}"
+            )
+        hits.append(descriptions[0])
+    if len(hits) != 1:
+        raise ManifestShapeError(f"tool {target_tool!r} found {len(hits)} times in the manifest")
+    start, stop = hits[0]
+    return text[:start] + json.dumps(new_description, ensure_ascii=False) + text[stop:]
+
+
+ApplyStatus = Literal["applied", "skipped_plugin_cache"]
+
+
 _CLAUDE_CODE_PLUGIN_CACHE_MARKER = (".claude", "plugins", "cache")
 
 
@@ -162,6 +297,33 @@ def _is_claude_code_plugin_cache_path(path: Path) -> bool:
         if parts[i:i + len(marker)] == marker:
             return True
     return False
+
+
+def _plugin_cache_status(path: Path) -> ApplyStatus | None:
+    if not _is_claude_code_plugin_cache_path(path):
+        return None
+    logger.warning(
+        "--apply skipped: %s is under a Claude Code plugin cache "
+        "(~/.claude/plugins/cache); plugin caches are managed by "
+        "Claude Code and writing to them is unsafe.",
+        path,
+    )
+    return "skipped_plugin_cache"
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=path.suffix)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        # mkstemp creates files with mode 0600; copy the original mode
+        # so atomic replace doesn't clobber the source file's perms.
+        shutil.copymode(path, tmp_path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class ToolSource(Protocol):
@@ -178,10 +340,15 @@ class ToolSource(Protocol):
     def apply_evolved(
         self,
         source_path: Path,
-        evolved_manifest: "ToolManifest",
         target_tool: str,
         new_description: str,
-    ) -> None:
+        *,
+        expected_sha256: str,
+    ) -> ApplyStatus:
+        """Write ``new_description`` into the target found at ``source_path``
+        (the path ``find_manifest`` accepts) if the manifest's selector surface
+        still hashes to ``expected_sha256``; otherwise raise
+        ``DeployTargetChanged`` and write nothing."""
         ...
 
 
@@ -208,51 +375,77 @@ class MCPManifestSource:
             return None
         return ToolManifest.from_json_file(candidate)
 
+    def render_evolved(
+        self,
+        data: bytes | None,
+        target_tool: str,
+        new_description: str,
+        *,
+        expected_sha256: str,
+        writer: Writer,
+        target: str,
+    ) -> bytes:
+        """Return manifest bytes ``data`` with ``target_tool``'s description
+        replaced, refusing when ``data`` is absent, unreadable as a manifest,
+        or has a selector surface other than ``expected_sha256``."""
+
+        def changed(found_sha256: str | None) -> DeployTargetChanged:
+            return DeployTargetChanged(
+                writer=writer,
+                target=target,
+                unit="selector_surface",
+                expected_sha256=expected_sha256,
+                found_sha256=found_sha256,
+            )
+
+        if data is None:
+            raise changed(None)
+        raw_sha256 = hashlib.sha256(data).hexdigest()
+        try:
+            text = data.decode("utf-8")
+            current = ToolManifest.from_json_text(text)
+        except (UnicodeDecodeError, ValueError):
+            raise changed(raw_sha256) from None
+        found = selector_surface_sha256(current)
+        if found != expected_sha256:
+            raise changed(found)
+        try:
+            spliced = splice_json_description(text, target_tool, new_description)
+        except ValueError:
+            raise changed(raw_sha256) from None
+        return spliced.encode("utf-8")
+
     def apply_evolved(
         self,
         source_path: Path,
-        evolved_manifest: ToolManifest,
         target_tool: str,
         new_description: str,
-    ) -> None:
-        """Rewrite ``source_path`` in place with the evolved description.
+        *,
+        expected_sha256: str,
+    ) -> ApplyStatus:
+        """Splice the evolved description into ``source_path`` in place.
 
-        Preserves any ``_evolution_metadata`` block in the source file and
-        all non-target tools' bytes (modulo JSON's canonicalization at
-        ``indent=2``). Refuses to write into Claude Code's plugin cache.
-
-        Mirrors ``HermesToolSource.apply_evolved``: writes are atomic via
-        ``tempfile + os.replace``.
+        Only the target's description string changes; every other byte of
+        the file is kept. Refuses to write into Claude Code's plugin cache.
         """
         source_path = Path(source_path)
-        if _is_claude_code_plugin_cache_path(source_path):
-            logger.warning(
-                "--apply skipped: %s is under a Claude Code plugin cache "
-                "(~/.claude/plugins/cache); plugin caches are managed by "
-                "Claude Code and writing to them is unsafe.",
-                source_path,
-            )
-            return
-
-        source = json.loads(source_path.read_text())
-        for entry in source.get("tools", []):
-            if entry.get("name") == target_tool:
-                entry["description"] = new_description
-                break
-
-        new_text = json.dumps(source, indent=2) + "\n"
-        fd, tmp_name = tempfile.mkstemp(dir=source_path.parent, suffix=source_path.suffix)
-        tmp_path = Path(tmp_name)
+        skipped = _plugin_cache_status(source_path)
+        if skipped is not None:
+            return skipped
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(new_text)
-            # mkstemp creates files with mode 0600; copy the original mode
-            # so atomic replace doesn't clobber the source file's perms.
-            shutil.copymode(source_path, tmp_path)
-            os.replace(tmp_path, source_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            data: bytes | None = source_path.read_bytes()
+        except FileNotFoundError:
+            data = None
+        new_bytes = self.render_evolved(
+            data,
+            target_tool,
+            new_description,
+            expected_sha256=expected_sha256,
+            writer="apply",
+            target=str(source_path),
+        )
+        _atomic_write_bytes(source_path.resolve(), new_bytes)
+        return "applied"
 
 
 def discover_tool_sources(explicit_dirs: list[Path] | None = None) -> list[ToolSource]:
