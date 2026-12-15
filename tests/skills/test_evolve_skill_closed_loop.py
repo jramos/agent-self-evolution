@@ -1029,6 +1029,41 @@ class TestGatePrimarySplit:
         )
         assert payload["cl_noise_floor_passes"] == 0.0
 
+    def test_exact_integer_floor_rejects_plus_one(self, tmp_path, monkeypatch):
+        import json
+
+        from evolution.validation.noise_calibration import noise_sidecar_path
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_run_dir
+        from tests.validation.test_noise_calibration import FLIPS_SUMMING_TO_ONE
+
+        suite = _write_suite(
+            tmp_path / "suite.jsonl", 8, sides=["train", "train"] + ["holdout"] * 6,
+        )
+        ho = TaskSuite.from_jsonl(suite).tasks[2:]
+        assert [t.task_id for t in ho] == [f"t{i}" for i in range(2, 8)]
+        noise_sidecar_path(suite).write_text(json.dumps({
+            "per_task_flip": dict(zip([t.task_id for t in ho], FLIPS_SUMMING_TO_ONE)),
+            "is_degenerate": False, "runs": 3, "reps": 1,
+            "suite_sha256": TaskSuite.from_jsonl(suite).sha256,
+        }))
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(ho, baseline_pass=[False] * 6, evolved_pass=[True] + [False] * 5)
+        cache.reps = 1
+        cache.agent_model = None
+
+        self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(6),
+            extra_kwargs={
+                "closed_loop_gate_primary": True, "closed_loop_suite_path": suite,
+                "noise_aware_gate": True,
+            },
+        )
+
+        payload = json.loads((_latest_run_dir(tmp_path) / "gate_decision.json").read_text())
+        assert payload["decision"] == "reject"
+        assert payload["cl_required_gain"] == 2
+        assert payload["cl_noise_floor_passes"] == 1.0
+
 
 @pytest.mark.parametrize("band", ["healthy", "no_headroom", "uniform_failure", "weak_signal"])
 class TestGatePrimaryDataFlow:

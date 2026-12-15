@@ -1,6 +1,7 @@
 """A/A noise-floor probe: aggregation math + the calibrate_noise loop."""
 
 import json
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -77,11 +78,56 @@ def test_noise_floor_pass_count_degenerate_is_zero():
     assert noise_floor_pass_count(sidecar, task_ids=["a", "b"]) == 0.0
 
 
-_SHA = "a" * 64
 _SHIPPED_SUITE = (
     Path(__file__).resolve().parents[2] / "evolution" / "validation" / "suites"
     / "claude_conventions.jsonl"
 )
+
+
+# Verdict counts 6, 2, 2, 0, 5, 1 of 6 (runs=3): the flips sum to exactly 1, but
+# their float sum is 0.9999999999999999.
+FLIPS_SUMMING_TO_ONE = [
+    0.0, 0.3333333333333333, 0.3333333333333333, 0.0, 0.16666666666666663, 0.16666666666666666,
+]
+
+
+def test_flips_recover_exactly():
+    from evolution.validation.noise_calibration import _exact_flips
+
+    assert _exact_flips(
+        {"runs": 3, "per_task_flip": {"a": 0.16666666666666663}}, ["a"],
+    ) == {"a": Fraction(1, 6)}
+    shipped = json.loads(
+        _SHIPPED_SUITE.with_name(_SHIPPED_SUITE.name + NOISE_SIDECAR_SUFFIX).read_text()
+    )
+    assert _exact_flips(shipped, shipped["per_task_flip"]) == {
+        "conv-test-wrapper": Fraction(3, 8),
+        "conv-run-wrapper": Fraction(0),
+        "conv-fmt-wrapper": Fraction(0),
+        "conv-lint-wrapper": Fraction(0),
+    }
+
+
+def test_floor_is_exact_fraction():
+    sidecar = {
+        "per_task_flip": {f"t{i}": x for i, x in enumerate(FLIPS_SUMMING_TO_ONE)},
+        "is_degenerate": False, "runs": 3,
+    }
+    floor = noise_floor_pass_count(sidecar, task_ids=[f"t{i}" for i in range(6)])
+    assert isinstance(floor, Fraction)
+    assert floor == Fraction(1)
+
+
+def test_floor_multiplier_enters_as_its_decimal_value():
+    floor = noise_floor_pass_count(
+        {"per_task_flip": {"a": 0.375}, "is_degenerate": False, "runs": 8},
+        task_ids=["a"], multiplier=0.1,
+    )
+    assert type(floor) is Fraction
+    assert floor == Fraction(3, 80)
+
+
+_SHA = "a" * 64
 
 
 def _usable_sidecar(**overrides):
@@ -197,6 +243,13 @@ class TestSidecarIdentity:
     ])
     def test_malformed_reps_and_runs(self, override, reason):
         assert _reason(_usable_sidecar(**override)) == reason
+
+    @pytest.mark.parametrize("flip", [float("nan"), float("inf"), -0.1, "0.2", 0.6, 0.123456])
+    def test_unrecoverable_flip_is_unusable(self, flip):
+        sidecar = _usable_sidecar(runs=3, per_task_flip={"a": flip})
+        assert _reason(sidecar) == (
+            f"per_task_flip['a']={flip!r} is not a verdict fraction for runs=3"
+        )
 
 
 class TestGatedRoster:
@@ -346,6 +399,47 @@ def test_fully_scored_run_is_not_degenerate():
     assert rpt.n_abstained == 0 and rpt.n_scored == 2
     assert rpt.is_degenerate is False
     assert rpt.to_dict()["scored_fraction"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("runs", [1, 2, 3, 5, 8, 20])
+def test_written_sidecar_reads_back_as_exact_verdict_fractions(runs):
+    import random
+
+    rng = random.Random(runs)
+    task_ids = [f"t{i}" for i in range(6)]
+    pass_p = {tid: rng.random() for tid in task_ids}
+    verdicts: dict[str, list[bool]] = {tid: [] for tid in task_ids}
+    reports = []
+    for run in range(runs):
+        phases = []
+        for phase in range(2):
+            tasks = []
+            for tid in task_ids:
+                # t0 abstains exactly once, so its verdict count is odd.
+                if tid == "t0":
+                    abstain = run == 0 and phase == 0
+                else:
+                    abstain = rng.random() < 0.1
+                passed = rng.random() < pass_p[tid]
+                if not abstain:
+                    verdicts[tid].append(passed)
+                tasks.append(_task(tid, passed, abstained=abstain))
+            phases.append(tasks)
+        reports.append(_report(*phases, n_wins=0, n_losses=0, decision="pass"))
+
+    written = aggregate_noise(reports, reps=1, suite_sha256=_SHA, agent_model="haiku")
+    sidecar = json.loads(json.dumps(written.to_dict(), indent=2))
+
+    from evolution.validation.noise_calibration import _exact_flips
+
+    assert len(verdicts["t0"]) % 2 == 1
+    assert _reason(sidecar) is None
+    flips = _exact_flips(sidecar, task_ids)
+    assert set(flips) == {tid for tid, vs in verdicts.items() if vs}
+    for tid, vs in verdicts.items():
+        if vs:
+            k, v = sum(vs), len(vs)
+            assert flips[tid] == Fraction(min(k, v - k), v)
 
 
 class _StubValidator:

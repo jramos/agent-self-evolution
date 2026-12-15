@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import statistics
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable, Optional, Protocol
 
@@ -191,7 +192,10 @@ def noise_sidecar_unusable_reason(
 
     A floor transfers only to the suite bytes, per-task reps and agent model it
     measured; anything else runs the legacy zero-tolerance gate. A model
-    difference that is only a LiteLLM provider prefix is the same model.
+    difference that is only a LiteLLM provider prefix is the same model. A
+    malformed shape, a sidecar with no verdict accounting, or a flip that is
+    not a verdict fraction for the recorded ``runs`` makes the whole sidecar
+    unusable. Never raises.
     """
     if not isinstance(sidecar, dict):
         return "sidecar is not a JSON object"
@@ -225,11 +229,50 @@ def noise_sidecar_unusable_reason(
         != _strip_litellm_provider_prefix(agent_model)
     ):
         return f"measured on agent model {recorded_model!r}, gate runs {agent_model!r}"
+    try:
+        _exact_flips(sidecar, sidecar.get("per_task_flip") or {})
+    except ValueError as exc:
+        return str(exc)
     return None
 
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _exact_flips(sidecar: dict[str, Any], task_ids: Iterable[str]) -> dict[str, Fraction]:
+    """The sidecar's flips for ``task_ids``, recovered as exact verdict fractions.
+
+    Raises ``ValueError`` for a flip that is not a verdict fraction for the
+    sidecar's ``runs``.
+    """
+    runs = sidecar["runs"]
+    wanted = set(task_ids)
+    out: dict[str, Fraction] = {}
+    for tid, x in (sidecar.get("per_task_flip") or {}).items():
+        if tid not in wanted:
+            continue
+        q = _verdict_fraction(x, runs)
+        if q is None:
+            raise ValueError(
+                f"per_task_flip[{tid!r}]={x!r} is not a verdict fraction for runs={runs}"
+            )
+        out[tid] = q
+    return out
+
+
+def _verdict_fraction(x: Any, runs: int) -> Optional[Fraction]:
+    # A flip is min(k, V-k)/V over V <= 2*runs verdicts; distinct such fractions differ by at
+    # least 1/(4*runs**2), so the nearest one with denominator <= 2*runs is the measured value.
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    try:
+        q = Fraction(x).limit_denominator(2 * runs)
+    except (ValueError, OverflowError):
+        return None
+    if not (0 <= q <= Fraction(1, 2)) or abs(Fraction(x) - q) > Fraction(1, 2**40):
+        return None
+    return q
 
 
 def unmeasured_task_ids(sidecar: dict[str, Any], task_ids: Iterable[str]) -> list[str]:
@@ -265,15 +308,20 @@ def noise_tolerances(
 
 def noise_floor_pass_count(
     sidecar: dict[str, Any], *, task_ids: Iterable[str], multiplier: float = 1.0
-) -> float:
+) -> Fraction:
     """Expected spurious pass-COUNT gain from the A/A floor = sum of per-task flips.
 
     For the pass-count CL-primary gate (evolve_tool/evolve_skill): a deploy gain
     smaller than this many tasks is plausibly noise. Only the gated
-    ``task_ids`` count. Degenerate sidecar → 0.0.
+    ``task_ids`` count. The sum is exact, so an integer floor stays an integer;
+    ``multiplier`` enters as its decimal value. Degenerate sidecar → 0. The
+    sidecar must have passed ``noise_sidecar_unusable_reason`` (otherwise
+    ``KeyError`` or ``ValueError``).
     """
-    per_task, _ = noise_tolerances(sidecar, task_ids=task_ids, multiplier=multiplier)
-    return sum(per_task.values())
+    if sidecar.get("is_degenerate"):
+        return Fraction(0)
+    flips = _exact_flips(sidecar, task_ids)
+    return sum(flips.values(), Fraction(0)) * Fraction(repr(multiplier))
 
 
 def _summary_text(report: NoiseReport) -> str:

@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -69,7 +70,9 @@ def synthetic_within_tolerance(
     return at_least(evolved_mean - baseline_mean, -tolerance)
 
 
-def _cl_required_gain(growth_pct: float, *, noise_floor_passes: float = 0.0) -> int:
+def _cl_required_gain(
+    growth_pct: float, *, noise_floor_passes: Fraction | float = 0.0
+) -> int:
     """Minimum CL pass-count gain to deploy, in tasks.
 
     The growth term scales with description growth so a +1 task win can't deploy
@@ -128,7 +131,7 @@ def _check_cl_primary_gate(
     evolved_synth_mean: float,
     growth_pct: float,
     synth_tolerance: float = CL_PRIMARY_SYNTH_TOLERANCE,
-    noise_floor_passes: float = 0.0,
+    noise_floor_passes: Fraction | float = 0.0,
 ) -> ConstraintResult:
     """Deploy-gate decision rule used when the saturation pre-flight
     classifies the run as ``weak_signal`` (synthetic judge saturated,
@@ -268,7 +271,7 @@ def append_cl_decision_fields(
     preflight_holdout_score: Optional[float],
     preflight_cl_score: Optional[float],
     closed_loop_agent_model: str,
-    noise_floor_passes: float = 0.0,
+    noise_floor_passes: Fraction | float = 0.0,
     evolved_cl_draw_provenance: str = "unknown",
     baseline_cl_pairing: str = "preflight_unpaired",
     preflight_baseline_cl_per_example: Optional[list[float]] = None,
@@ -322,8 +325,8 @@ def append_cl_decision_fields(
     decision_payload["cl_required_gain"] = _cl_required_gain(
         growth_pct, noise_floor_passes=noise_floor_passes
     )
-    decision_payload["cl_noise_floor_passes"] = noise_floor_passes
-    decision_payload["noise_aware_gate"] = noise_floor_passes > 0.0
+    decision_payload["cl_noise_floor_passes"] = float(noise_floor_passes)
+    decision_payload["noise_aware_gate"] = noise_floor_passes > 0
     decision_payload["synthetic_sanity_check"] = {
         "tolerance": CL_PRIMARY_SYNTH_TOLERANCE,
         "baseline_mean": avg_baseline,

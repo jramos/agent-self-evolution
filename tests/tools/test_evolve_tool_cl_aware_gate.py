@@ -1254,3 +1254,41 @@ class TestNoiseSidecarScope:
         assert payload["noise_floor_missing_task_ids"] == ["t2"]
         assert "noise_floor_ignored_reason" not in payload
         assert "missing from the noise sidecar (t2)" in " ".join(capsys.readouterr().out.split())
+
+    def test_exact_integer_floor_rejects_plus_one(self, temp_manifest, tmp_path):
+        from evolution.validation.task import TaskSuite
+        from tests.validation.test_noise_calibration import FLIPS_SUMMING_TO_ONE
+
+        ids = [f"t{i}" for i in range(6)]
+        suite = tmp_path / "six_tasks.jsonl"
+        suite.write_text("".join(
+            json.dumps({"task_id": tid, "user_message": "do it", "test_command": "true"}) + "\n"
+            for tid in ids
+        ))
+        fake_cache = MagicMock()
+        fake_cache.reps = 1
+        fake_cache.agent_model = None
+        fake_cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True] * 5 + [False] * 2,
+            evolved_pass=[True] * 6 + [False],
+        )
+        sidecar = {
+            "per_task_flip": dict(zip(ids, FLIPS_SUMMING_TO_ONE)), "is_degenerate": False,
+            "runs": 3, "reps": 1, "suite_sha256": TaskSuite.from_jsonl(suite).sha256,
+        }
+        run_dir = tmp_path / "run"
+        with _patch_stack(
+            sat_report=_weak_signal_report(), fake_cache=fake_cache,
+            evolved_description=_LOW_GROWTH_EVOLVED,
+        ), patch(
+            "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+        ):
+            _run_evolve(
+                manifest_path=temp_manifest, output_dir=run_dir,
+                extra_kwargs={"closed_loop_suite_path": suite, "noise_aware_gate": True},
+            )
+
+        payload = json.loads((run_dir / "gate_decision.json").read_text())
+        assert payload["decision"] == "reject"
+        assert payload["cl_required_gain"] == 2
+        assert payload["cl_noise_floor_passes"] == 1.0
