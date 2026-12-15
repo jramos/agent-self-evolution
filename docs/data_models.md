@@ -1059,7 +1059,7 @@ Written by `evolution/code/evolve_code.py`. Unlike the GEPA variants (bootstrap 
 
 ```json
 {
-  "schema_version": "1",
+  "schema_version": "2",
   "artifact_type": "code",
   "decision_signal": "deterministic_test",
   "decision": "deploy",
@@ -1072,16 +1072,38 @@ Written by `evolution/code/evolve_code.py`. Unlike the GEPA variants (bootstrap 
     "repair_passed_visible": true,
     "freeze_ok": true, "freeze_violations": [],
     "changed_files": ["tools/foo.py"], "file_scope_ok": true,
-    "holdout": {"passed": true, "exit_code": 0, "duration_seconds": 0.35},
-    "floor": {"ran": ["tests/tools"], "new_failures": [], "base_failure_count": 0,
-              "repaired_failure_count": 0, "duration_seconds": 1.2, "is_full_suite": false}
+    "source_unchanged": true,
+    "holdout": {"passed": true, "exit_code": 0, "duration_seconds": 0.35,
+                "counts": {"passed": 4}, "base_counts": {"failed": 1, "passed": 3},
+                "lost": [], "newly_unobserved": []},
+    "floor": {"ran": ["tests/tools"], "new_failures": [], "lost": [], "newly_unobserved": [],
+              "base_failure_count": 0, "repaired_failure_count": 0,
+              "base_counts": {"passed": 41}, "repaired_counts": {"passed": 41},
+              "collect_errors": [], "deselected": [],
+              "duration_seconds": 1.2, "is_full_suite": false}
   },
   "run_inputs": {},
   "full_suite": {}
 }
 ```
 
-`decision_signal` is `deterministic_test` (held-out-split model) or `oracle_match` (campaign/measurement model). `holdout` / `holdout_test` / `visible_test` belong to the held-out gate; the **oracle** variant instead carries `test` (the full fix-commit test file), `bug_tests` (list), `oracle_failure_count`, `guards.bug_tests_passed`, and a `guards.oracle_match` block (`new_vs_oracle`, `oracle_failure_count`) — there `guards.floor` is often `null` because oracle-match over the full file *is* the regression check. `full_suite` is the optional `--benchmark-cmd` block (and may add `downgraded_from: "deploy"` if it demoted a pass).
+`decision_signal` is `deterministic_test` (held-out-split model) or `oracle_match` (campaign/measurement model). `holdout` / `holdout_test` / `visible_test` belong to the held-out gate; the **oracle** variant instead carries `test` (the full fix-commit test file), `bug_tests` (list), `oracle_failure_count`, `guards.bug_tests_passed`, `guards.bug_tests_unobserved` and a `guards.oracle_match` block — there `guards.floor` is often `null` because oracle-match over the full file *is* the regression check. `full_suite` is the optional `--benchmark-cmd` block, which carries the same `shell` key as the skill/tool `benchmark` block (`"bash -o pipefail"` or `"/bin/sh"`), and may add `downgraded_from: "deploy"` if it demoted a pass.
+
+**Outcome vocabulary.** The code gates read one outcome per pytest node from a run-root plugin, not an exit code: `passed | failed | error | skipped | xfailed | xpassed`. Only `passed` passes. A node that was deselected, never reported or no longer collected is not a pass either, and a collector that failed to collect counts as a failure. `counts` / `base_counts` / `repaired_counts` / `oracle_counts` are `{outcome: n}` tallies of these.
+
+Schema `"2"` guard keys:
+
+- `guards.source_unchanged` — `true` only on a verdict that passed every check, the last one before the verdict included. `false` when the target file differed from the source the gate measured at some check: `guards.source_changed_stage` names the stage (`before held-out run`, `after floor baseline run`, `after restore`, `before verdict`, `after full-suite benchmark`, ...) and the run rejects with `<tool> changed during <stage>`, plus ` (unreadable: <error>)` when the file could no longer be read. Absent on any other reject, and on the SWE-bench oracle branch, which reads files through a shell and is not source-checked. The check compares the file as read, with line endings normalized; it does not notice a write to any other worktree file.
+- `guards.holdout` (held-out gate) — `passed` is the held-out run's own clean pass, so a run that only skipped can still record `passed: true` and be rejected: the reject `reason`, `lost`, `newly_unobserved` and the counts are authoritative, not `passed`. `counts` is the repaired run's tally and `base_counts` the same split run on the base source (`null` for a new file, which has no base). `lost` are nodes the base passed that the repair did not; `newly_unobserved` are nodes the base ran to a verdict that the repair skipped, xfailed, deselected or dropped. A skip-only split rejects with `decision.holdout_output_tail` set.
+- `guards.floor` — adds `lost`, `newly_unobserved`, `base_counts`, `repaired_counts`, `collect_errors` and `deselected` next to `new_failures`. A floor compares full outcome sets: roster growth is allowed, a repo's own marker filter is allowed when both arms deselect the same tests, and a difference in deselection means the runs are not comparable and rejects.
+- `guards.bug_tests_unobserved` (oracle gate) — the bug tests that did not run and pass (skipped, xfailed, deselected or unreported); `bug_tests_passed` is `false` whenever it is non-empty.
+- `guards.oracle_match` (oracle gate) — `comparable` (`false` when the full-file run was incomplete, deselected or had collect errors; `deselected` and `collect_errors` are listed, while an incomplete run has no key of its own and is named in `reason`), and when comparable `new_vs_oracle`, `lost`, `newly_unobserved`, `oracle_failure_count`, `oracle_scope_size`, `counts` and `oracle_counts`. The oracle is the upstream fix's own run, so a test it skipped is not held against the repair.
+
+The oracle gate's SWE-bench form (selected by passing `oracle_failures` instead of `oracle_outcomes`) keeps the failure-set comparison and the original `oracle_match` keys. Calling the gate with neither, or with `oracle_outcomes` that are not complete evidence (incomplete, deselected or with collect errors), raises `ValueError`.
+
+A reject names its cause in `reason`. The held-out and floor refusals attach the run's output tail (`holdout_output_tail`, `floor_output_tail`); the oracle gate's bug-test and scope refusals carry only `reason`. A repair refused before any proposal, because its unrepaired run could not serve as a reference, rejects with `repair did not produce a fix that passes the visible test: <why>`. A bug-test run that is not complete evidence names the cause, for example `pytest exited 1 but its session recorded 0`. A test run that recorded nothing, or that left a collected test unreported, never reads as "nothing failed": it raises instead of returning an empty failure set.
+
+A cost-ceiling abort on the code path is written by the shared writer with the current `GATE_SCHEMA_VERSION` (`"2"`), so it carries the same `schema_version` as a verdict.
 
 ### `power_diagnostics.json`
 
@@ -1154,7 +1176,9 @@ The campaign ledger is append-only/resumable; one line per organism (or skip rea
 {"fix_sha": "934fbe3c…", "tool": "tools/ansi_strip.py", "status": "source_missing"}
 ```
 
-Skip `status` ∈ `source_missing` / `too_large` / `worktree_failed` / `not_valid` / `run_inconclusive`. `campaign_report.json` reduces the ledger to cluster-honest, **organism-level** estimands (`campaign_report.py`):
+Every ledger row carries `gate_schema_version`; a row without it predates the field and counts as schema `"1"`. A campaign refuses to start or resume (exit 2) on a ledger holding any row of another schema or any row it cannot read (blank lines are skipped), and the SWE-bench campaign does the same, because mixing two decision rules would make one estimate. Start a new `--output-dir`. A sentinel `attempt` block carries the same `gate_schema_version`.
+
+Skip `status` ∈ `source_missing` / `too_large` / `worktree_failed` / `not_valid` / `run_inconclusive`. `not_valid` means no test the buggy parent fails is one the upstream fix ran and passed; `run_inconclusive` means a run that had to be complete evidence was not (the fix's own full-file run included). `campaign_report.json` reduces the ledger to cluster-honest, **organism-level** estimands (`campaign_report.py`):
 
 ```json
 {

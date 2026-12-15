@@ -214,7 +214,7 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 ```
 
-No pytest plugins are required at runtime. The `_skill_source_env` autouse fixture is defined per-test-module rather than centrally — see `tests/core/test_constraints.py:9` for the pattern.
+No pytest plugins are required to run this package. The code-repair path (`evolution/code/`) does load one of its own into the target repo's pytest: `evolution/code/_outcome_plugin.py`, copied into each run root and loaded with `-p`. It relies on these pytest hooks: `pytest_addoption`, `pytest_runtest_logreport`, `pytest_collectreport`, `pytest_deselected`, `pytest_collection_finish` and `pytest_sessionfinish`. Under pytest-xdist it also uses the optional hooks `pytest_xdist_node_collection_finished` and `pytest_testnodedown` and the `workeroutput` channel to merge the workers' rosters and deselections; xdist is not a dependency of this project. The plugin is verified on pytest 9.0.3 (the locked version, by the test suite) and by an offline probe on 9.2.0; another pytest version that changes those hooks' arguments makes a run read as unrecorded, which the gates refuse rather than score. The `_skill_source_env` autouse fixture is defined per-test-module rather than centrally — see `tests/core/test_constraints.py:9` for the pattern.
 
 ## What this codebase does NOT depend on
 

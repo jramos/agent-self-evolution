@@ -127,6 +127,7 @@ python -m evolution.validation.closed_loop --tool patch --hermes-repo ~/.hermes/
 
 # "Repair this broken tool from its failing test — and prove the fix isn't gamed."
 # Throwaway worktree + isolated venv; held-out split, surface freeze, file scope, regression floor.
+# A skipped or vanished test is never a pass.
 # Test execution is OS-confined where the platform supports it (macOS), and the posture is
 # recorded either way; --require-sandbox refuses to run unconfined.
 python -m evolution.code.evolve_code --repo ~/.hermes/hermes-agent \
@@ -136,7 +137,7 @@ python -m evolution.code.evolve_code --repo ~/.hermes/hermes-agent \
 python -m evolution.monitor --repo ~/.hermes/hermes-agent
 ```
 
-The deploy gate (held-out split, surface freeze, baseline-diff regression floor) is the most reusable thing here: point it at any LLM-authored patch and it resists the specific ways a green test lies.
+The deploy gate (held-out split, surface freeze, baseline-diff regression floor) is the most reusable thing here: point it at any LLM-authored patch and it resists the specific ways a green test lies. It reads every test's outcome rather than an exit code, so a skipped or vanished test is never a pass.
 
 ## Findings
 
