@@ -303,6 +303,17 @@ def split_drift_message(drift: dict[str, Any]) -> str:
     )
 
 
+def accepted_drift_notice(drift: dict[str, Any]) -> str:
+    a = drift["holdout_to_train"]
+    b = drift["holdout_to_val"]
+    c = drift["train_val_to_holdout"]
+    return (
+        f"⚠ Accepted split drift: {a + b + c} recorded prompt(s) crossed the holdout "
+        f"boundary (holdout→train {a}, holdout→val {b}, train/val→holdout {c}); "
+        f"the new assignment is recorded."
+    )
+
+
 def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
     """Write the snapshot so a crash leaves the previous one whole: a torn
     file would read as unreadable and stop every later run."""

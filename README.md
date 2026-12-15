@@ -47,6 +47,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
 uv run python -m evolution.skills.evolve_skill --skill writing-skills --iterations 10
 ```
 
+With `--eval-source sessiondb`, mined splits are recorded in `mined_split.json`; if a rebuild would move recorded prompts across the holdout boundary (for example the first run after upgrading, or a changed `--seed`) the run stops. Re-run with `--accept-split-drift` to accept.
+
 **Evolve a Claude Code `CLAUDE.md` convention** — the clearest win: a project-specific convention the base prompt can't know (e.g. "run tests with `./bin/check`, never `pytest`"), driven headlessly and scored by convention adherence (no LLM judge):
 
 ```bash

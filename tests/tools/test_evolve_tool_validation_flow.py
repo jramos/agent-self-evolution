@@ -34,6 +34,7 @@ from evolution.core.dataset_builder import EvalDataset, EvalExample, SyntheticDa
 from evolution.core.external_importers import HermesSessionImporter
 from evolution.core.fitness import FitnessScore
 from evolution.core.holdout_eval import HoldoutIncomplete
+from evolution.core.split_snapshot import RecordedSplit, SplitDriftError, split_drift
 from evolution.tools.evolve_tool import (
     _description_from_predictor,
     _holdout_evaluate_with_metric,
@@ -784,6 +785,11 @@ def _make_sessiondb_dataset() -> tuple[EvalDataset, dict[str, int]]:
     return dataset, drops
 
 
+def _split_drift_for_tests() -> dict:
+    ds = EvalDataset(holdout=[EvalExample(task_input="a", expected_behavior="b")])
+    return split_drift(RecordedSplit("bootstrap", prompts={}), ds, seed=42, ratios=(0.5, 0.4, 0.5))
+
+
 class TestEvalSourceSessiondb:
     """The --eval-source sessiondb branch — orchestrator wiring + payload threading."""
 
@@ -936,12 +942,23 @@ class TestEvalSourceSessiondb:
                 output_dir=tmp_path / "run",
             )
 
-    def test_sessiondb_dry_run_skips_judge_and_gepa(self, temp_manifest: Path, tmp_path: Path):
+    def test_sessiondb_dry_run_skips_judge_and_gepa(
+        self, temp_manifest: Path, tmp_path: Path, monkeypatch
+    ):
         """Dry-run on the sessiondb path runs only the (free) importer; the
-        judge and GEPA must never be constructed. Tripwires both."""
+        judge and GEPA must never be constructed, and no split snapshot is
+        written even though a real build of this session would save one."""
+        monkeypatch.chdir(tmp_path)
         run_dir = tmp_path / "run"
         sessions_dir = tmp_path / "sessions"
-        sessions_dir.mkdir()  # empty — importer returns 0 candidates cleanly
+        sessions_dir.mkdir()
+        (sessions_dir / "s.json").write_text(json.dumps({
+            "session_id": "sess-dry",
+            "messages": [
+                {"role": "user", "content": "Find Python test files in src/"},
+                {"role": "assistant", "tool_calls": [{"function": {"name": "search_files"}}]},
+            ],
+        }))
 
         class _Tripwire:
             def __init__(self, *args, **kwargs):
@@ -971,15 +988,88 @@ class TestEvalSourceSessiondb:
 
         assert result["decision"] == "dry-run"
         assert result["eval_source"] == "sessiondb"
-        assert result["candidate_count"] == 0
-        # All importer drop keys present even when zero candidates surfaced.
+        assert result["candidate_count"] == 1
+        assert result["invoked_tool_distribution"] == {"search_files": 1}
+        assert not (Path("datasets") / "tools" / "search_files" / "mined_split.json").exists()
+        assert not (tmp_path / "datasets").exists()
+        # All importer drop keys present.
         assert set(result["importer_drops"]) == {
             "short_task", "slash_command", "secret", "no_tool_calls", "non_manifest",
             "duplicate", "conflicting_tool", "cross_split",
         }
-        assert result["invoked_tool_distribution"] == {}
         # No gate_decision.json should have been written.
         assert not (run_dir / "gate_decision.json").exists()
+
+    def test_sessiondb_split_drift_exits_before_optimization(
+        self, temp_manifest: Path, tmp_path: Path, caplog
+    ):
+        run_dir = tmp_path / "run"
+        error = SplitDriftError(_split_drift_for_tests())
+        with (
+            patch(
+                "evolution.tools.evolve_tool.build_tool_dataset_from_sessions",
+                side_effect=error,
+            ),
+            patch("evolution.tools.evolve_tool.dspy.GEPA") as gepa,
+            patch("evolution.tools.evolve_tool.console") as console,
+            caplog.at_level(logging.ERROR, logger="evolution.tools.evolve_tool"),
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                evolve(
+                    tool_name="search_files",
+                    manifest_path=temp_manifest,
+                    iterations=1,
+                    eval_source="sessiondb",
+                    output_dir=run_dir,
+                )
+        assert exc_info.value.code == 1
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
+        assert "Mined split drift:" in printed
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+            f"Mined split drift stopped the run: {error}"
+        ]
+        gepa.assert_not_called()
+        assert not (run_dir / "gate_decision.json").exists()
+
+    @pytest.mark.parametrize("accept", [False, True])
+    def test_accept_split_drift_reaches_the_builder(
+        self, accept: bool, temp_manifest: Path, tmp_path: Path
+    ):
+        with patch(
+            "evolution.tools.evolve_tool.build_tool_dataset_from_sessions",
+            side_effect=SplitDriftError(_split_drift_for_tests()),
+        ) as builder, pytest.raises(SystemExit):
+            evolve(
+                tool_name="search_files",
+                manifest_path=temp_manifest,
+                iterations=1,
+                eval_source="sessiondb",
+                accept_split_drift=accept,
+                output_dir=tmp_path / "run",
+            )
+        assert builder.call_args.kwargs["accept_split_drift"] is accept
+
+    def test_accepted_drift_is_noticed(self, temp_manifest: Path, tmp_path: Path):
+        dataset = EvalDataset(holdout=[EvalExample(task_input="a", expected_behavior="b")])
+        dataset.rebuild_drift = {**_split_drift_for_tests(), "accepted": True}
+        with (
+            patch(
+                "evolution.tools.evolve_tool.build_tool_dataset_from_sessions",
+                return_value=(dataset, {}),
+            ),
+            patch("evolution.tools.evolve_tool.console") as console,
+            pytest.raises(SystemExit),
+        ):
+            evolve(
+                tool_name="search_files",
+                manifest_path=temp_manifest,
+                iterations=1,
+                eval_source="sessiondb",
+                accept_split_drift=True,
+                output_dir=tmp_path / "run",
+            )
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
+        assert "Accepted split drift:" in printed
 
     def test_synthetic_dry_run_skips_dataset_gen_and_gepa(
         self, temp_manifest: Path, tmp_path: Path
@@ -1321,6 +1411,23 @@ class TestToolDatasetPayloadSplitGroups:
         payload = _dataset_payload(EvalDataset(holdout=rows))
         assert payload["holdout_group_index"] == [0, 0, 1, 1]
         assert "secret" not in json.dumps(payload)
+
+
+class TestToolDatasetPayloadRebuildDrift:
+    def test_recorded_unchanged_when_present(self):
+        from evolution.tools.evolve_tool import _dataset_payload
+
+        ds = EvalDataset(train=[EvalExample(task_input="a", expected_behavior="b")])
+        drift = split_drift(RecordedSplit("none"), ds, seed=42, ratios=(0.5, 0.4, 0.5))
+        ds.rebuild_drift = dict(drift)
+        assert _dataset_payload(ds)["rebuild_drift"] == drift
+        json.dumps(_dataset_payload(ds))
+
+    def test_absent_when_none(self):
+        from evolution.tools.evolve_tool import _dataset_payload
+
+        ds = EvalDataset(train=[EvalExample(task_input="a", expected_behavior="b")])
+        assert "rebuild_drift" not in _dataset_payload(ds)
 
 
 class TestToolDatasetPayloadCrossSplit:

@@ -93,6 +93,7 @@ from evolution.core.dataset_builder import (
     split_group_counts,
 )
 from evolution.core.external_importers import build_dataset_from_external
+from evolution.core.split_snapshot import SplitDriftError
 from evolution.core.power_report import (
     format_power_line,
     write_power_diagnostics,
@@ -179,6 +180,8 @@ def _dataset_payload(dataset: EvalDataset) -> dict[str, Any]:
     if groups is not None:
         payload["split_groups"] = groups
         payload["holdout_group_index"] = holdout_group_index(dataset)
+    if dataset.rebuild_drift is not None:
+        payload["rebuild_drift"] = dict(dataset.rebuild_drift)
     return payload
 
 
@@ -832,6 +835,7 @@ def evolve(
     skill_source_dirs: Optional[list[str]] = None,
     dry_run: bool = False,
     seed: int = 42,
+    accept_split_drift: bool = False,
     budget: Optional[str] = None,
     no_fallback: bool = False,
     reflection_model: Optional[str] = None,
@@ -1072,14 +1076,20 @@ def evolve(
                 console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
             elif eval_source == "sessiondb":
                 save_path = Path(dataset_path) if dataset_path else Path("datasets") / "skills" / skill_name
-                dataset = build_dataset_from_external(
-                    skill_name=skill_name,
-                    skill_text=skill["raw"],
-                    sources=["claude-code", "copilot", "hermes"],
-                    output_path=save_path,
-                    model=eval_model,
-                    seed=config.seed,
-                )
+                try:
+                    dataset = build_dataset_from_external(
+                        skill_name=skill_name,
+                        skill_text=skill["raw"],
+                        sources=["claude-code", "copilot", "hermes"],
+                        output_path=save_path,
+                        model=eval_model,
+                        seed=config.seed,
+                        accept_split_drift=accept_split_drift,
+                    )
+                except SplitDriftError as exc:
+                    logger.error("Mined split drift stopped the run: %s", exc)
+                    console.print(f"[red]✗ {escape(str(exc))}[/red]")
+                    sys.exit(1)
                 if not dataset.all_examples:
                     console.print("[red]✗ No relevant examples found from session history[/red]")
                     sys.exit(1)
@@ -2590,6 +2600,7 @@ def evolve(
     default=10,
     help="DEPRECATED. Maps 1→light, 2→medium, 3→heavy GEPA budget; any other value falls through to light. Prefer --budget.",
 )
+@click.option("--accept-split-drift", is_flag=True, default=False, help="sessiondb only: proceed when this rebuild would move prompts recorded in earlier mined splits across the holdout boundary (for example after changing --seed); the new assignment is recorded.")
 @click.option("--eval-source", default="synthetic", type=click.Choice(["synthetic", "golden", "sessiondb"]),
               help="Source for evaluation dataset")
 @click.option("--dataset-path", default=None, help="Path to existing eval dataset (JSONL)")
@@ -3091,7 +3102,7 @@ def evolve(
          "at the closed-loop gate, or one that leaves a regression-guard veto "
          "open, aborts the run, so over-tight values produce aborted runs.",
 )
-def main(skill, iterations, eval_source, dataset_path, output_dir, optimizer_model, reflection_model,
+def main(skill, iterations, eval_source, accept_split_drift, dataset_path, output_dir, optimizer_model, reflection_model,
          eval_model, skill_source_dir, dry_run, seed, budget, no_fallback,
          quality_gate, growth_free_threshold,
          growth_quality_slope, max_absolute_chars, inferiority_tolerance,
@@ -3155,6 +3166,7 @@ def main(skill, iterations, eval_source, dataset_path, output_dir, optimizer_mod
             skill_source_dirs=list(skill_source_dir) if skill_source_dir else None,
             dry_run=dry_run,
             seed=seed,
+            accept_split_drift=accept_split_drift,
             budget=budget,
             no_fallback=no_fallback,
             quality_gate=quality_gate,

@@ -33,12 +33,12 @@ from typing import Any, Callable, Mapping, Optional
 
 import dspy
 
-from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import (
     EvalDataset,
     EvalExample,
     mined_group_of,
     mined_split_of,
+    mined_split_ratios,
     prompt_dedup_key,
     split_examples,
 )
@@ -49,6 +49,7 @@ from evolution.core.external_importers import (
     parse_scoring_json,
 )
 from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.split_snapshot import save_mined_split
 from evolution.tools.tool_source import ToolManifest
 
 logger = logging.getLogger(__name__)
@@ -387,6 +388,7 @@ def build_tool_dataset_from_sessions(
     model: str,
     max_examples: int = 200,
     seed: int = 42,
+    accept_split_drift: bool = False,
 ) -> tuple[EvalDataset, dict[str, int]]:
     """Mine Hermes sessions, re-judge against the current manifest, and split.
 
@@ -410,7 +412,10 @@ def build_tool_dataset_from_sessions(
     specifically lands in ``gate_decision.json.dataset`` as
     ``dropped_non_manifest_count`` (the most operator-relevant figure).
 
-    Writes per-split JSONL to ``output_path`` if given.
+    Writes per-split JSONL and the split snapshot to ``output_path`` if given;
+    raises ``SplitDriftError`` before writing when the rebuild would move
+    recorded prompts across the holdout boundary and ``accept_split_drift`` is
+    false.
     """
     candidates, importer_drops = HermesToolImporter.extract_candidates(
         manifest, limit=max_examples * 2, split_of=mined_split_of(seed),
@@ -437,16 +442,18 @@ def build_tool_dataset_from_sessions(
     if not examples:
         return EvalDataset(), drops
 
-    config = EvolutionConfig()
-    dataset = split_examples(
-        examples,
-        seed=seed,
-        train_ratio=config.train_ratio,
-        val_ratio=config.val_ratio,
-        holdout_ratio=config.holdout_ratio,
-    )
+    ratios = mined_split_ratios()
+    dataset = split_examples(examples, seed=seed, **ratios)
 
     if output_path is not None:
-        dataset.save(output_path)
+        save_mined_split(
+            dataset,
+            output_path,
+            miner="tool",
+            sources=["hermes"],
+            seed=seed,
+            ratios=(ratios["train_ratio"], ratios["val_ratio"], ratios["holdout_ratio"]),
+            accept_split_drift=accept_split_drift,
+        )
 
     return dataset, drops

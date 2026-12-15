@@ -10,9 +10,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from evolution.core.dataset_builder import EvalDataset, EvalExample, prompt_dedup_key, split_examples
+from evolution.core.dataset_builder import (
+    EvalDataset,
+    EvalExample,
+    mined_split_ratios,
+    prompt_dedup_key,
+    split_examples,
+    split_for_group,
+)
 from evolution.core import external_importers
 from evolution.core.external_importers import HermesSessionImporter
+from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.tools.session_mining import (
     CATEGORY_AGREED,
     CATEGORY_MISSELECTION,
@@ -706,6 +714,43 @@ class TestBuildToolDatasetFromSessions:
         # JSONL written.
         assert (out_dir / "train.jsonl").exists() or (out_dir / "val.jsonl").exists() or (out_dir / "holdout.jsonl").exists()
 
+    def _mine_one(self, manifest, session_dir, output_path):
+        _write_session(session_dir, "agree", [
+            {"role": "user", "content": "Find Python test files in src/"},
+            {"role": "assistant", "tool_calls": [{"function": {"name": "search_files"}}]},
+        ], session_id="sess-agree")
+
+        def fake_filter_and_score(self, candidates, max_examples=200):
+            return [
+                EvalExample(
+                    task_input=c["task_input"], expected_behavior="search_files",
+                    category=CATEGORY_AGREED, source=c["source"],
+                )
+                for c in candidates
+            ], {}
+
+        with patch.object(ToolRelevanceFilter, "filter_and_score", fake_filter_and_score):
+            return build_tool_dataset_from_sessions(
+                manifest=manifest, target_tool="search_files", output_path=output_path,
+                model="test-model", max_examples=10, accept_split_drift=True,
+            )
+
+    def test_output_path_records_the_split_snapshot(
+        self, manifest, session_dir, mock_dspy_for_filter, tmp_path
+    ):
+        out_dir = tmp_path / "ds"
+        dataset, _ = self._mine_one(manifest, session_dir, out_dir)
+        assert (out_dir / "mined_split.json").exists()
+        assert dataset.rebuild_drift["previous"] == "none"
+
+    def test_no_output_path_writes_no_snapshot_and_no_drift(
+        self, manifest, session_dir, mock_dspy_for_filter, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        dataset, _ = self._mine_one(manifest, session_dir, None)
+        assert dataset.rebuild_drift is None
+        assert not list(tmp_path.rglob("mined_split.json"))
+
     def test_non_manifest_drops_surface_in_returned_dict(self, manifest, session_dir, mock_dspy_for_filter):
         _write_session(session_dir, "wrong_manifest", [
             {"role": "user", "content": "Use terraform to apply the config"},
@@ -745,6 +790,93 @@ class TestBuildToolDatasetFromSessions:
 _AGREEING_SCORING = json.dumps({
     "relevant": True, "correct_tool": "search_files", "confidence": 0.9,
 })
+
+
+class TestBuildToolDatasetSplitDrift:
+    """The tool miner records its split and stops on drift like the skill
+    miner, under the run's seed."""
+
+    SHARED = "Find the shared fixture files"
+
+    @pytest.fixture(autouse=True)
+    def _skill_source_env(self, tmp_path, monkeypatch):
+        fake_repo = tmp_path / "fake_skill_repo"
+        (fake_repo / "skills").mkdir(parents=True)
+        monkeypatch.setenv("SKILL_SOURCES_HERMES_REPO", str(fake_repo))
+
+    @pytest.fixture
+    def sessions(self, session_dir):
+        for k in range(12):
+            prompts = [f"Find the test files for module {k}"]
+            if k in (2, 4):
+                prompts.append(self.SHARED)
+            turns = []
+            for prompt in prompts:
+                turns.append({"role": "user", "content": prompt})
+                turns.append({"role": "assistant", "tool_calls": [{"function": {"name": "search_files"}}]})
+            _write_session(session_dir, f"s{k}", turns, session_id=f"sess-{k}")
+        return session_dir
+
+    @staticmethod
+    def _build(manifest, output_path, *, seed, accept=False):
+        def _init(self, model, manifest, seed=42):
+            self.__dict__.update(_make_filter_with_scorer(manifest, _AGREEING_SCORING).__dict__)
+
+        with patch.object(ToolRelevanceFilter, "__init__", _init):
+            return build_tool_dataset_from_sessions(
+                manifest=manifest, target_tool="search_files", output_path=output_path,
+                model="test-model", max_examples=100, seed=seed, accept_split_drift=accept,
+            )
+
+    @staticmethod
+    def _bytes(path: Path) -> dict[str, bytes]:
+        return {
+            name: (path / name).read_bytes()
+            for name in ("train.jsonl", "val.jsonl", "holdout.jsonl", SNAPSHOT_NAME)
+        }
+
+    def test_first_build_records_a_tool_snapshot(self, manifest, sessions, mock_dspy_for_filter, tmp_path):
+        dataset, _ = self._build(manifest, tmp_path / "ds", seed=42)
+
+        assert dataset.rebuild_drift["previous"] == "none"
+        assert dataset.rebuild_drift["accepted"] is False
+        assert json.loads((tmp_path / "ds" / SNAPSHOT_NAME).read_text())["miner"] == "tool"
+
+    def test_seed_change_blocks_and_writes_nothing(self, manifest, sessions, mock_dspy_for_filter, tmp_path):
+        out = tmp_path / "ds"
+        self._build(manifest, out, seed=42)
+        before = self._bytes(out)
+
+        with pytest.raises(SplitDriftError) as exc:
+            self._build(manifest, out, seed=7)
+
+        assert exc.value.drift["seed_changed"] is True
+        assert self._bytes(out) == before
+
+    def test_accepting_the_seed_change_records_it(self, manifest, sessions, mock_dspy_for_filter, tmp_path):
+        out = tmp_path / "ds"
+        self._build(manifest, out, seed=42)
+
+        dataset, _ = self._build(manifest, out, seed=7, accept=True)
+
+        assert dataset.rebuild_drift["accepted"] is True
+        assert json.loads((out / SNAPSHOT_NAME).read_text())["seed"] == 7
+
+    def test_run_seed_reaches_the_quarantine(self, manifest, sessions, mock_dspy_for_filter, tmp_path):
+        ratios = mined_split_ratios()
+        sides = {
+            seed: {split_for_group(f"hermes:session:sess-{k}", seed=seed, **ratios) for k in (2, 4)}
+            for seed in (7, 42)
+        }
+        assert len(sides[7]) == 2 and len(sides[42]) == 1
+
+        at_7, drops_7 = self._build(manifest, tmp_path / "seed7", seed=7)
+        at_42, drops_42 = self._build(manifest, tmp_path / "seed42", seed=42)
+
+        assert drops_7["cross_split"] == 2
+        assert self.SHARED not in {ex.task_input for ex in at_7.all_examples}
+        assert drops_42["cross_split"] == 0
+        assert self.SHARED in {ex.task_input for ex in at_42.all_examples}
 
 
 class TestToolMiningSplitGroup:

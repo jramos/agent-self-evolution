@@ -54,7 +54,7 @@ from evolution.core.dataset_builder import (
 )
 from evolution.core.hermes_home import HermesHomeError, get_hermes_home
 from evolution.core.hermes_provider import resolve_default_lm
-from evolution.core.split_snapshot import SplitDriftError, save_mined_split
+from evolution.core.split_snapshot import SplitDriftError, accepted_drift_notice, save_mined_split
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -1079,12 +1079,9 @@ def build_dataset_from_external(
 
     drift = dataset.rebuild_drift
     if drift is not None and drift["accepted"]:
-        a, b, c = drift["holdout_to_train"], drift["holdout_to_val"], drift["train_val_to_holdout"]
-        console.print(
-            f"[yellow]⚠ Accepted split drift: {a + b + c} recorded prompt(s) crossed the holdout "
-            f"boundary (holdout→train {a}, holdout→val {b}, train/val→holdout {c}); "
-            f"the new assignment is recorded.[/yellow]"
-        )
+        notice = accepted_drift_notice(drift)
+        logger.warning("%s", notice)
+        console.print(f"[yellow]{notice}[/yellow]")
 
     return dataset
 
