@@ -27,6 +27,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable, Optional, Protocol
 
+from evolution.core.strict_json import DuplicateKeyError, loads_unique
 from evolution.validation.hermes_runner import _strip_litellm_provider_prefix
 from evolution.validation.report import ValidationReport
 from evolution.validation.task import TaskSuite
@@ -174,11 +175,18 @@ def write_noise_sidecar(report: NoiseReport, suite_path: Path) -> Path:
 
 
 def load_noise_sidecar(suite_path: Path) -> Optional[dict[str, Any]]:
-    """Read ``<suite>.noise.json`` if present, else None."""
+    """Read ``<suite>.noise.json`` if present, else None.
+
+    Raises ``ValueError`` naming the file when a JSON object in it repeats a
+    key.
+    """
     path = noise_sidecar_path(suite_path)
     if not path.exists():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return loads_unique(path.read_text(encoding="utf-8"))
+    except DuplicateKeyError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 def noise_sidecar_unusable_reason(

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Optional, Sequence
 
+from evolution.core.strict_json import DuplicateKeyError, loads_unique
+
 
 @dataclass(frozen=True)
 class Task:
@@ -91,7 +93,9 @@ class TaskSuite:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             try:
-                obj = json.loads(line)
+                obj = loads_unique(line)
+            except DuplicateKeyError as exc:
+                raise ValueError(f"{path}:{lineno}: {exc}") from exc
             except json.JSONDecodeError as exc:
                 raise ValueError(
                     f"{path}:{lineno}: invalid JSON: {exc}"

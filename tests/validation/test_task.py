@@ -86,6 +86,15 @@ class TestTaskSuiteLoader:
         assert suite.tasks[0].forbidden_tools == ("write_file",)
         assert suite.tasks[1].task_id == "b"
 
+    def test_duplicate_key_in_a_row_names_file_and_line(self, tmp_path):
+        p = tmp_path / "s.jsonl"
+        p.write_text(
+            '{"task_id": "a", "user_message": "m"}\n'
+            '{"task_id": "b", "user_message": "m", "split": "train", "split": "holdout"}\n'
+        )
+        with pytest.raises(ValueError, match=r"s\.jsonl:2: duplicate key 'split'"):
+            TaskSuite.from_jsonl(p)
+
     def test_sha256_matches_file_contents(self, tmp_path):
         p = tmp_path / "suite.jsonl"
         self._write_jsonl(p, [{"task_id": "t", "user_message": "m"}])

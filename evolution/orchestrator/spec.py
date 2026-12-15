@@ -11,8 +11,10 @@ fast before launching any subprocess, mirroring monitor's ``--attempt-top`` guar
 
 from __future__ import annotations
 
+import collections.abc
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, Any
 
 import yaml
 
@@ -26,6 +28,42 @@ _ALLOWED_PHASE_KEYS = {"phase", "name", "args", "create_pr"}
 
 class SpecError(ValueError):
     """A run-spec is structurally invalid (caught at load, before any launch)."""
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """``SafeLoader`` that rejects a mapping key written twice."""
+
+    def __init__(self, stream: str | IO[str]) -> None:
+        super().__init__(stream)
+        self._explicit_keys: dict[int, tuple[yaml.MappingNode, list[yaml.Node]]] = {}
+
+    def _record_explicit_keys(self, node: yaml.MappingNode) -> list[yaml.Node]:
+        # flatten_mapping folds merged pairs into node.value in place, and a
+        # node can be flattened by another mapping's merge before it is built.
+        if id(node) not in self._explicit_keys:
+            self._explicit_keys[id(node)] = (
+                node,
+                [k for k, _ in node.value if k.tag != "tag:yaml.org,2002:merge"],
+            )
+        return self._explicit_keys[id(node)][1]
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        self._record_explicit_keys(node)
+        super().flatten_mapping(node)
+
+    def construct_mapping(self, node: yaml.Node, deep: bool = False) -> dict[Any, Any]:
+        if isinstance(node, yaml.MappingNode):
+            seen = set()
+            for key_node in self._record_explicit_keys(node):
+                key = self.construct_object(key_node, deep=True)
+                if not isinstance(key, collections.abc.Hashable):
+                    continue
+                if key in seen:
+                    raise SpecError(
+                        f"duplicate key {key!r} at line {key_node.start_mark.line + 1}"
+                    )
+                seen.add(key)
+        return super().construct_mapping(node, deep=deep)
 
 
 @dataclass(frozen=True)
@@ -49,7 +87,7 @@ def load_spec(path: Path) -> RunSpec:
     from evolution.orchestrator.adapters import PHASE_ADAPTERS
 
     try:
-        data = yaml.safe_load(Path(path).read_text())
+        data = yaml.load(Path(path).read_text(), Loader=_UniqueKeyLoader)
     except yaml.YAMLError as exc:
         raise SpecError(f"could not parse YAML: {exc}") from exc
 

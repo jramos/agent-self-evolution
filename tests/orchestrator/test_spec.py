@@ -5,6 +5,7 @@ from __future__ import annotations
 import textwrap
 
 import pytest
+import yaml
 
 from evolution.orchestrator.spec import SpecError, load_spec
 
@@ -87,3 +88,40 @@ def test_bad_phase_name_raises(tmp_path):
 def test_empty_phases_raises(tmp_path):
     with pytest.raises(SpecError, match="non-empty list"):
         load_spec(_write(tmp_path, "phases: []"))
+
+
+def test_duplicate_top_level_key_raises(tmp_path):
+    with pytest.raises(SpecError, match="duplicate key 'defaults' at line 2"):
+        load_spec(_write(tmp_path, "defaults: {}\ndefaults: {}\nphases:\n  - { phase: skills, name: a }\n"))
+
+
+def test_duplicate_key_inside_a_phase_raises(tmp_path):
+    with pytest.raises(SpecError, match="duplicate key 'name' at line 4"):
+        load_spec(_write(tmp_path, "phases:\n  - phase: skills\n    name: a\n    name: b\n"))
+
+
+def test_merge_key_override_still_loads(tmp_path):
+    spec = load_spec(_write(tmp_path, """
+        phases:
+          - { phase: skills, name: a, args: &base { iterations: 8, seed: 1 } }
+          - { phase: skills, name: b, args: { <<: *base, seed: 2 } }
+    """))
+    assert [p.args for p in spec.phases] == [
+        {"iterations": 8, "seed": 1},
+        {"iterations": 8, "seed": 2},
+    ]
+
+
+def test_global_safe_load_is_untouched():
+    assert yaml.safe_load("a: 1\na: 2\n") == {"a": 2}
+
+
+def test_chained_merge_anchors_load_like_safe_load():
+    from evolution.orchestrator.spec import _UniqueKeyLoader
+
+    text = (
+        "b: &b {iterations: 8, seed: 1}\n"
+        "deep: {more: {x: &x {<<: *b, seed: 2}}}\n"
+        "shallow: {<<: *x, extra: 1}\n"
+    )
+    assert yaml.load(text, Loader=_UniqueKeyLoader) == yaml.safe_load(text)
