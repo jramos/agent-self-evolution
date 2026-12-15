@@ -290,6 +290,25 @@ class TestParseSessionFromDb:
         ]
         assert result.final_text_tail == "Saved."
 
+    def test_final_text_comes_from_output_text_parts(self, tmp_path):
+        db = tmp_path / "state.db"
+        _make_state_db(db, session_id="s1", model="m", messages=[
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "\x00json:" + json.dumps(
+                [{"type": "output_text", "text": "Done."}])},
+        ])
+        result = parse_session_from_db(db, duration_seconds=1.0)
+        assert result.final_text_tail == "Done."
+
+    def test_plain_final_text_is_unchanged(self, tmp_path):
+        db = tmp_path / "state.db"
+        _make_state_db(db, session_id="s1", model="m", messages=[
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "Saved."},
+        ])
+        result = parse_session_from_db(db, duration_seconds=1.0)
+        assert result.final_text_tail == "Saved."
+
     def test_no_sessions_is_error(self, tmp_path):
         db = tmp_path / "state.db"
         conn = sqlite3.connect(db)

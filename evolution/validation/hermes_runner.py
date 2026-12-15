@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from evolution.core.external_importers import resolve_lineage_roots
+from evolution.core.hermes_content import hermes_content_text
 from evolution.core.hermes_home import display_path, get_hermes_home
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
@@ -544,7 +545,7 @@ def parse_session_from_db(
                 )
         message = {
             "role": row["role"],
-            "content": row["content"] or "",
+            "content": hermes_content_text(row["content"])[0] or "",
             "tool_calls": parsed_calls,
         }
         if row["session_id"] in top_ids:
