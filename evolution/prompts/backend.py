@@ -12,10 +12,16 @@ Never merge them.
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from evolution.core.deploy_target import (
+    DeployTargetLocked,
+    require_unchanged,
+    text_sha256,
+)
 from evolution.prompts.claude_prompt_source import ClaudeCodePromptSource
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.prompts.prompt_source import PromptSource
@@ -33,6 +39,7 @@ from evolution.validation.hermes_runner import (
     DEFAULT_TASK_TIMEOUT_SECONDS,
     HermesAgentRunner,
 )
+from evolution.validation.validator import ConcurrentRunError, exclusive_target_lock
 
 
 @dataclass(frozen=True)
@@ -44,14 +51,53 @@ class PromptBackend:
     runner: AgentRunner
     baseline_text: str
     deploy_target: Path               # what --apply actually writes (for the log line)
+    # Hash of the live section when the run read it; None when a claude region
+    # or file was absent (seeded from --baseline-override-file).
+    target_region_sha256: Optional[str]
 
     def install_candidate(self, text: str) -> None:
         """Install a candidate for validation (inner loop) — via the installer."""
         self.installer.install_text(text)
 
-    def deploy(self, section_name: str, text: str) -> None:
-        """Write the evolved section to the real artifact (--apply) — via the source."""
+    def deploy(self, section_name: str, text: str) -> str:
+        """Write the evolved section to the real artifact (--apply) — via the source.
+
+        Refuses with ``DeployTargetChanged`` when the live section no longer
+        has the text the run read; content outside the section is kept. On
+        the Hermes target, raises ``DeployTargetLocked`` when another run holds
+        the closed-loop validator's lock on ``prompt_builder.py``'s directory.
+        """
+        if not isinstance(self.source, HermesPromptSource):
+            return self._check_and_write(section_name, text)
+        # Another run's validator splices candidates into the same
+        # prompt_builder.py and byte-restores it afterwards, which would
+        # silently revert this write.
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(exclusive_target_lock(self.deploy_target.parent))
+            except ConcurrentRunError as exc:
+                raise DeployTargetLocked(
+                    writer="apply",
+                    target=str(self.deploy_target),
+                    unit="section",
+                    detail=str(exc),
+                ) from exc
+            return self._check_and_write(section_name, text)
+
+    def _check_and_write(self, section_name: str, text: str) -> str:
+        try:
+            current: Optional[str] = self.source.read(section_name)
+        except (FileNotFoundError, KeyError):
+            current = None
+        require_unchanged(
+            writer="apply",
+            target=str(self.deploy_target),
+            unit="section",
+            expected_sha256=self.target_region_sha256,
+            found_text=current,
+        )
         self.source.write(section_name, text)
+        return "applied"
 
 
 def build_backend(
@@ -90,14 +136,20 @@ def build_backend(
 
     # Fail fast on a non-existent section BEFORE any LM spend — except the one
     # legitimate case of claude seeding a brand-new CLAUDE.md region from an override
-    # (the region is created on --apply).
-    if not (target == "claude" and baseline_override_file is not None):
-        source.read(section_name)
+    # (the region is created on --apply). A duplicated region still raises.
+    live_text: Optional[str]
+    try:
+        live_text = source.read(section_name)
+    except (FileNotFoundError, KeyError):
+        if not (target == "claude" and baseline_override_file is not None):
+            raise
+        live_text = None
+    target_region_sha256 = text_sha256(live_text) if live_text is not None else None
 
     if baseline_override_file is not None:
         baseline_text = Path(baseline_override_file).read_text(encoding="utf-8")
     else:
-        baseline_text = source.read(section_name)
+        baseline_text = live_text
     if not baseline_text.strip():
         raise ValueError(
             f"baseline for section {section_name!r} is empty — add seed text to the "
@@ -130,4 +182,5 @@ def build_backend(
         runner=runner,
         baseline_text=baseline_text,
         deploy_target=deploy_target,
+        target_region_sha256=target_region_sha256,
     )

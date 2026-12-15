@@ -511,6 +511,7 @@ def test_rate_limited_agent_aborts_the_run(tmp_path, monkeypatch):
             runner=_LimitedRunner(),
             baseline_text="seed",
             deploy_target=tmp_path / "CLAUDE.md",
+            target_region_sha256=None,
         )
 
     class _FakeGEPA:
@@ -585,6 +586,7 @@ class TestRatioSuiteSelection:
                 runner=MagicMock(supports_skill_routing=True),
                 baseline_text="seed",
                 deploy_target=tmp_path / "CLAUDE.md",
+                target_region_sha256=None,
             )
 
         monkeypatch.setattr(eps, "build_backend", fake_build_backend)
@@ -687,6 +689,7 @@ def test_score_counts_accumulate(tmp_path):
         source=MagicMock(),
         installer=ClaudeAppendPromptInstaller(workdir=workdir, baseline_text="x"),
         runner=_Runner(), baseline_text="x", deploy_target=tmp_path / "CLAUDE.md",
+        target_region_sha256=None,
     )
     score = _make_score_task_id(
         backend, tasks_by_id={"t": Task(task_id="t", user_message="m")},
