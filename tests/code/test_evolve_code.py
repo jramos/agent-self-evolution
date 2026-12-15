@@ -10,9 +10,12 @@ import litellm
 from click.testing import CliRunner
 
 from evolution.code import worktree
-from evolution.code.evolve_code import main
+from evolution.code.evolve_code import _open_pr, main
 from evolution.core import lm_timing_callback
+from evolution.core.deploy_target import DeployTargetChanged, text_sha256
 from evolution.core.hermes_provider import ResolvedLM
+from evolution.core.pr_automation import PRResult
+from evolution.core.quality_gate import write_gate_decision
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     _log_litellm_cost,
@@ -220,3 +223,182 @@ class TestUnpricedProposer:
         gate = _gate(tmp_path)
         assert gate["decision"] == "reject"
         assert run.gate.call_args.kwargs["run_inputs"]["allow_unpriced_models"] is True
+
+
+def _deploy_gate(*_args, **_kwargs):
+    return SimpleNamespace(
+        deploy=True, reason="ok",
+        decision={"schema_version": "1", "decision": "deploy"},
+    )
+
+
+def _fixed_repair(*_args, **_kwargs):
+    return SimpleNamespace(fixed=True, final_source="x = 2\n", rounds=[], fixed_round=1)
+
+
+def _run_pr(tmp_path, create_pr_stub, *extra):
+    env = MagicMock(unsafe=True)
+    env.read_tool.return_value = "x = 1\n"
+    env.run_test.return_value = worktree.TestRun(
+        passed=False, output="1 failed", duration_seconds=0.1, exit_code=1
+    )
+    with patch("evolution.code.evolve_code.WorktreeEnv.create", return_value=env), \
+         patch("evolution.code.evolve_code.subprocess.run",
+               return_value=SimpleNamespace(returncode=0, stderr="")), \
+         patch("evolution.code.evolve_code.resolve_default_lm", return_value=_PRICED), \
+         patch("evolution.code.evolve_code.RepairEngine") as engine, \
+         patch("evolution.code.evolve_code.run_code_gate", side_effect=_deploy_gate), \
+         patch("evolution.code.evolve_code.build_repair_trace"), \
+         patch("evolution.code.evolve_code.write_repair_trace"), \
+         patch("evolution.code.evolve_code.create_pr", side_effect=create_pr_stub) as pr:
+        engine.return_value.repair.side_effect = _fixed_repair
+        res = CliRunner().invoke(main, [
+            "--repo", str(tmp_path), "--tool", "tools/t.py",
+            "--visible-test", "tests/test_t.py", "--holdout-test", "tests/test_h.py",
+            "--output-dir", str(tmp_path / "out"), *extra,
+        ], env={"COLUMNS": "200"})
+    return SimpleNamespace(res=res, env=env, pr=pr)
+
+
+def _refusing_create_pr(**kwargs):
+    try:
+        kwargs["render_artifact"](b"x = 9\n")
+    except DeployTargetChanged as exc:
+        return PRResult(status="skipped", reason=f"base_changed: {exc}",
+                        base_sha256="b" * 64, refusal=exc)
+    raise AssertionError("renderer accepted a changed base")
+
+
+class TestCreatePrBase:
+    def test_base_changed_exits_four_and_is_recorded(self, tmp_path):
+        run = _run_pr(tmp_path, _refusing_create_pr, "--create-pr")
+        assert run.res.exit_code == 4, run.res.output
+        gate = _gate(tmp_path)
+        assert gate["pr_created"]["status"] == "skipped"
+        assert gate["pr_created"]["reason"].startswith("base_changed")
+        assert gate["deploy_target"]["refused"] is True
+        assert gate["deploy_target"]["path"] == "tools/t.py"
+        (check,) = gate["deploy_target"]["checks"]
+        assert check["writer"] == "create_pr"
+        assert check["against"] == "origin/main:tools/t.py"
+        assert check["found_sha256"] == text_sha256("x = 9\n")
+        assert check["result"] == "refused"
+        assert check["reason"] == "target_changed"
+
+    def test_renderer_hashes_the_pre_repair_file(self, tmp_path):
+        seen = {}
+
+        def stub(**kwargs):
+            seen["rendered"] = kwargs["render_artifact"](b"x = 1\n")
+            try:
+                kwargs["render_artifact"](b"x = 9\n")
+            except DeployTargetChanged:
+                seen["refused"] = True
+            return PRResult(status="created", url="u", base_sha256="a" * 64)
+
+        run = _run_pr(tmp_path, stub, "--create-pr")
+        assert run.res.exit_code == 0, run.res.output
+        assert seen == {"rendered": b"x = 2\n", "refused": True}
+        gate = _gate(tmp_path)
+        check = gate["deploy_target"]["checks"][0]
+        assert check["writer"] == "create_pr"
+        assert check["against"] == "origin/main:tools/t.py"
+        assert check["result"] == "matched"
+
+    def test_gate_written_once_after_pr(self, tmp_path):
+        order = MagicMock()
+        real_write = write_gate_decision
+
+        def stub(**kwargs):
+            order("create_pr")
+            return PRResult(status="created", url="u", base_sha256="a" * 64)
+
+        def write(*args, **kwargs):
+            order("write_gate_decision")
+            return real_write(*args, **kwargs)
+
+        with patch("evolution.code.evolve_code.write_gate_decision", side_effect=write):
+            run = _run_pr(tmp_path, stub, "--create-pr")
+        assert run.res.exit_code == 0, run.res.output
+        assert [c.args[0] for c in order.call_args_list] == ["create_pr", "write_gate_decision"]
+
+    def test_pr_failing_before_the_check_records_no_check(self, tmp_path):
+        run = _run_pr(
+            tmp_path, lambda **_k: PRResult(status="failed", reason="fetch failed"),
+            "--create-pr")
+        assert run.res.exit_code == 0, run.res.output
+        assert _gate(tmp_path)["deploy_target"]["checks"] == []
+
+    def test_pr_exception_is_recorded_then_reraised(self, tmp_path):
+        def boom(**_kwargs):
+            raise RuntimeError("boom")
+
+        run = _run_pr(tmp_path, boom, "--create-pr")
+        assert isinstance(run.res.exception, RuntimeError)
+        assert run.res.exit_code not in (0, 4)
+        gate = _gate(tmp_path)
+        assert gate["pr_created"] == {
+            "status": "failed", "reason": "RuntimeError: boom",
+            "branch": None, "commit_sha": None, "url": None,
+        }
+        (check,) = gate["deploy_target"]["checks"]
+        assert check["writer"] == "create_pr"
+        assert check["result"] == "error"
+        assert check["reason"] == "RuntimeError: boom"
+        assert check["found_sha256"] is None
+
+    def test_pr_created_disabled_without_flag(self, tmp_path):
+        run = _run_pr(tmp_path, _refusing_create_pr)
+        assert run.res.exit_code == 0, run.res.output
+        gate = _gate(tmp_path)
+        assert gate["pr_created"]["status"] == "disabled"
+        assert "deploy_target" not in gate
+        run.pr.assert_not_called()
+
+    def test_unrelated_upstream_change_proceeds(self, tmp_path):
+        import os
+        import subprocess
+
+        genv = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+        def git(cwd, *args):
+            subprocess.run(["git", "-C", str(cwd), *args], check=True,
+                           capture_output=True, env=genv)
+
+        bare, work, other = tmp_path / "r.git", tmp_path / "work", tmp_path / "other"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)],
+                       check=True, capture_output=True, env=genv)
+        subprocess.run(["git", "clone", str(bare), str(work)],
+                       check=True, capture_output=True, env=genv)
+        (work / "tools").mkdir()
+        (work / "tools" / "t.py").write_text("x = 1\n")
+        git(work, "add", ".")
+        git(work, "commit", "-m", "seed")
+        git(work, "push", "origin", "HEAD:main")
+        subprocess.run(["git", "clone", str(bare), str(other)],
+                       check=True, capture_output=True, env=genv)
+        (other / "README.md").write_text("hi\n")
+        git(other, "add", ".")
+        git(other, "commit", "-m", "unrelated")
+        git(other, "push", "origin", "HEAD:main")
+        (work / "tools" / "t.py").write_text("x = 2\n")
+
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "gh":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="https://github.com/o/r/pull/1\n", stderr="")
+            kwargs["env"] = genv
+            return real_run(cmd, *args, **kwargs)
+
+        env = SimpleNamespace(worktree=work)
+        out = tmp_path / "out"
+        out.mkdir()
+        with patch("evolution.core.pr_automation.subprocess.run", side_effect=fake_run):
+            result = _open_pr(env, "tools/t.py", "x = 2\n", "x = 1\n",
+                              {"decision": "deploy"}, out, "main", "evolve/", False, None)
+        assert result.status == "created", result.reason
+        assert result.refusal is None
