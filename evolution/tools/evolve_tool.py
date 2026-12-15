@@ -741,6 +741,15 @@ def evolve(
                 )
                 sys.exit(1)
 
+            # GEPA.compile swaps an empty valset for the trainset, which would
+            # select candidates on the rows they were trained on.
+            if not dataset.val and split_group_counts(dataset) is not None:
+                console.print(
+                    "[red]✗ Validation split is empty: mined rows are split by conversation "
+                    "and none landed in val. Mine more sessions.[/red]"
+                )
+                sys.exit(1)
+
             # Guard: GEPA's reflective batch sampler asserts
             # len(trainset) >= reflection_minibatch_size mid-optimization
             # (gepa/strategies/batch_sampler.py). Catch the misconfiguration

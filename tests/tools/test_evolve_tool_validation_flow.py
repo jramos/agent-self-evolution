@@ -881,6 +881,61 @@ class TestEvalSourceSessiondb:
         assert expected.format(db=HermesSessionImporter.state_db()) in printed
         assert unexpected not in printed
 
+    @staticmethod
+    def _empty_val_dataset(grouped: bool) -> EvalDataset:
+        def rows(prefix: str, n: int) -> list[EvalExample]:
+            return [
+                EvalExample(
+                    task_input=f"{prefix} {i}",
+                    expected_behavior="search_files",
+                    source="hermes",
+                    split_group=f"hermes:session:{prefix}{i}" if grouped else None,
+                )
+                for i in range(n)
+            ]
+
+        return EvalDataset(train=rows("t", 5), val=[], holdout=rows("h", 12))
+
+    def test_empty_mined_val_exits_before_optimization(self, temp_manifest: Path, tmp_path: Path):
+        ds = self._empty_val_dataset(grouped=True)
+        with (
+            patch("evolution.tools.evolve_tool.build_tool_dataset_from_sessions", return_value=(ds, {})),
+            patch("evolution.tools.evolve_tool.console") as console,
+            patch(
+                "evolution.tools.evolve_tool.ConstraintValidator",
+                side_effect=AssertionError("past the dataset guards"),
+            ),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            evolve(
+                tool_name="search_files",
+                manifest_path=temp_manifest,
+                iterations=1,
+                eval_source="sessiondb",
+                output_dir=tmp_path / "run",
+            )
+        assert exc_info.value.code == 1
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
+        assert "Validation split is empty: mined rows are split by conversation and none landed in val." in printed
+
+    def test_ungrouped_empty_val_is_not_this_exit(self, temp_manifest: Path, tmp_path: Path):
+        ds = self._empty_val_dataset(grouped=False)
+        with (
+            patch("evolution.tools.evolve_tool.build_tool_dataset_from_sessions", return_value=(ds, {})),
+            patch(
+                "evolution.tools.evolve_tool.ConstraintValidator",
+                side_effect=AssertionError("past the dataset guards"),
+            ),
+            pytest.raises(AssertionError, match="past the dataset guards"),
+        ):
+            evolve(
+                tool_name="search_files",
+                manifest_path=temp_manifest,
+                iterations=1,
+                eval_source="sessiondb",
+                output_dir=tmp_path / "run",
+            )
+
     def test_sessiondb_dry_run_skips_judge_and_gepa(self, temp_manifest: Path, tmp_path: Path):
         """Dry-run on the sessiondb path runs only the (free) importer; the
         judge and GEPA must never be constructed. Tripwires both."""
