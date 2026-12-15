@@ -1387,10 +1387,10 @@ class TestToolGroupedDatasetConsoleWiring:
         code, out = self._run(tmp_path, rows)
         assert code == 1
         assert "Holdout has only" in out
-        assert "split by session" not in out
+        assert "split by conversation" not in out
 
     def test_holdout_exit_names_sessions_when_grouped(self, tmp_path):
         code, out = self._run(tmp_path, _grouped_tool_rows(2, 6))
         assert code == 1
         assert "Holdout has only" in out
-        assert "Mined rows are split by session, so a few long sessions can leave the holdout short." in out
+        assert "Mined rows are split by conversation, so the holdout's size varies with which conversations were mined." in out

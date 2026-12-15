@@ -1122,14 +1122,13 @@ def evolve(
                 )
                 sys.exit(1)
 
-            # One session larger than the val+holdout share can leave val empty,
-            # and --closed-loop-gate-primary skips the holdout exit above, so an
-            # empty valset would otherwise fail late inside the optimizer.
+            # A mined pool can have no conversation assigned to val. GEPA.compile
+            # swaps an empty valset for the trainset, which would select
+            # candidates on the rows they were trained on.
             if not dataset.val and split_group_counts(dataset) is not None:
                 console.print(
-                    "[red]✗ Validation split is empty: mined rows are split by session, "
-                    "and one session took the whole train share. Mine more sessions or "
-                    "raise val_ratio.[/red]"
+                    "[red]✗ Validation split is empty: mined rows are split by conversation "
+                    "and none landed in val. Mine more sessions.[/red]"
                 )
                 sys.exit(1)
 

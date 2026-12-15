@@ -9,6 +9,7 @@ C) Golden sets — hand-curated JSONL files
 import hashlib
 import json
 import logging
+import math
 import random
 import re
 from pathlib import Path
@@ -296,15 +297,15 @@ def prompt_dedup_key(text: str) -> str:
 
 
 GROUPED_HOLDOUT_HINT = (
-    " Mined rows are split by session, so a few long sessions can leave the holdout short."
+    " Mined rows are split by conversation, so the holdout's size varies with which"
+    " conversations were mined."
 )
 
 
 def split_group_counts(dataset: EvalDataset) -> Optional[dict[str, int]]:
     """Distinct groups per split, or ``None`` when no row carries a group.
 
-    An ungrouped row counts as its own group, matching how ``split_examples``
-    treats it.
+    An ungrouped row counts as its own group.
     """
     if not any(ex.split_group is not None for ex in dataset.all_examples):
         return None
@@ -393,6 +394,87 @@ def cross_split_warning(dataset: EvalDataset) -> Optional[str]:
     )
 
 
+_SPLIT_DOMAIN = "agent-self-evolution/split-group/v1"
+
+
+def _check_ratios(train_ratio: float, val_ratio: float, holdout_ratio: float) -> float:
+    """The ratio total, after checking each ratio is finite and non-negative and
+    the total is finite and positive."""
+    ratios = (train_ratio, val_ratio, holdout_ratio)
+    total = train_ratio + val_ratio + holdout_ratio
+    if (
+        not all(math.isfinite(r) and r >= 0 for r in ratios)
+        or not math.isfinite(total)
+        or total <= 0
+    ):
+        raise ValueError(
+            f"split ratios must be finite and non-negative with a positive finite total; "
+            f"got ({train_ratio}, {val_ratio}, {holdout_ratio})"
+        )
+    return total
+
+
+def _group_digest(key: str, seed: int) -> bytes:
+    return hashlib.sha256(f"{_SPLIT_DOMAIN}\0{seed}\0{key}".encode("utf-8")).digest()
+
+
+def _unit_interval(digest: bytes) -> float:
+    """Map a digest to [0, 1). Only the top 53 bits are kept, since a float
+    holds no more and a 64-bit value divided by 2**64 can round up to 1.0."""
+    return (int.from_bytes(digest[:8], "big") >> 11) / float(1 << 53)
+
+
+def split_for_group(
+    key: str,
+    *,
+    seed: int,
+    train_ratio: float,
+    val_ratio: float,
+    holdout_ratio: float,
+) -> str:
+    """The split (``"train"``, ``"val"`` or ``"holdout"``) for a ``split_group`` key.
+
+    A function of the key, the seed and the ratios alone, so a group's split
+    never depends on which other groups are in the pool. A split whose ratio
+    is zero gets no group. Raises ``ValueError`` on invalid ratios.
+    """
+    total = _check_ratios(train_ratio, val_ratio, holdout_ratio)
+    u = _unit_interval(_group_digest(key, seed))
+    if u < train_ratio / total:
+        return "train"
+    if u < (train_ratio + val_ratio) / total:
+        return "val"
+    return "holdout"
+
+
+def _row_split(
+    examples: list[EvalExample],
+    *,
+    seed: int,
+    train_ratio: float,
+    val_ratio: float,
+    holdout_ratio: float,
+) -> EvalDataset:
+    """Shuffle rows with ``seed`` and cut by row count. Train and val each get
+    at least one row, whatever their ratio."""
+    if not examples:
+        return EvalDataset()
+
+    shuffled = list(examples)
+    random.Random(seed).shuffle(shuffled)
+
+    n_total = len(shuffled)
+    ratio_sum = train_ratio + val_ratio + holdout_ratio
+    n_train = max(1, int(n_total * train_ratio / ratio_sum))
+    n_val = max(1, int(n_total * val_ratio / ratio_sum))
+
+    return EvalDataset(
+        train=shuffled[:n_train],
+        val=shuffled[n_train:n_train + n_val],
+        holdout=shuffled[n_train + n_val:],
+    )
+
+
 def split_examples(
     examples: list[EvalExample],
     *,
@@ -401,56 +483,46 @@ def split_examples(
     val_ratio: float,
     holdout_ratio: float,
 ) -> EvalDataset:
-    """Shuffle ``examples`` and split into train/val/holdout.
+    """Split ``examples`` into train/val/holdout.
 
-    Rows that share a non-None ``split_group`` (e.g. turns mined from one
-    conversation) always land in the same split, so a holdout never scores
-    rows whose siblings were trained on. Groups are taken in first-seen order,
-    shuffled with ``seed``, and assigned whole by how many rows were placed
-    before them against the row-count cut points. Ungrouped input is every
-    row its own group, which splits exactly as a plain row shuffle would.
+    A row with a non-None ``split_group`` (e.g. a turn mined from one
+    conversation) goes where ``split_for_group`` sends its key, so a group is
+    never split, a holdout never scores rows whose siblings were trained on,
+    and a group keeps its split however the rest of the pool changes. Its
+    split can come out empty, val included; a split whose ratio is zero gets
+    no grouped row.
 
-    Ratios are normalized internally — they don't need to sum to 1. Empty
-    input returns an empty dataset. All three ratios are required (no
-    defaults) so callers can't drift from EvolutionConfig defaults silently.
+    Ungrouped rows (synthetic data, and golden rows without a group) are
+    shuffled with ``seed`` and cut by row count; that cut gives train and val
+    at least one row even at a zero ratio. Each split lists its grouped rows in
+    input order, then its ungrouped rows.
+
+    Ratios are normalized internally — they don't need to sum to 1 — and must
+    be finite and non-negative with a positive total, or ``ValueError`` is
+    raised. Empty input returns an empty dataset unchecked. All three ratios
+    are required (no defaults) so callers can't drift from EvolutionConfig
+    defaults silently.
     """
     if not examples:
         return EvalDataset()
+    _check_ratios(train_ratio, val_ratio, holdout_ratio)
 
-    groups: list[list[EvalExample]] = []
-    index: dict[str, int] = {}
+    parts: dict[str, list[EvalExample]] = {"train": [], "val": [], "holdout": []}
+    loose = [ex for ex in examples if ex.split_group is None]
     for ex in examples:
-        if ex.split_group is None:
-            groups.append([ex])
-        elif ex.split_group in index:
-            groups[index[ex.split_group]].append(ex)
-        else:
-            index[ex.split_group] = len(groups)
-            groups.append([ex])
-    random.Random(seed).shuffle(groups)
-
-    n_total = len(examples)
-    ratio_sum = train_ratio + val_ratio + holdout_ratio
-    n_train = max(1, int(n_total * train_ratio / ratio_sum))
-    n_val = max(1, int(n_total * val_ratio / ratio_sum))
-
-    parts: tuple[list[list[EvalExample]], ...] = ([], [], [])
-    placed = 0
-    for group in groups:
-        slot = 0 if placed < n_train else 1 if placed < n_train + n_val else 2
-        parts[slot].append(group)
-        placed += len(group)
-    train_g, val_g, holdout_g = parts
-    # A large group can overshoot the train cut and leave val empty. For
-    # ungrouped input val is only empty when train took every row, which leaves
-    # holdout empty too — so this can never change an ungrouped split.
-    if not val_g and holdout_g:
-        val_g.append(holdout_g.pop(0))
-
+        if ex.split_group is not None:
+            parts[split_for_group(
+                ex.split_group, seed=seed, train_ratio=train_ratio,
+                val_ratio=val_ratio, holdout_ratio=holdout_ratio,
+            )].append(ex)
+    rest = _row_split(
+        loose, seed=seed, train_ratio=train_ratio,
+        val_ratio=val_ratio, holdout_ratio=holdout_ratio,
+    ) if loose else EvalDataset()
     return EvalDataset(
-        train=[ex for g in train_g for ex in g],
-        val=[ex for g in val_g for ex in g],
-        holdout=[ex for g in holdout_g for ex in g],
+        train=parts["train"] + rest.train,
+        val=parts["val"] + rest.val,
+        holdout=parts["holdout"] + rest.holdout,
     )
 
 

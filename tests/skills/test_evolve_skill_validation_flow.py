@@ -1353,7 +1353,7 @@ class TestGroupedDatasetConsoleWiring:
         code, out = self._run(skill_dir, ds, monkeypatch)
         assert code == 1
         assert "Holdout has only 4 examples" in out
-        assert "split by session" not in out
+        assert "split by conversation" not in out
 
     def test_empty_val_from_grouping_exits_before_optimization(self, skill_dir, monkeypatch):
         ds = EvalDataset(
@@ -1363,7 +1363,7 @@ class TestGroupedDatasetConsoleWiring:
         )
         code, out = self._run(skill_dir, ds, monkeypatch)
         assert code == 1
-        assert "Validation split is empty" in out
+        assert "Validation split is empty: mined rows are split by conversation and none landed in val." in out
         assert "exceeds trainset size" not in out
 
     def test_holdout_exit_names_sessions_when_grouped(self, skill_dir, monkeypatch):
@@ -1375,7 +1375,7 @@ class TestGroupedDatasetConsoleWiring:
         code, out = self._run(skill_dir, ds, monkeypatch)
         assert code == 1
         assert "Holdout has only 4 examples" in out
-        assert "Mined rows are split by session, so a few long sessions can leave the holdout short." in out
+        assert "Mined rows are split by conversation, so the holdout's size varies with which conversations were mined." in out
 
 
 class TestScoreTieDeploys:
