@@ -222,10 +222,16 @@ class EvalExample:
 
 @dataclass
 class EvalDataset:
-    """Train/val/holdout split of evaluation examples."""
+    """Train/val/holdout split of evaluation examples.
+
+    ``rebuild_drift`` is set only by ``split_snapshot.save_mined_split``: how a
+    mined build moved the prompts recorded for its directory. It is not written
+    to JSONL and takes no part in equality.
+    """
     train: list[EvalExample] = field(default_factory=list)
     val: list[EvalExample] = field(default_factory=list)
     holdout: list[EvalExample] = field(default_factory=list)
+    rebuild_drift: Optional[dict[str, Any]] = field(default=None, compare=False, repr=False)
 
     @property
     def all_examples(self) -> list[EvalExample]:
