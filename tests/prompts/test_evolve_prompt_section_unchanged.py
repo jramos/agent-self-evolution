@@ -218,6 +218,7 @@ class TestUnchangedPromptSectionWithoutFloor:
         assert gate["decision"] == "reject"
         assert gate["reason"] == "unchanged_candidate"
         assert gate["decision_signal"] == "closed_loop"
+        assert "lm_integrity" in gate
         assert gate["val_aggregate_scores"] == [1.0]
         assert _FakeValidator.calls == []
         assert builder.read_bytes() == before

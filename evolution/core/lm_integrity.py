@@ -23,6 +23,7 @@ import contextlib
 import contextvars
 import re
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Iterator, Literal
 
@@ -275,3 +276,19 @@ def lm_role(role: str) -> Iterator[LMCallScope]:
 def active_scope() -> LMCallScope | None:
     """The innermost ``lm_role`` scope of this context, if any."""
     return _ACTIVE_SCOPE.get()
+
+
+_INTEGRITY_KEYS = ("n_truncated", "n_unknown_completion", "n_served_model_mismatch", "by_role")
+
+
+def validate_integrity_block(value: Any) -> None:
+    """Raise ``ValueError`` unless ``value`` is a well-formed ``lm_integrity`` block."""
+    if (
+        not isinstance(value, Mapping)
+        or any(key not in value for key in _INTEGRITY_KEYS)
+        or not isinstance(value["by_role"], Mapping)
+    ):
+        raise ValueError(
+            "lm_integrity must be a mapping with n_truncated, n_unknown_completion, "
+            "n_served_model_mismatch and by_role"
+        )

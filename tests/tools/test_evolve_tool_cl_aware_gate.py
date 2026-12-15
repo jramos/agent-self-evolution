@@ -891,7 +891,7 @@ class TestSchemaV5Regression:
         "absolute_char_ceiling", "effective_absolute_char_ceiling",
         "growth_free_threshold", "fitness_profile", "proposer_mode",
         "growth_quality_slope", "baseline_per_example",
-        "evolved_per_example", "neighbor_routing",
+        "evolved_per_example", "neighbor_routing", "lm_integrity",
     })
 
     def test_synthetic_path_writes_all_v4_fields(

@@ -62,6 +62,7 @@ class TestWriteGateDecision:
 
         assert path.name == "gate_decision.json"
         loaded = json.loads(path.read_text())
+        assert loaded.pop("lm_integrity")["n_truncated"] == 0
         assert loaded == payload
 
     def test_creates_parent_directories(self, tmp_path: Path):
@@ -232,7 +233,7 @@ class TestGrowthGateDecisionSchema:
             "growth_pct", "required_improvement",
             "baseline_chars", "evolved_chars",
             "growth_free_threshold", "growth_quality_slope",
-            "bootstrap", "knee_point", "dataset", "holdout_looks",
+            "bootstrap", "knee_point", "dataset", "holdout_looks", "lm_integrity",
         ):
             assert required in loaded, f"missing {required}"
         assert loaded["schema_version"] == "5"
@@ -354,6 +355,10 @@ class TestGrowthGateDecisionSchema:
             "total_usd": 0.25, "by_model": {}, "n_cost_uncaptured": 0,
             "n_agent_runs": 0, "n_lm_cost_uncaptured": 0,
         }
+        ledger.integrity_summary.return_value = {
+            "n_truncated": 0, "n_unknown_completion": 0,
+            "n_served_model_mismatch": 0, "by_role": {},
+        }
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_cost_ceiling_abort(
                 CostCeilingExceeded(10.0, 5.0), output_dir=tmp_path, run_inputs={},
@@ -368,7 +373,7 @@ class TestGrowthGateDecisionSchema:
         assert {
             "schema_version", "decision", "reason", "cost_ceiling_usd",
             "cost_at_abort_usd", "cost_summary", "run_inputs",
-            "candidate_preserved", "candidate_sha256",
+            "candidate_preserved", "candidate_sha256", "lm_integrity",
         } <= set(loaded)
         assert loaded["candidate_preserved"] is True
         assert isinstance(loaded["candidate_sha256"], str) and len(loaded["candidate_sha256"]) == 64

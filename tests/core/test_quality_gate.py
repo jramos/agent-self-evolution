@@ -36,6 +36,14 @@ from evolution.core.quality_gate import (
 )
 
 
+_EMPTY_INTEGRITY = {
+    "n_truncated": 0,
+    "n_unknown_completion": 0,
+    "n_served_model_mismatch": 0,
+    "by_role": {},
+}
+
+
 def _gate(passed: bool) -> ConstraintResult:
     return ConstraintResult(passed=passed, constraint_name="cl_primary_gate", message="")
 
@@ -172,17 +180,19 @@ class TestWriteCostCeilingAbort:
             "total_usd": 0.25, "by_model": {}, "n_cost_uncaptured": 0,
             "n_agent_runs": 0, "n_lm_cost_uncaptured": 0,
         }
+        ledger.integrity_summary.return_value = _EMPTY_INTEGRITY
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_cost_ceiling_abort(
                 exc, output_dir=tmp_path, run_inputs={"seed": 42}, schema_version="5",
             )
+        ledger.integrity_summary.assert_called_once_with()
         return json.loads(path.read_text())
 
     def test_ceiling_payload_unchanged(self, tmp_path: Path, capsys):
         loaded = self._write(tmp_path, CostCeilingExceeded(5.5, 5.0))
         assert list(loaded) == [
             "schema_version", "decision", "reason", "cost_ceiling_usd",
-            "cost_at_abort_usd", "cost_summary", "run_inputs",
+            "cost_at_abort_usd", "cost_summary", "run_inputs", "lm_integrity",
         ]
         assert loaded["reason"] == "cost_ceiling_exceeded"
         assert loaded["cost_ceiling_usd"] == 5.0
@@ -195,7 +205,7 @@ class TestWriteCostCeilingAbort:
         loaded = self._write(tmp_path, exc)
         assert list(loaded) == [
             "schema_version", "decision", "reason", "cost_ceiling_usd",
-            "cost_at_abort_usd", "unpriced_model", "cost_summary", "run_inputs",
+            "cost_at_abort_usd", "unpriced_model", "cost_summary", "run_inputs", "lm_integrity",
         ]
         assert loaded["decision"] == "aborted"
         assert loaded["reason"] == "unpriced_model"
@@ -213,14 +223,17 @@ class TestWriteHoldoutIncompleteAbort:
     def _write(tmp_path: Path, exc: HoldoutIncomplete) -> Path:
         ledger = MagicMock()
         ledger.summary.return_value = {"total_usd": 0.25}
+        ledger.integrity_summary.return_value = _EMPTY_INTEGRITY
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
-            return write_holdout_incomplete_abort(
+            path = write_holdout_incomplete_abort(
                 exc,
                 arm="evolved",
                 output_dir=tmp_path,
                 run_inputs={"seed": 42},
                 extra_fields={"knee_point": {"applied": False}},
             )
+        ledger.integrity_summary.assert_called_once_with()
+        return path
 
     def test_payload(self, tmp_path: Path, capsys):
         exc = HoldoutIncomplete(
@@ -246,6 +259,7 @@ class TestWriteHoldoutIncompleteAbort:
             "run_inputs": {"seed": 42},
             "cost_summary": {"total_usd": 0.25},
             "knee_point": {"applied": False},
+            "lm_integrity": _EMPTY_INTEGRITY,
         }
         loaded = json.loads(path.read_text())
         assert path == tmp_path / "gate_decision.json"
@@ -289,11 +303,13 @@ class TestWriteClBaselineIncompleteAbort:
 
         ledger = MagicMock()
         ledger.summary.return_value = {"total_usd": 0.25}
+        ledger.integrity_summary.return_value = _EMPTY_INTEGRITY
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_cl_baseline_incomplete_abort(
                 sat, output_dir=tmp_path, run_inputs={"seed": 42},
                 extra_fields={"dataset": {"size_holdout": 10}},
             )
+        ledger.integrity_summary.assert_called_once_with()
 
         expected = {
             "schema_version": "5",
@@ -307,6 +323,7 @@ class TestWriteClBaselineIncompleteAbort:
             "run_inputs": {"seed": 42},
             "cost_summary": {"total_usd": 0.25},
             "dataset": {"size_holdout": 10},
+            "lm_integrity": _EMPTY_INTEGRITY,
         }
         loaded = json.loads(path.read_text())
         assert path == tmp_path / "gate_decision.json"
@@ -316,6 +333,34 @@ class TestWriteClBaselineIncompleteAbort:
             "Aborting without a verdict: 1 baseline closed-loop task(s) abstained "
             "in the pre-flight (t3)"
         ) in " ".join(capsys.readouterr().out.split())
+
+
+class TestWriteGateDecisionIntegrity:
+    def test_adds_block_last_from_ledger(self, tmp_path: Path):
+        from evolution.core.lm_timing_callback import COST_LEDGER
+
+        COST_LEDGER.reset()
+        loaded = json.loads(write_gate_decision(tmp_path, {"decision": "reject"}).read_text())
+        assert list(loaded)[-1] == "lm_integrity"
+        assert loaded["lm_integrity"] == _EMPTY_INTEGRITY
+
+    def test_does_not_mutate_caller(self, tmp_path: Path):
+        d = {"decision": "reject"}
+        write_gate_decision(tmp_path, d)
+        assert d == {"decision": "reject"}
+
+    def test_supplied_block_skips_ledger(self, tmp_path: Path):
+        ledger = MagicMock()
+        supplied = {**_EMPTY_INTEGRITY, "n_truncated": 2}
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            path = write_gate_decision(tmp_path, {"decision": "reject", "lm_integrity": supplied})
+        ledger.integrity_summary.assert_not_called()
+        assert json.loads(path.read_text())["lm_integrity"] == supplied
+
+    @pytest.mark.parametrize("bad", [None, [], {"n_truncated": 0}])
+    def test_invalid_block_rejected(self, tmp_path: Path, bad):
+        with pytest.raises(ValueError, match="lm_integrity must be a mapping"):
+            write_gate_decision(tmp_path, {"decision": "reject", "lm_integrity": bad})
 
 
 class TestBackCompatAliases:
