@@ -23,6 +23,8 @@ from typing import Optional
 
 import dspy
 
+from evolution.core.lm_integrity import lm_role
+
 
 class SentinelParseError(ValueError):
     """The candidate sentinels are missing, duplicated, or malformed."""
@@ -106,7 +108,10 @@ class PromptModule(dspy.Module):
         # to come from here). The predictor's output is a placeholder — the
         # real score comes from the metric's behavioral branch, which reads
         # the candidate text + task id attached below.
-        result = self.passthrough(task=task)
+        # No raise_if_incomplete: the output is a placeholder and scoring is
+        # behavioural, so a cut reply that still parses is only recorded.
+        with lm_role("task"):
+            result = self.passthrough(task=task)
         return dspy.Prediction(
             response=getattr(result, "response", ""),
             _closed_loop_task_id=closed_loop_task_id,

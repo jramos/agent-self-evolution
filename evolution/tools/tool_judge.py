@@ -24,6 +24,7 @@ from evolution.core.fitness import (
     _score_behavioral_example,
 )
 from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
+from evolution.core.lm_integrity import lm_role
 from evolution.tools.tool_source import ToolManifest
 
 logger = logging.getLogger(__name__)
@@ -99,13 +100,14 @@ class ToolJudge:
             ),
         )
 
-        with dspy.context(lm=lm):
+        with dspy.context(lm=lm), lm_role("judge") as scope:
             result = self.judge(
                 task=task,
                 expected_tool=expected_tool,
                 chosen_tool=chosen_tool,
                 agent_reasoning=agent_reasoning,
             )
+        scope.raise_if_incomplete()
 
         return FitnessScore(
             correctness=_clamp_to_unit(result.correctness),

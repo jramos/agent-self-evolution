@@ -12,6 +12,7 @@ from typing import Optional
 
 import dspy
 
+from evolution.core.lm_integrity import lm_role
 from evolution.tools.tool_source import (
     SentinelParseError,
     ToolManifest,
@@ -151,7 +152,9 @@ class ToolModule(dspy.Module):
                 _closed_loop_task_id=closed_loop_task_id,
                 _candidate_text=self.description_text,
             )
-        result = self.selector(task=task)
+        with lm_role("task") as scope:
+            result = self.selector(task=task)
+        scope.raise_if_incomplete()
         return dspy.Prediction(
             chosen_tool=result.chosen_tool,
             reasoning=result.reasoning,
