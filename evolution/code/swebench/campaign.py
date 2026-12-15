@@ -24,7 +24,7 @@ from evolution.code.repair import RepairEngine, build_dspy_proposer
 from evolution.code.swebench.env import SWEbenchEnv
 from evolution.code.swebench.loader import load_single_file_lite
 from evolution.code.swebench.validity import Drop, Organism, validate_instance
-from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
 
 console = Console()
 log = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ def build_swebench_runner(*, seeds: int, max_rounds: int, proposer_model: Option
     rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
     enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
                                   ceiling_usd=max_cost_usd, allow_unpriced=allow_unpriced_models)
-    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS)
+    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
     engine = RepairEngine(build_dspy_proposer(lm), max_rounds=max_rounds)
 
     def runner(c: _Cand):

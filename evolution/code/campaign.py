@@ -41,7 +41,7 @@ from evolution.code.worktree import (
     prune_orphan_worktrees,
 )
 from evolution.core.hermes_home import HermesHomeError
-from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
+from evolution.core.hermes_provider import HermesProviderError, reasoning_safe_lm_kwargs, resolve_default_lm
 
 console = Console()
 
@@ -195,7 +195,7 @@ def run_campaign(
         )
 
         rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
-        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS)
+        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
         dspy.configure(callbacks=[LMTimingCallback()])
         # Record per-call usage/cost into COST_LEDGER and surface auth aborts —
         # without these the dspy timing callback fires but no cost accrues, so the

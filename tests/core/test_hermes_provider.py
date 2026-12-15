@@ -1290,3 +1290,9 @@ class TestReasoningSafeLmKwargs:
         instantiate_lm(ResolvedLM("openai/gpt-5-codex", {}, "t", lm_factory=lambda: fake),
                        temperature=0.0, max_tokens=2000)
         fake.copy.assert_called_once_with(max_tokens=16000)
+
+    def test_proposer_kwargs_construct_for_a_gpt5_optimizer(self):
+        model = "openai/gpt-5-mini"
+        dspy.LM(model, **reasoning_safe_lm_kwargs(model, temperature=0.7, max_tokens=32000))
+        with pytest.raises(ValueError):
+            dspy.LM(model, temperature=0.7, max_tokens=32000)

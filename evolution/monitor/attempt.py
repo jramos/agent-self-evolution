@@ -27,7 +27,7 @@ def _build_runner(*, proposer_model, base_python, seeds, max_rounds, max_cost_us
 
     from evolution.code.campaign import PROPOSER_MAX_TOKENS
     from evolution.code.repair import RepairEngine, build_dspy_proposer
-    from evolution.core.hermes_provider import resolve_default_lm
+    from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
     from evolution.core.lm_timing_callback import (
         COST_LEDGER,
         LMTimingCallback,
@@ -37,7 +37,7 @@ def _build_runner(*, proposer_model, base_python, seeds, max_rounds, max_cost_us
     )
 
     rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
-    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS)
+    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
     dspy.configure(callbacks=[LMTimingCallback()])
     register_litellm_cost_callback()
     register_litellm_failure_callback()
