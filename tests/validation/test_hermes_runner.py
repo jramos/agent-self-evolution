@@ -1879,3 +1879,108 @@ class TestCapabilityMatrix:
     def test_no_sessions_with_lineage_column(self, tmp_path):
         r = _parse(tmp_path, [], [])
         assert r.error is not None and "no sessions" in r.error
+
+
+class TestCompactionCopies:
+    """Compaction re-inserts preserved tool calls; each is counted once."""
+
+    @staticmethod
+    def _run(tmp_path, sessions, messages, compacted=()):
+        db = tmp_path / "state.db"
+        _make_hermes_db(db, sessions, messages)
+        conn = sqlite3.connect(db)
+        for row_id in compacted:
+            conn.execute("UPDATE messages SET compacted = 1 WHERE id = ?", (row_id,))
+        conn.commit()
+        conn.close()
+        return parse_session_from_db(db, duration_seconds=1.0)
+
+    def test_in_place_compaction_counts_once(self, tmp_path):
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c2", "n2")]),
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c2", "n2")]),
+            ("root", "assistant", None, [_call("c3", "n3")]),
+        ], compacted=(1, 2))
+        assert r.tool_calls_seq == ["n1", "n2", "n3"]
+
+    def test_fresh_call_after_compaction_kept(self, tmp_path):
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "patch")]),
+            ("root", "assistant", None, [_call("c1", "patch")]),
+            ("root", "assistant", None, [_call("c2", "patch")]),
+        ], compacted=(1,))
+        assert r.tool_calls_seq == ["patch", "patch"]
+
+    def test_rotation_reflush_counts_once(self, tmp_path):
+        cont = _child(id="cont", source="cli", model_config="{}")
+        r = self._run(tmp_path, [_root(end_reason="compression", ended_at=1.5), cont], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c2", "n2")]),
+            ("cont", "assistant", None, [_call("c2", "n2")]),
+            ("cont", "assistant", None, [_call("c3", "n3")]),
+        ])
+        assert r.tool_calls_seq == ["n1", "n2", "n3"]
+
+    def test_three_session_chain_reflush_counts_once(self, tmp_path):
+        c1 = _child(id="c1", source="cli", model_config="{}", started_at=2.0,
+                    end_reason="compression", ended_at=2.5)
+        c2 = _child(id="c2", source="cli", model_config="{}", parent_session_id="c1",
+                    started_at=3.0)
+        r = self._run(tmp_path, [_root(end_reason="compression", ended_at=1.5), c1, c2], [
+            ("root", "assistant", None, [_call("r1", "n1")]),
+            ("c1", "assistant", None, [_call("k1", "n2")]),
+            ("c2", "assistant", None, [_call("r1", "n1")]),
+            ("c2", "assistant", None, [_call("k2", "n3")]),
+        ])
+        assert r.tool_calls_seq == ["n1", "n2", "n3"]
+
+    @pytest.mark.parametrize("bad_id", [["x"], {"k": 1}], ids=["list", "dict"])
+    def test_unhashable_id_is_kept(self, tmp_path, bad_id):
+        call = {**_call("ignored", "n1"), "id": bad_id}
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n0")]),
+            ("root", "assistant", None, [call]),
+        ], compacted=(1,))
+        assert r.error is None
+        assert r.tool_calls_seq == ["n0", "n1"]
+
+    @pytest.mark.parametrize("flag", [2, -1])
+    def test_compacted_counts_only_when_one(self, tmp_path, flag):
+        db = tmp_path / "state.db"
+        _make_hermes_db(db, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c1", "n1")]),
+        ])
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE messages SET compacted = ? WHERE id = 1", (flag,))
+        conn.commit()
+        conn.close()
+        r = parse_session_from_db(db, duration_seconds=1.0)
+        assert r.tool_calls_seq == ["n1", "n1"]
+
+    def test_id_less_calls_kept(self, tmp_path):
+        bare = {"name": "terminal", "arguments": "{}"}
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [bare]),
+            ("root", "assistant", None, [bare]),
+        ], compacted=(1,))
+        assert r.tool_calls_seq == ["terminal", "terminal"]
+
+    def test_same_id_twice_in_live_rows_kept(self, tmp_path):
+        r = self._run(tmp_path, [_root()], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("root", "assistant", None, [_call("c1", "n1")]),
+        ])
+        assert r.tool_calls_seq == ["n1", "n1"]
+
+    def test_without_compaction_column_rotation_still_dedupes(self, tmp_path):
+        cont = _child(id="cont", source="cli", model_config="{}")
+        db = tmp_path / "state.db"
+        _make_hermes_db(db, [_root(end_reason="compression", ended_at=1.5), cont], [
+            ("root", "assistant", None, [_call("c1", "n1")]),
+            ("cont", "assistant", None, [_call("c1", "n1")]),
+        ], omit=("compacted",))
+        r = parse_session_from_db(db, duration_seconds=1.0)
+        assert r.tool_calls_seq == ["n1"]

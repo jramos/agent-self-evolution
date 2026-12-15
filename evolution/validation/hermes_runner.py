@@ -521,6 +521,9 @@ def parse_session_from_db(
         agent_cost_usd, agent_cost_source, partial, agent_tokens = None, "uncaptured", False, {}
 
     top_ids = set(top_level)
+    chain_rank = {sid: n for n, sid in enumerate(top_level)}
+    seen_archived: set[str] = set()
+    earlier_sessions: list[tuple[int, list[str]]] = []
     messages: list[dict] = []
     nested_tool_calls: list[dict] = []
     for row in rows:
@@ -545,6 +548,24 @@ def parse_session_from_db(
             "tool_calls": parsed_calls,
         }
         if row["session_id"] in top_ids:
+            rank = chain_rank[row["session_id"]]
+            for earlier_rank, earlier_ids in earlier_sessions:
+                if earlier_rank < rank:
+                    seen_archived.update(earlier_ids)
+            if isinstance(parsed_calls, list):
+                row_ids = [
+                    c["id"] for c in parsed_calls
+                    if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"]
+                ]
+                message["tool_calls"] = [
+                    c for c in parsed_calls
+                    if not (isinstance(c, dict) and isinstance(c.get("id"), str)
+                            and c["id"] in seen_archived)
+                ]
+                if row["compacted"] == 1:
+                    seen_archived.update(row_ids)
+                else:
+                    earlier_sessions.append((rank, row_ids))
             messages.append(message)
         else:
             nested_tool_calls.extend(
