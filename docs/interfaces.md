@@ -33,6 +33,7 @@ The primary user-facing interface.
 |---|---|---|
 | `--eval-source {synthetic,golden,sessiondb}` | `synthetic` | Where eval examples come from. |
 | `--dataset-path <dir>` | — | Required for `golden`; optional override for `sessiondb` output dir. A single-file golden dataset accepts `input` / `expected` / `group` aliases and reports errors as `file:line` (format in [data_models.md](data_models.md)); pre-split `train/val/holdout.jsonl` files are loaded as is. |
+| `--accept-split-drift` | off | `sessiondb` only. A mined rebuild exits 1, saving nothing, when it would move a prompt recorded in `mined_split.json` across the holdout boundary (for example after changing `--seed`), when that record is unreadable or for another version/miner/assignment, or when it first adopts an existing unrecorded mined dataset. This flag accepts the new assignment and records it (`dataset.rebuild_drift` in `gate_decision.json`). |
 | `--skill-source-dir <path>` | — | Repeatable. Adds a `LocalDirSkillSource` ahead of auto-discovered sources. |
 | `--eval-dataset-size <int>` | `EvolutionConfig.eval_dataset_size` (150) | Total examples generated; train/val/holdout splits derived via the configured ratios. The synthetic generator treats this as a soft target — actual count may be lower for small skills. |
 | `--holdout-ratio <float>` | `EvolutionConfig.holdout_ratio` (0.50) | Fraction of the dataset reserved for the holdout split (after train/val are taken). Higher → tighter bootstrap CI, smaller train+val. Under `--compile-floor` or `--closed-loop-gate-primary` it also sizes the closed-loop suite's gate holdout (a suite that pins `split` keeps its own sides). |
@@ -121,6 +122,7 @@ Evolves one tool's top-level `description` field inside an MCP-shape manifest. T
 | `--pr-allow-dirty` | off | Override `--create-pr`'s dirty-tree refusal. |
 | `--seed <int>` | `42` | RNG seed for dataset splitting. |
 | `--eval-source {synthetic,sessiondb}` | `synthetic` | Where the eval dataset comes from. `synthetic` runs the three-bucket generator (50%/30%/20% target-correct / confusable-neighbor / regression-detection). `sessiondb` mines Hermes sessions for `(task, invoked_tool)` pairs and re-judges them against the current manifest; misselections at judge confidence ≥0.85 become flipped-label training examples. Claude Code and Copilot logs aren't mined (no tool-call data). |
+| `--accept-split-drift` | off | `sessiondb` only. A mined rebuild exits 1, saving nothing, when it would move a prompt recorded in `mined_split.json` across the holdout boundary (for example after changing `--seed`), when that record is unreadable or for another version/miner/assignment, or when it first adopts an existing unrecorded mined dataset. This flag accepts the new assignment and records it (`dataset.rebuild_drift` in `gate_decision.json`). |
 | `--dry-run` | off | Build the eval dataset and stop. Useful for confirming sessiondb discovery before spending judge + GEPA budget. Returns `{"decision": "dry-run", "dataset_size": N}`. |
 | `--max-total-cost-usd FLOAT` | off | Same as the skill-path flag: abort cleanly when cumulative LM cost (dataset gen + judge + GEPA + holdout eval) exceeds this dollar amount. Best-effort bound: overshoot is at most one in-flight call per worker thread plus one agent run per runner. `--max-cost-usd` is accepted as an alias. Writes a `decision="aborted"` `gate_decision.json` with `cost_at_abort_usd`, `cost_ceiling_usd`, `cost_summary`, plus the tool-path `artifact_type` and `target_tool` fields for grouping by surface. |
 | `--allow-unpriced-models` | off | Same as the skill-path flag: run remote models litellm cannot price under a ceiling, unmetered (not checked under `--dry-run`). |
@@ -222,6 +224,7 @@ Standalone session-history importer. Useful for previewing what `--eval-source s
 | `--model <name>` | `openrouter/google/gemini-2.5-flash` | LiteLLM model for relevance scoring. |
 | `--max-examples <int>` | `50` | Cap on generated eval examples. |
 | `--dry-run` | off | Show source counts without LLM scoring. |
+| `--accept-split-drift` | off | A mined rebuild exits 1, saving nothing, when it would move a prompt recorded in `mined_split.json` across the holdout boundary, when that record is unreadable or for another version/miner/assignment, or when it first adopts an existing unrecorded mined dataset. This flag accepts the new assignment and records it. |
 
 **Note:** the standalone CLI uses `_load_skill_text(skill_name)` which expects skills under the Hermes home's `skills/`. The `evolve_skill.py` `--eval-source sessiondb` path uses the same `build_dataset_from_external` orchestration but resolves the skill via `SkillSource` instead.
 
