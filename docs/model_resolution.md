@@ -212,6 +212,12 @@ uv run python -m evolution.skills.evolve_skill \
 
 When the `--<role>-model` flag is set, the resolver does not infer `api_base` or `api_key` — pass the env var (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, etc.) yourself. This matches the previous behavior of the framework.
 
+## Reasoning models
+
+OpenAI o-series models and `gpt-N` models with N >= 5 (dotted or suffixed, judged on the last path segment, so `openrouter/openai/gpt-5.4-mini` counts) accept only the provider-default temperature and spend completion tokens on hidden reasoning. For these, `reasoning_safe_lm_kwargs` drops `temperature` and, when a `max_tokens` is passed, raises it to at least 16000; `gpt-5-chat*` and Azure's `gpt-35*` (gpt-3.5) are exempt, and every other model's arguments pass through unchanged. Dropping a temperature is logged at INFO, once per model. Every `dspy.LM` construction site goes through it, and `instantiate_lm` applies it on both the stock and the factory branch, so Codex's pinned temperature survives a role copy. A rejected parameter is not retried at run time.
+
+The session-mining relevance LMs build through `instantiate_lm`, so the Codex and Nous Portal factories apply there. The judge, dataset and proposer roles still build a stock `dspy.LM`, so those two providers are not honoured for them.
+
 ## Cost considerations
 
 If your Hermes is configured for a single frontier model (e.g. Claude Opus), defaulting all four roles to it can be expensive. A typical evolution run hits the eval + judge LMs ~100x and the optimizer + reflection LMs ~10x. If your eval-LM-per-call cost is $0.10, eval alone is ~$10 per run; on Opus it would be ~$50.
