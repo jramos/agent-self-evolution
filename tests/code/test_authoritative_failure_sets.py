@@ -11,7 +11,9 @@ where hangs and OOMs cluster.
 
 import pytest
 
+from evolution.code.outcomes import RunOutcomes
 from evolution.code.worktree import TestRun, WorktreeEnv, WorktreeError
+from tests.code.conftest import make_outcomes
 
 _WRONG_REPAIR = "def add(a, b):\n    return a + b + 999\n"
 
@@ -33,12 +35,16 @@ class _StubEnv(WorktreeEnv):
     "label,run",
     [
         ("timeout", TestRun(passed=False, output="pytest timed out after 600s",
-                            duration_seconds=600.0, exit_code=None)),
+                            duration_seconds=600.0, exit_code=None,
+                            outcomes=RunOutcomes(recorded=False, process_exit=None))),
         ("usage_exit_4", TestRun(passed=False, output="ERROR: not found: tests/t.py::test_x",
-                                duration_seconds=0.2, exit_code=4)),
-        ("sigkill", TestRun(passed=False, output="", duration_seconds=1.0, exit_code=-9)),
+                                duration_seconds=0.2, exit_code=4,
+                                outcomes=RunOutcomes(recorded=False, process_exit=4))),
+        ("sigkill", TestRun(passed=False, output="", duration_seconds=1.0, exit_code=-9,
+                            outcomes=RunOutcomes(recorded=False, process_exit=-9))),
         ("internal_error", TestRun(passed=False, output="INTERNALERROR> boom",
-                                   duration_seconds=0.3, exit_code=3)),
+                                   duration_seconds=0.3, exit_code=3,
+                                   outcomes=RunOutcomes(recorded=False, process_exit=3))),
     ],
 )
 def test_non_authoritative_runs_refuse_to_answer(tmp_path, label, run):
@@ -50,23 +56,24 @@ def test_non_authoritative_runs_refuse_to_answer(tmp_path, label, run):
 
 
 @pytest.mark.parametrize(
-    "label,exit_code,output,expected",
+    "label,outcomes,expected",
     [
-        ("all_passed", 0, "3 passed", set()),
-        ("some_failed", 1, "FAILED tests/t.py::test_x - assert 1 == 2\n1 failed",
+        ("all_passed", make_outcomes(0, {"tests/t.py::test_a": "passed"}), set()),
+        ("some_failed", make_outcomes(1, {"tests/t.py::test_x": "failed"}),
          {"tests/t.py::test_x"}),
-
     ],
 )
-def test_authoritative_runs_still_answer(tmp_path, label, exit_code, output, expected):
+def test_authoritative_runs_still_answer(tmp_path, label, outcomes, expected):
     """Negative control: the codes that do make a complete statement still work.
 
     Exit 5 is kept authoritative because callers already reason about "no tests
     collected" explicitly, and turning it into an error here would change how the
     harvester classifies a candidate rather than how the gate scores one.
     """
-    env = _StubEnv(tmp_path, TestRun(passed=exit_code == 0, output=output,
-                                     duration_seconds=0.1, exit_code=exit_code))
+    exit_code = outcomes.process_exit
+    env = _StubEnv(tmp_path, TestRun(passed=exit_code == 0, output="",
+                                     duration_seconds=0.1, exit_code=exit_code,
+                                     outcomes=outcomes))
 
     assert env.failing_tests("tests/test_x.py") == expected
 
@@ -81,7 +88,8 @@ def test_oracle_gate_cannot_certify_a_timed_out_run(tmp_path, monkeypatch):
     from evolution.code.repair import RepairResult
 
     env = _StubEnv(tmp_path, TestRun(passed=False, output="pytest timed out after 600s",
-                                     duration_seconds=600.0, exit_code=None))
+                                     duration_seconds=600.0, exit_code=None,
+                                     outcomes=RunOutcomes(recorded=False, process_exit=None)))
     with pytest.raises(WorktreeError, match="established nothing"):
         gate_mod.run_code_oracle_gate(
             env,
@@ -223,37 +231,54 @@ class TestEvidenceOutranksExitCode:
 
     def test_import_error_exit_2_is_kept(self, tmp_path):
         env = _StubEnv(tmp_path, TestRun(
-            passed=False,
-            output="ERROR tests/test_imp.py\n!!! Interrupted: 1 error during collection !!!",
-            duration_seconds=0.3, exit_code=2,
+            passed=False, output="", duration_seconds=0.3, exit_code=2,
+            outcomes=make_outcomes(2, {}, roster=(), collect_errors=("tests/test_imp.py",)),
         ))
 
         assert env.failing_tests("tests/test_imp.py") == {"tests/test_imp.py"}
 
     def test_clean_pass_still_returns_empty(self, tmp_path):
-        env = _StubEnv(tmp_path, TestRun(passed=True, output="3 passed",
-                                         duration_seconds=0.1, exit_code=0))
+        env = _StubEnv(tmp_path, TestRun(
+            passed=True, output="", duration_seconds=0.1, exit_code=0,
+            outcomes=make_outcomes(0, {"tests/t.py::test_a": "passed"}),
+        ))
 
         assert env.failing_tests("tests/test_x.py") == set()
 
-    @pytest.mark.parametrize("exit_code,output,label", [
-        (5, "no tests ran", "nothing collected"),
-        (4, "ERROR: not found: t.py::test_x", "node id not found"),
-        (1, "", "ran but named nothing"),
+    @pytest.mark.parametrize("outcomes,label", [
+        (make_outcomes(5, {}, roster=("t::x",)), "nothing collected, but a roster"),
+        (make_outcomes(1, {"t::x": "passed"}), "exit 1 yet every node passed"),
+        (make_outcomes(0, {}, roster=("t::x",)), "exit 0 with a node unreported"),
+        (make_outcomes(1, {"t::x": "passed"}, recorded_exit=0),
+         "recorded 0, process exited 1"),
     ])
-    def test_no_evidence_is_refused_whatever_the_code(self, tmp_path, exit_code, output, label):
-        """Including exit 5 and exit 1.
+    def test_no_evidence_is_refused_whatever_the_code(self, tmp_path, outcomes, label):
+        """Including exit 0 and exit 1.
 
-        Exit 5 could otherwise certify: the oracle gate records
-        ``bug_tests_passed = not bug_fail``, so a zero-test run reads as passed.
-        Exit 1 with nothing parsed means tests failed but none could be named,
-        which is not something to score either.
+        A zero-test run could otherwise certify: the oracle gate records
+        ``bug_tests_passed = not bug_fail``, so an empty set reads as passed.
+        Exit 1 with no failing node means tests failed but none could be named,
+        and an exit 0 that left a node unreported did not run everything.
         """
-        env = _StubEnv(tmp_path, TestRun(passed=False, output=output,
-                                         duration_seconds=0.2, exit_code=exit_code))
+        env = _StubEnv(tmp_path, TestRun(passed=False, output="", duration_seconds=0.2,
+                                         exit_code=outcomes.process_exit, outcomes=outcomes))
 
         with pytest.raises(WorktreeError, match="established nothing"):
             env.failing_tests("tests/test_x.py")
+
+    @pytest.mark.parametrize("outcomes,why", [
+        (make_outcomes(1, {"t::x": "passed"}, recorded_exit=0),
+         "pytest exited 1 but its session recorded 0"),
+        (make_outcomes(1, {"t::x": "passed"}), "exit 1 with no recorded failure"),
+        (make_outcomes(0, {}, roster=("t::x",)), "['t::x'] unreported"),
+    ], ids=["exits-disagree", "exit-1-nothing-failed", "unreported"])
+    def test_refusal_names_why_the_run_is_no_evidence(self, tmp_path, outcomes, why):
+        env = _StubEnv(tmp_path, TestRun(passed=False, output="", duration_seconds=0.2,
+                                         exit_code=outcomes.process_exit, outcomes=outcomes))
+
+        with pytest.raises(WorktreeError) as exc:
+            env.failing_tests("tests/test_x.py")
+        assert str(exc.value).endswith(why)
 
 
 def test_inconclusive_while_scoring_is_a_failed_seed_not_a_skip(monkeypatch, tmp_path):

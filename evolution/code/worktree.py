@@ -35,10 +35,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from rich.console import Console
 
+from evolution.code.outcomes import RunOutcomes, load_outcomes
 from evolution.core.sandbox import (
     SandboxUnavailableError,
     sandbox_available,
@@ -77,6 +79,48 @@ class TestRun:
     output: str  # combined stdout+stderr tail
     duration_seconds: float
     exit_code: int | None = None
+    outcomes: "RunOutcomes | None" = None
+
+
+OUTCOME_PLUGIN = "_evolve_code_outcomes"
+
+
+def install_outcome_plugin(run_root: Path) -> Path:
+    """Put the outcome plugin in ``run_root`` and return the dir to import it from.
+
+    It lives beside the worktree, never in it, so it cannot show up as a change
+    the gate would have to ship. Safe to call before every run.
+    """
+    plugin_dir = run_root / "pytest_plugin"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(__file__).with_name("_outcome_plugin.py"),
+                    plugin_dir / f"{OUTCOME_PLUGIN}.py")
+    (run_root / "outcomes").mkdir(parents=True, exist_ok=True)
+    return plugin_dir
+
+
+def new_outcome_path(run_root: Path) -> Path:
+    """A fresh path for one run's outcome file.
+
+    An existing file there was not written by the run about to start, and
+    reading it would credit that run with someone else's result.
+    """
+    path = run_root / "outcomes" / f"{uuid.uuid4().hex}.json"
+    if path.exists():
+        raise WorktreeError(f"stale outcome file {path} — refusing to read a result "
+                            f"this run did not write")
+    return path
+
+
+def outcome_args(out_path: Path) -> list[str]:
+    """pytest arguments that load the plugin and let every node run.
+
+    They must come after any caller or inherited arguments: pytest keeps the last
+    ``--maxfail`` it sees, and a later ``-p X`` re-enables a plugin an earlier
+    ``-p no:X`` blocked, so an inherited ``-x`` or ``-p no:_evolve_code_outcomes``
+    cannot stop a run early or switch recording off.
+    """
+    return ["-p", OUTCOME_PLUGIN, f"--evolve-code-outcomes={out_path}", "--maxfail=0"]
 
 
 def _run(
@@ -338,12 +382,13 @@ class WorktreeEnv:
 
     def _test_env(self) -> dict:
         """Env for in-worktree python runs: no bytecode writes, plus the base
-        interpreter's site-packages on PYTHONPATH for third-party deps."""
+        interpreter's site-packages on PYTHONPATH for third-party deps, and the
+        outcome plugin's dir last so it can never shadow a real module."""
         existing = os.environ.get("PYTHONPATH", "")
         parts = [*self._dep_sites, existing] if existing else list(self._dep_sites)
+        parts.append(str(self._root / "pytest_plugin"))
         env = dict(_NO_BYTECODE_ENV)
-        if parts:
-            env["PYTHONPATH"] = os.pathsep.join(parts)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
         return env
 
     # -- properties --------------------------------------------------------
@@ -440,15 +485,20 @@ class WorktreeEnv:
 
         ``-p no:cacheprovider`` keeps the worktree free of a ``.pytest_cache``
         that would dirty its git status. ``full_output`` keeps the entire
-        combined output instead of a tail — needed when the caller must parse the
-        complete set of failing test ids (e.g. the baseline-diff regression floor),
-        which a tail could truncate.
+        combined output instead of a tail, for a caller that reports it in full.
+        ``outcomes`` on the result is the per-node record the outcome plugin
+        wrote for this run; every verdict is read from it, never from the output.
         """
         import time
 
+        # Installed here rather than in create(): an env built directly, without
+        # create(), must still record outcomes.
+        install_outcome_plugin(self._root)
+        out_path = new_outcome_path(self._root)
         args = [
             str(self.python), "-m", "pytest", "-q", "--no-header",
-            "-p", "no:cacheprovider", *(extra_args or []), *test_paths,
+            "-p", "no:cacheprovider", *(extra_args or []), *outcome_args(out_path),
+            *test_paths,
         ]
         argv, sandboxed = self.confine(args)
         start = time.monotonic()
@@ -457,11 +507,12 @@ class WorktreeEnv:
             duration = time.monotonic() - start
             if sandboxed and res.returncode > 5:
                 # sandbox-exec exits 65 without running the child when a profile
-                # fails to compile. The gate special-cases only exit 5 and its
-                # failure parser yields an empty set on unrecognised output, so a
-                # run where nothing executed would read as "no failures" and could
-                # be certified correct. Refuse to return it as a test result.
+                # fails to compile. That is a broken sandbox, not a test result:
+                # returned as one it would only read as an inconclusive run, and a
+                # campaign would quietly refuse candidate after candidate instead
+                # of stopping on the containment failure.
                 detail = (res.stderr or res.stdout or "").strip()[-500:]
+                out_path.unlink(missing_ok=True)
                 raise ContainmentError(
                     f"sandboxed pytest exited {res.returncode}, which is not a pytest "
                     f"outcome — the sandbox decided this, not the tests: {detail}"
@@ -469,8 +520,10 @@ class WorktreeEnv:
             combined = res.stdout + "\n" + res.stderr
             out = combined if full_output else combined[-self._output_tail_bytes:]
             return TestRun(passed=res.returncode == 0, output=out,
-                           duration_seconds=duration, exit_code=res.returncode)
+                           duration_seconds=duration, exit_code=res.returncode,
+                           outcomes=load_outcomes(out_path, res.returncode))
         except subprocess.TimeoutExpired as exc:
+            out_path.unlink(missing_ok=True)
             # Keep what pytest managed to print. The last test it named before
             # hanging is the diagnostic someone chasing an introduced infinite
             # loop actually needs, and it is otherwise discarded.
@@ -489,23 +542,25 @@ class WorktreeEnv:
                 output=f"{note}\n{kept}" if partial else note,
                 duration_seconds=float(timeout),
                 exit_code=None,
+                outcomes=RunOutcomes(recorded=False, process_exit=None),
             )
 
     def failing_tests(self, *test_paths: str, timeout: int = _DEFAULT_TEST_TIMEOUT) -> set[str]:
-        """Failing/erroring pytest node-ids for ``test_paths`` — the seam the oracle
-        gate uses so it never re-implements parsing (SWEbenchEnv overrides it).
+        """Failing/erroring pytest node-ids for ``test_paths`` (SWEbenchEnv
+        overrides it with its own grading).
 
-        Raises when the run produced **no failure evidence and no authoritative
-        exit**. That is the real invariant, and it is narrower than "the exit code
-        looks normal": an import error exits 2 while still naming the file it could
-        not import, which is a complete statement about what failed, and refusing it
-        would drop a whole class of genuine bugs from the campaign's population.
-        Conversely a zero-test run (exit 5) or a timeout names nothing, and the
-        parser returns an empty set for output it cannot read — so scoring either
-        would record "nothing failed" for a run that established nothing.
+        Read from the run's outcome record, not its exit code or terminal output.
+        Named failures answer whatever the exit code says: an import error exits 2
+        while still naming the file it could not import, which is a complete
+        statement about what failed, and refusing it would drop a whole class of
+        genuine bugs from the campaign's population.
 
-        Only a clean exit 0 may return an empty set, because there it means what it
-        says.
+        Only a clean pass may return an empty set, because there it means what it
+        says. Everything else raises :class:`NonAuthoritativeRunError`: a run that
+        recorded nothing (a timeout, ``os._exit``, a crash), one that left a
+        collected node unreported (``pytest.exit``, ``--co``), and one whose
+        process exit disagrees with what pytest recorded. Scoring any of them would
+        record "nothing failed" for a run that established nothing.
 
         Note this is *not* the SWE-bench env's approach, which returns an
         unaccountable id inside the failing set so the gate rejects and the
@@ -514,17 +569,23 @@ class WorktreeEnv:
         failed seed rather than a skip — same intent, and the caller decides which
         effect on the estimand is honest for its situation.
         """
-        from evolution.code.gate import _parse_pytest_failures  # noqa: PLC0415
         run = self.run_test(*test_paths, extra_args=["--tb=no"], full_output=True, timeout=timeout)
-        if run.exit_code == 0:
+        o = run.outcomes
+        if o is None or not o.recorded:
+            raise NonAuthoritativeRunError(
+                f"pytest on {list(test_paths)} exited {run.exit_code} and recorded no "
+                f"outcomes, so it established nothing: {run.output[-500:]}"
+            )
+        if o.failures:
+            return set(o.failures)
+        if o.clean_pass:
             return set()
-        failures = _parse_pytest_failures(run.output)
-        if failures:
-            return failures
+        why = (f"{list(o.unreported[:5])} unreported" if o.unreported
+               else o.exit_disagreement()
+               or f"exit {run.exit_code} disagrees with what was collected and reported")
         raise NonAuthoritativeRunError(
             f"pytest on {list(test_paths)} exited {run.exit_code} and named no failing "
-            f"test, so it established nothing — an empty set here would read as "
-            f"'nothing failed': {run.output[-500:]}"
+            f"test, so it established nothing — {why}"
         )
 
     # -- teardown ----------------------------------------------------------

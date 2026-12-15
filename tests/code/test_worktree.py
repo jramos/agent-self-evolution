@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from evolution.code import worktree
 from evolution.code.worktree import WorktreeEnv, WorktreeError, prune_orphan_worktrees
 
 pytestmark = pytest.mark.skipif(
@@ -48,6 +49,7 @@ def synth_repo(tmp_path: Path) -> Path:
     (repo / "tools").mkdir(parents=True)
     (repo / "tests" / "tools").mkdir(parents=True)
     (repo / "pyproject.toml").write_text(_PYPROJECT)
+    (repo / ".gitignore").write_text("*.egg-info/\n")
     (repo / "tools" / "__init__.py").write_text("")
     (repo / "tools" / "calc.py").write_text(_TOOL_OK)
     (repo / "tests" / "__init__.py").write_text("")
@@ -87,6 +89,18 @@ class TestWorktreeEnv:
             env.destroy()
         assert not worktree_path.exists()
 
+    def test_run_records_outcomes_outside_the_worktree(self, synth_repo: Path):
+        with WorktreeEnv.create(synth_repo, base_ref="HEAD") as env:
+            env.assert_authoritative("tools")
+
+            ok = env.run_test("tests/tools/test_calc.py")
+
+            assert ok.outcomes.clean_pass and ok.outcomes.passed == {
+                "tests/tools/test_calc.py::test_add"}
+            assert (env._root / "pytest_plugin" / "_evolve_code_outcomes.py").exists()
+            assert list((env._root / "outcomes").iterdir()) == []
+            assert env.changed_files() == []
+
     def test_guard_trips_on_import_outside_worktree(self, synth_repo: Path):
         # 'os' is stdlib — resolves outside the worktree, so the guard must
         # refuse to trust the environment.
@@ -97,6 +111,27 @@ class TestWorktreeEnv:
     def test_create_rejects_bad_ref(self, synth_repo: Path):
         with pytest.raises(WorktreeError):
             WorktreeEnv.create(synth_repo, base_ref="no-such-ref-xyz")
+
+
+def test_forced_args_follow_caller_args(tmp_path: Path, monkeypatch):
+    """pytest keeps the last value of a repeated option, so order is the guarantee."""
+    monkeypatch.setattr(worktree, "sandbox_available", lambda: False)
+    root = tmp_path / "run"
+    (root / "wt").mkdir(parents=True)
+    env = WorktreeEnv(tmp_path / "repo", root, root / "wt", root / "venv")
+    seen: dict = {}
+
+    def fake_run(args, *, cwd, timeout, env=None):
+        seen["argv"] = args
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(worktree, "_run", fake_run)
+
+    env.run_test("t.py", extra_args=["--maxfail=1"])
+
+    argv = seen["argv"]
+    assert argv.index("--maxfail=0") > argv.index("--maxfail=1")
+    assert argv[-1] == "t.py"
 
 
 class TestPruneOrphans:

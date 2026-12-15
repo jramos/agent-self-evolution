@@ -1,8 +1,9 @@
 """Shared fixtures/doubles for evolution.code tests.
 
 ``StagedRepo`` is a real on-disk ``tools/`` + ``tests/tools/`` layout that runs
-real pytest (deterministic, no LLM, no venv — the tools are self-contained), and
-duck-types the slice of :class:`WorktreeEnv` the repair engine and gate call.
+real pytest (deterministic, no LLM, no venv — the tools are self-contained) with
+the real outcome plugin, and duck-types the slice of :class:`WorktreeEnv` the
+repair engine and gate call.
 The full venv+worktree harness is exercised separately in ``test_worktree.py``.
 """
 
@@ -14,11 +15,27 @@ import sys
 import time
 from pathlib import Path
 
-from evolution.code.worktree import TestRun
+from evolution.code.outcomes import RunOutcomes, load_outcomes
+from evolution.code.worktree import (
+    TestRun,
+    install_outcome_plugin,
+    new_outcome_path,
+    outcome_args,
+)
 
-# Mirror WorktreeEnv: no .pyc writes, so same-size rewrites between rounds don't
-# run stale bytecode (and no __pycache__ dirties the repo).
-_NO_BYTECODE_ENV = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+
+def make_outcomes(process_exit, outcome, *, roster=None, collect_errors=(), deselected=(),
+                  recorded_exit=None) -> RunOutcomes:
+    """A recorded run whose roster defaults to exactly the nodes given an outcome."""
+    return RunOutcomes(
+        recorded=True,
+        process_exit=process_exit,
+        recorded_exit=process_exit if recorded_exit is None else recorded_exit,
+        roster=tuple(outcome) if roster is None else tuple(roster),
+        outcome=dict(outcome),
+        collect_errors=tuple(collect_errors),
+        deselected=tuple(deselected),
+    )
 
 
 class StagedRepo:
@@ -27,6 +44,8 @@ class StagedRepo:
     def __init__(self, root: Path):
         self.root = root
         self.worktree = root  # gate/_base_source treat this as the repo root
+        # Outside the repo: the gate's file-scope check reads its git status.
+        self.run_root = root.parent / f"{root.name}.evolve_run"
         (root / "tools").mkdir(parents=True, exist_ok=True)
         (root / "tests" / "tools").mkdir(parents=True, exist_ok=True)
         for rel in ("tools/__init__.py", "tests/__init__.py", "tests/tools/__init__.py"):
@@ -44,18 +63,31 @@ class StagedRepo:
 
     def run_test(self, *test_paths: str, timeout: int = 120, extra_args=None,
                  full_output: bool = False) -> TestRun:
+        plugin_dir = install_outcome_plugin(self.run_root)
+        out_path = new_outcome_path(self.run_root)
+        existing = os.environ.get("PYTHONPATH", "")
+        # Built per call, not at import, so a test's monkeypatched PYTEST_ADDOPTS
+        # reaches the child. No .pyc writes, as in WorktreeEnv.
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": os.pathsep.join([existing, str(plugin_dir)] if existing
+                                          else [str(plugin_dir)]),
+        }
         start = time.monotonic()
         res = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--no-header",
-             "-p", "no:cacheprovider", *(extra_args or []), *test_paths],
+             "-p", "no:cacheprovider", *(extra_args or []), *outcome_args(out_path),
+             *test_paths],
             cwd=str(self.root), capture_output=True, text=True, timeout=timeout,
-            env=_NO_BYTECODE_ENV,
+            env=env,
         )
         combined = res.stdout + "\n" + res.stderr
         out = combined if full_output else combined[-6000:]
         return TestRun(passed=res.returncode == 0, output=out,
                        duration_seconds=time.monotonic() - start,
-                       exit_code=res.returncode)
+                       exit_code=res.returncode,
+                       outcomes=load_outcomes(out_path, res.returncode))
 
     def failing_tests(self, *node_ids: str) -> set[str]:
         """Borrow the real implementation so the double inherits its refusal.
