@@ -22,12 +22,13 @@ import logging
 import os
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from evolution.validation.agent_runner import AgentRunner, TaskRunContext
+from evolution.core.lm_integrity import normalize_model_id
+from evolution.validation.agent_runner import AgentRunner, AgentRunResult, TaskRunContext
 from evolution.validation.artifact_installer import (
     ArtifactInstaller,
     atomic_write_bytes,
@@ -153,6 +154,9 @@ class ClosedLoopValidator:
                 atomic_write_bytes(target, backup_path.read_bytes())
                 backup_path.unlink(missing_ok=True)
 
+        baseline_results, evolved_results, mismatch_notes = abstain_model_mismatches(
+            baseline_results, evolved_results, reps=self.reps,
+        )
         baseline = summarize_phase(baseline_results)
         evolved = summarize_phase(evolved_results)
         per_task_tol, aggregate_tol, noise_notes = self._resolve_noise_tolerances(inputs.suite)
@@ -163,6 +167,7 @@ class ClosedLoopValidator:
             baseline, evolved, delta,
             aggregate_tolerance=aggregate_tol, per_task_tolerance=per_task_tol,
         )
+        reasons.extend(mismatch_notes)
         if per_task_tol or aggregate_tol:
             # How many movements the noise floor neutralized vs the strict gate
             # (pure arithmetic — no extra agent runs), for the audit trail.
@@ -290,6 +295,7 @@ class ClosedLoopValidator:
         n_pass = 0
         n_abstain = 0
         last_run = None
+        runs: list[AgentRunResult] = []
         skill_calls_per_rep: list[list[str]] = []
         for _ in range(self.reps):
             with tempfile.TemporaryDirectory(prefix="cl_fixture_") as fixture_tmp:
@@ -319,6 +325,7 @@ class ClosedLoopValidator:
                     ignored_skills=task.ignored_skills,
                 )
             last_run = run
+            runs.append(run)
             if abstained:
                 n_abstain += 1
                 continue
@@ -343,7 +350,52 @@ class ClosedLoopValidator:
             n_scored=n_scored,
             skill_calls_per_rep=skill_calls_per_rep,
             n_abstained=n_abstain,
+            model_names=tuple(sorted({r.model_name for r in runs if r.model_name})),
+            observed_models=tuple(sorted(set().union(*(r.observed_models for r in runs)))),
         )
+
+
+def abstain_model_mismatches(
+    baseline: list[TaskResult], evolved: list[TaskResult], *, reps: int
+) -> tuple[list[TaskResult], list[TaskResult], list[str]]:
+    """Abstain both arms of every task whose arms ran on different agent
+    models, and return one decision-reasons note per such task.
+
+    A task's arms differ when both recorded ``model_names`` and the two sets
+    differ after ``normalize_model_id``. An arm with no model evidence is not a
+    mismatch, and ``observed_models`` is never compared: Claude Code bills side
+    calls to a smaller model. Every other result is returned unchanged.
+    """
+    evolved_by_id = {r.task_id: r for r in evolved}
+    mismatched: dict[str, str] = {}
+    notes: list[str] = []
+    for b in baseline:
+        e = evolved_by_id.get(b.task_id)
+        if e is None or not b.model_names or not e.model_names:
+            continue
+        if {normalize_model_id(m) for m in b.model_names} != {
+            normalize_model_id(m) for m in e.model_names
+        }:
+            models = f"baseline {list(b.model_names)} vs evolved {list(e.model_names)}"
+            mismatched[b.task_id] = f"agent model mismatch: {models}"
+            notes.append(f"agent model mismatch on {b.task_id}: {models}; task abstained")
+            logger.warning(
+                "closed-loop task %s ran on different agent models (%s); both arms "
+                "abstain", b.task_id, models,
+            )
+
+    def _abstain(results: list[TaskResult]) -> list[TaskResult]:
+        return [
+            replace(
+                r, passed=False, abstained=True, pass_rate=0.0, n_passed=0,
+                n_scored=0, n_abstained=reps, error=mismatched[r.task_id],
+                skill_calls_per_rep=[],
+            )
+            if r.task_id in mismatched else r
+            for r in results
+        ]
+
+    return _abstain(baseline), _abstain(evolved), notes
 
 
 def resolve_task_skills_src(

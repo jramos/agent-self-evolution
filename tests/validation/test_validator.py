@@ -10,9 +10,13 @@ from unittest.mock import patch
 import pytest
 
 from evolution.validation.agent_runner import AgentRunResult, TaskRunContext
-from evolution.validation.report import WinLoss, decide
+from evolution.validation.report import TaskResult, WinLoss, decide
 from evolution.validation.task import TaskSuite
-from evolution.validation.validator import ClosedLoopValidator, ValidationInputs
+from evolution.validation.validator import (
+    ClosedLoopValidator,
+    ValidationInputs,
+    abstain_model_mismatches,
+)
 
 
 class _StubInstaller:
@@ -1173,3 +1177,157 @@ class TestClosedLoopValidatorCostAbort:
         assert runner.installed == [b"# baseline\n", b"# evolved\n"]
         assert target.read_bytes() == original
         assert not list(tmp_path.glob("*.cl_backup*"))
+
+
+class TestModelIdentityAcrossArms:
+    """A task whose baseline and evolved arms ran on different agent models
+    abstains on both arms; only the primary ``model_name`` is compared."""
+
+    class _ModelRunner:
+        """Each phase's reps return the next entry of that phase's script; a
+        task whose message is not ``"one"`` always reports the steady model."""
+
+        def __init__(self, target_path: Path, script: dict[bytes, list[tuple]]):
+            self.target_path = target_path
+            self.script = {sig: iter(runs) for sig, runs in script.items()}
+
+        def run(self, ctx: TaskRunContext) -> AgentRunResult:
+            if ctx.user_message != "one":
+                return AgentRunResult(
+                    tool_calls_seq=["patch"], final_text_tail="", duration_seconds=0.1,
+                    model_name="steady",
+                )
+            model_name, observed = next(self.script[self.target_path.read_bytes()])
+            return AgentRunResult(
+                tool_calls_seq=["patch"], final_text_tail="", duration_seconds=0.1,
+                model_name=model_name, observed_models=observed,
+            )
+
+    def _validate(self, tmp_path: Path, baseline_runs, evolved_runs):
+        target = tmp_path / "tool.py"
+        target.write_text("# baseline\n")
+        baseline = tmp_path / "baseline.py"
+        baseline.write_text("# baseline\n")
+        evolved = tmp_path / "evolved.py"
+        evolved.write_text("# evolved\n")
+        suite = _write_suite(tmp_path, [
+            {"task_id": "t1", "user_message": "one", "expected_tools": ["patch"]},
+            {"task_id": "t2", "user_message": "two", "expected_tools": ["patch"]},
+        ])
+        runner = self._ModelRunner(target, {
+            b"# baseline\n": baseline_runs, b"# evolved\n": evolved_runs,
+        })
+        return ClosedLoopValidator(
+            _StubInstaller(target), runner, reps=len(baseline_runs),
+        ).validate(ValidationInputs(
+            tool_name="patch", suite=suite,
+            baseline_artifact=baseline, evolved_artifact=evolved,
+        ))
+
+    @staticmethod
+    def _t1(report):
+        return report.baseline.tasks[0], report.evolved.tasks[0]
+
+    def test_mismatched_arms_abstain(self, tmp_path):
+        report = self._validate(
+            tmp_path,
+            [("claude-sonnet-4-5", ())] * 2,
+            [("claude-opus-4-5", ())] * 2,
+        )
+        for result in self._t1(report):
+            assert result.abstained is True
+            assert result.passed is False
+            assert result.n_abstained == 2
+            assert result.n_scored == 0
+            assert result.error == (
+                "agent model mismatch: baseline ['claude-sonnet-4-5'] "
+                "vs evolved ['claude-opus-4-5']"
+            )
+        assert not report.baseline.tasks[1].abstained
+        assert not report.evolved.tasks[1].abstained
+        assert report.decision == "incomplete"
+        assert "abstained reps: baseline t1 (2); evolved t1 (2)" in report.decision_reasons
+        assert report.decision_reasons.count(
+            "agent model mismatch on t1: baseline ['claude-sonnet-4-5'] vs evolved "
+            "['claude-opus-4-5']; task abstained"
+        ) == 1
+        assert not any("t2" in reason for reason in report.decision_reasons)
+
+    def test_alias_and_snapshot_do_not_abstain(self, tmp_path):
+        report = self._validate(
+            tmp_path, [("gpt-5-mini", ())], [("openai/gpt-5-mini-2025-08-07", ())],
+        )
+        baseline, evolved = self._t1(report)
+        assert not baseline.abstained and not evolved.abstained
+        assert baseline.model_names == ("gpt-5-mini",)
+        assert evolved.model_names == ("openai/gpt-5-mini-2025-08-07",)
+        assert report.decision == "pass"
+
+    def test_aggregates_all_reps(self, tmp_path):
+        report = self._validate(
+            tmp_path,
+            [("a", ()), ("b", ()), ("a", ())],
+            [("a", ()), ("a", ()), ("a", ())],
+        )
+        baseline, evolved = self._t1(report)
+        assert baseline.model_names == ("a", "b")
+        assert evolved.model_names == ("a",)
+        assert baseline.abstained and evolved.abstained
+        assert baseline.n_abstained == evolved.n_abstained == 3
+
+    def test_missing_evidence_does_not_abstain(self, tmp_path):
+        report = self._validate(
+            tmp_path, [(None, ())] * 2, [("claude-opus-4-5", ())] * 2,
+        )
+        baseline, evolved = self._t1(report)
+        assert baseline.model_names == ()
+        assert not baseline.abstained and not evolved.abstained
+        assert report.decision == "pass"
+
+    def test_observed_models_recorded_not_compared(self, tmp_path):
+        report = self._validate(
+            tmp_path,
+            [("sonnet", ("haiku", "sonnet"))],
+            [("sonnet", ("sonnet",))],
+        )
+        baseline, evolved = self._t1(report)
+        assert not baseline.abstained and not evolved.abstained
+        assert baseline.observed_models == ("haiku", "sonnet")
+        assert evolved.observed_models == ("sonnet",)
+        assert report.decision == "pass"
+
+
+class TestAbstainModelMismatches:
+    @staticmethod
+    def _result(task_id: str, *models: str) -> TaskResult:
+        return TaskResult(
+            task_id=task_id, passed=True, abstained=False, tool_calls_seq=[],
+            duration_seconds=0.1, n_passed=1, n_scored=1, n_abstained=0,
+            model_names=tuple(models), skill_calls_per_rep=[["s"]],
+        )
+
+    def test_only_mismatched_tasks_are_replaced(self, caplog):
+        baseline = [self._result("t1", "a"), self._result("t2", "a")]
+        evolved = [self._result("t1", "b"), self._result("t2", "A")]
+        with caplog.at_level(logging.WARNING, logger="evolution.validation.validator"):
+            new_b, new_e, notes = abstain_model_mismatches(baseline, evolved, reps=4)
+        assert new_b[1] is baseline[1] and new_e[1] is evolved[1]
+        for result in (new_b[0], new_e[0]):
+            assert result.abstained is True
+            assert result.passed is False
+            assert result.n_abstained == 4
+            assert result.n_scored == 0
+            assert result.pass_rate == 0.0 and result.n_passed == 0
+            assert result.skill_calls_per_rep == []
+            assert result.error == "agent model mismatch: baseline ['a'] vs evolved ['b']"
+        assert new_b[0].model_names == ("a",)
+        assert notes == [
+            "agent model mismatch on t1: baseline ['a'] vs evolved ['b']; task abstained"
+        ]
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert "t1" in warning and "['a']" in warning and "['b']" in warning
+
+    def test_no_mismatch_no_notes(self):
+        baseline = [self._result("t1", "a")]
+        evolved = [self._result("t1", "a")]
+        assert abstain_model_mismatches(baseline, evolved, reps=2)[2] == []

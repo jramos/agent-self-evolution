@@ -46,6 +46,10 @@ class TaskResult:
     # abstained-rep count (reps - n_scored), None outside the validator's rep loop.
     skill_calls_per_rep: list[list[str]] = field(default_factory=list)
     n_abstained: Optional[int] = None
+    # The primary agent model names seen across all reps, compared between
+    # arms; and every model the reps billed, recorded but never compared.
+    model_names: tuple[str, ...] = ()
+    observed_models: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Single-run (reps=1) callers construct with `passed` only; derive
