@@ -218,6 +218,48 @@ class TestImporterDedup:
         _, drops = HermesToolImporter.extract_candidates(manifest)
         assert drops["duplicate"] == 0
         assert drops["conflicting_tool"] == 0
+        assert drops["cross_split"] == 0
+
+    def test_prompt_on_two_sides_is_dropped(self, manifest, session_dir):
+        self._sessions(session_dir, [("Find the config files", "search_files"),
+                                     ("find  the config files", "search_files"),
+                                     ("List the test modules", "search_files")])
+        side = {"s1": "train", "s2": "holdout", "s3": "train"}
+        candidates, drops = HermesToolImporter.extract_candidates(manifest, split_of=lambda c: side[c["session_id"]])
+        assert [c["task_input"] for c in candidates] == ["List the test modules"]
+        assert drops["cross_split"] == 2 and drops["duplicate"] == 0
+
+    def test_conflicting_tool_takes_precedence(self, manifest, session_dir):
+        self._sessions(session_dir, [("Find the config files", "search_files"),
+                                     ("find  the config files", "read_file"),
+                                     ("List the test modules", "search_files")])
+        side = {"s1": "train", "s2": "holdout", "s3": "train"}
+        candidates, drops = HermesToolImporter.extract_candidates(manifest, split_of=lambda c: side[c["session_id"]])
+        assert [c["task_input"] for c in candidates] == ["List the test modules"]
+        assert drops["conflicting_tool"] == 2
+        assert drops["cross_split"] == 0 and drops["duplicate"] == 0
+
+    def test_cross_split_drops_do_not_consume_the_limit(self, manifest, session_dir):
+        self._sessions(session_dir, [("Prompt A for the search", "search_files"),
+                                     ("prompt a for the  search", "search_files"),
+                                     ("Prompt B for the search", "search_files"),
+                                     ("Prompt C for the search", "search_files")])
+        side = {"s1": "train", "s2": "holdout", "s3": "train", "s4": "train"}
+        candidates, drops = HermesToolImporter.extract_candidates(
+            manifest, limit=1, split_of=lambda c: side[c["session_id"]])
+        assert [c["task_input"] for c in candidates] == ["Prompt B for the search"]
+        assert drops["cross_split"] == 2 and drops["duplicate"] == 0
+
+    def test_without_split_of_output_is_unchanged(self, manifest, session_dir):
+        self._sessions(session_dir, [("Find the config files", "search_files"),
+                                     ("find  the Config files", "search_files"),
+                                     ("Read the setup notes", "read_file"),
+                                     ("read the setup notes", "search_files")])
+        plain = HermesToolImporter.extract_candidates(manifest)
+        explicit = HermesToolImporter.extract_candidates(manifest, split_of=None)
+        assert explicit == plain
+        assert [(c["task_input"], c["session_id"]) for c in plain[0]] == [("Find the config files", "s1")]
+        assert plain[1]["duplicate"] == 1 and plain[1]["conflicting_tool"] == 2 and plain[1]["cross_split"] == 0
 
 
 class TestExtractToolName:

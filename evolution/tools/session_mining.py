@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 import math
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Mapping, Optional
 
 import dspy
 
@@ -37,7 +37,8 @@ from evolution.core.config import EvolutionConfig
 from evolution.core.dataset_builder import (
     EvalDataset,
     EvalExample,
-    mined_split_group,
+    mined_group_of,
+    mined_split_of,
     prompt_dedup_key,
     split_examples,
 )
@@ -88,6 +89,7 @@ class HermesToolImporter:
     def extract_candidates(
         manifest: ToolManifest,
         limit: int = 0,
+        split_of: Optional[Callable[[Mapping[str, Any]], str]] = None,
     ) -> tuple[list[dict], dict[str, int]]:
         """Walk all Hermes sessions and return candidate (task, tool) pairs.
 
@@ -98,6 +100,9 @@ class HermesToolImporter:
             limit: Cap on emitted candidates, applied after dedup so repeated
                 prompts never use it. ``0`` means no cap. Every session is
                 read either way, since a conflict can surface in any of them.
+            split_of: Maps a candidate to the split its conversation lands
+                in. When given, a prompt whose copies span more than one split
+                is dropped.
 
         Returns:
             ``(candidates, drops)`` where ``candidates`` is a list of
@@ -107,7 +112,10 @@ class HermesToolImporter:
             ``prompt_dedup_key``) yields one candidate, the first in walk
             order; ``duplicate`` counts the other copies. A prompt mined with
             more than one manifest tool has no trustworthy label, so all its copies are
-            dropped and counted as ``conflicting_tool``.
+            dropped and counted as ``conflicting_tool``. With ``split_of``, a
+            single-tool prompt whose copies fall on different splits is
+            dropped and counted as ``cross_split``, so the kept copy cannot
+            carry the prompt across the split.
         """
         manifest_names = {t.name for t in manifest.tools}
         candidates: list[dict] = []
@@ -119,6 +127,7 @@ class HermesToolImporter:
             "non_manifest": 0,
             "duplicate": 0,
             "conflicting_tool": 0,
+            "cross_split": 0,
         }
 
         for session_id, lineage_id, msg_list in iter_hermes_session_lineages():
@@ -160,6 +169,9 @@ class HermesToolImporter:
         for copies in by_prompt.values():
             if len({c["invoked_tool"] for c in copies}) > 1:
                 drops["conflicting_tool"] += len(copies)
+                continue
+            if split_of is not None and len({split_of(c) for c in copies}) > 1:
+                drops["cross_split"] += len(copies)
                 continue
             kept.append(copies[0])
             drops["duplicate"] += len(copies) - 1
@@ -323,9 +335,7 @@ class ToolRelevanceFilter:
                 difficulty="medium",
                 category=category,
                 source=cand["source"],
-                split_group=mined_split_group(
-                    cand["source"], cand.get("lineage_id") or cand.get("session_id"), task_input,
-                ),
+                split_group=mined_group_of(cand),
             ))
 
             if len(examples) >= max_examples:
@@ -389,7 +399,7 @@ def build_tool_dataset_from_sessions(
 
     Importer-stage keys (set by ``HermesToolImporter``):
       short_task, slash_command, secret, no_tool_calls, non_manifest,
-      duplicate, conflicting_tool
+      duplicate, conflicting_tool, cross_split
 
     Judge-stage keys (set by ``ToolRelevanceFilter``):
       judge_irrelevant, judge_error, noisy_middle, low_confidence,
@@ -403,7 +413,7 @@ def build_tool_dataset_from_sessions(
     Writes per-split JSONL to ``output_path`` if given.
     """
     candidates, importer_drops = HermesToolImporter.extract_candidates(
-        manifest, limit=max_examples * 2,
+        manifest, limit=max_examples * 2, split_of=mined_split_of(seed),
     )
     logger.info(
         "tool sessiondb: target=%s — found %d candidates from Hermes sessions; "

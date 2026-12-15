@@ -975,7 +975,7 @@ class TestEvalSourceSessiondb:
         # All importer drop keys present even when zero candidates surfaced.
         assert set(result["importer_drops"]) == {
             "short_task", "slash_command", "secret", "no_tool_calls", "non_manifest",
-            "duplicate", "conflicting_tool",
+            "duplicate", "conflicting_tool", "cross_split",
         }
         assert result["invoked_tool_distribution"] == {}
         # No gate_decision.json should have been written.

@@ -62,6 +62,7 @@ from evolution.core.dataset_builder import (
     cross_split_warning,
     holdout_group_index,
     holdout_group_warning,
+    mined_split_of,
     split_examples,
     split_group_counts,
 )
@@ -672,6 +673,7 @@ def evolve(
                     candidates, importer_drops = HermesToolImporter.extract_candidates(
                         manifest=manifest,
                         limit=config.eval_dataset_size * 2,
+                        split_of=mined_split_of(config.seed),
                     )
                     tool_counts: dict[str, int] = {}
                     for cand in candidates:
