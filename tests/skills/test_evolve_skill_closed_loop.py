@@ -934,6 +934,101 @@ class TestGatePrimarySplit:
         assert [t.task_id for t in calls[1]["suite_override"].tasks] == ["t0", "t2", "t4"]
         assert floor_inputs == [["t0", "t2", "t4"]]
 
+    def _noise_run(self, tmp_path, monkeypatch, sidecar_for, *, gate_model=None, reps=1):
+        """A CL-primary gate-primary run under --noise-aware-gate whose sidecar
+        loader returns ``sidecar_for(suite_path)`` and whose gate runner runs
+        ``gate_model`` at ``reps``; returns (payload, suite sha)."""
+        from tests.skills.test_evolve_skill_cl_aware_gate import _latest_gate_decision
+
+        suite = _write_suite(tmp_path / "suite.jsonl", 5)
+        _, ho = _expected_split(suite)
+        monkeypatch.chdir(tmp_path)
+        cache = self._cache(ho, baseline_pass=[False] * len(ho), evolved_pass=[True] * len(ho))
+        cache.reps = reps
+        cache.agent_model = gate_model
+
+        self._run(
+            tmp_path, cache=cache, sat_report=_gate_primary_sat_report(len(ho)),
+            extra_kwargs={
+                "closed_loop_gate_primary": True, "closed_loop_suite_path": suite,
+                "noise_aware_gate": True, "closed_loop_agent_model": None,
+            },
+            extra_patches=[patch(
+                "evolution.validation.noise_calibration.load_noise_sidecar",
+                side_effect=sidecar_for,
+            )],
+        )
+        return _latest_gate_decision(tmp_path), TaskSuite.from_jsonl(suite).sha256
+
+    @staticmethod
+    def _sidecar(**overrides):
+        sidecar = {
+            "per_task_flip": {f"t{i}": 0.5 for i in range(5)}, "mean_per_task_flip": 0.5,
+            "is_degenerate": False, "reps": 1, "runs": 4,
+        }
+        sidecar.update(overrides)
+        return sidecar
+
+    def test_stale_sidecar_floor_ignored_and_recorded(self, tmp_path, monkeypatch, capsys):
+        payload, sha = self._noise_run(
+            tmp_path, monkeypatch, lambda p: self._sidecar(suite_sha256="0" * 64),
+        )
+
+        reason = f"measured on suite {'0' * 12}, gate runs suite {sha[:12]}"
+        assert payload["noise_floor_ignored_reason"] == reason
+        assert payload["cl_noise_floor_passes"] == 0.0
+        assert (
+            f"⚠ noise sidecar ignored ({reason}); the CL-primary gate uses the +1 rule"
+            in " ".join(capsys.readouterr().out.split())
+        )
+
+    def test_absent_sidecar_reason_recorded(self, tmp_path, monkeypatch):
+        payload, _ = self._noise_run(tmp_path, monkeypatch, lambda p: None)
+
+        assert payload["noise_floor_ignored_reason"] == "no suite.jsonl.noise.json sidecar"
+        assert payload["cl_noise_floor_passes"] == 0.0
+
+    def test_sidecar_model_checked_against_the_model_the_gate_runs(
+        self, tmp_path, monkeypatch,
+    ):
+        payload, _ = self._noise_run(
+            tmp_path, monkeypatch,
+            lambda p: self._sidecar(
+                agent_model="haiku", suite_sha256=TaskSuite.from_jsonl(p).sha256,
+            ),
+            gate_model="sonnet",
+        )
+
+        assert payload["noise_floor_ignored_reason"] == (
+            "measured on agent model 'haiku', gate runs 'sonnet'"
+        )
+        assert payload["cl_noise_floor_passes"] == 0.0
+
+    def test_sidecar_reps_checked_against_the_reps_the_gate_runs(
+        self, tmp_path, monkeypatch,
+    ):
+        payload, _ = self._noise_run(
+            tmp_path, monkeypatch,
+            lambda p: self._sidecar(reps=1, suite_sha256=TaskSuite.from_jsonl(p).sha256),
+            reps=3,
+        )
+
+        assert payload["noise_floor_ignored_reason"] == "measured at reps=1, gate runs reps=3"
+        assert payload["cl_noise_floor_passes"] == 0.0
+
+    def test_degenerate_sidecar_reason_recorded(self, tmp_path, monkeypatch):
+        payload, _ = self._noise_run(
+            tmp_path, monkeypatch,
+            lambda p: self._sidecar(
+                is_degenerate=True, suite_sha256=TaskSuite.from_jsonl(p).sha256,
+            ),
+        )
+
+        assert payload["noise_floor_ignored_reason"] == (
+            "degenerate: the A/A probe mostly abstained"
+        )
+        assert payload["cl_noise_floor_passes"] == 0.0
+
 
 @pytest.mark.parametrize("band", ["healthy", "no_headroom", "uniform_failure", "weak_signal"])
 class TestGatePrimaryDataFlow:
@@ -966,6 +1061,8 @@ class TestGatePrimaryDataFlow:
         gate_cache, metric_cache = MagicMock(name="gate_cache"), MagicMock(name="metric_cache")
         for c in (gate_cache, metric_cache):
             c.is_cached.return_value = False
+        gate_cache.reps = 1
+        gate_cache.agent_model = None
         gate_cache.force_run.return_value = _report_over(
             [t.task_id for t in ho],
             baseline_pass=gate_baseline_pass or [False] * n,
@@ -1107,11 +1204,17 @@ class TestGatePrimaryDataFlow:
             tmp_path, monkeypatch, band,
             extra_kwargs={"noise_aware_gate": True},
             extra_patches=[patch(
-                "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+                "evolution.validation.noise_calibration.load_noise_sidecar",
+                side_effect=lambda p: {
+                    **sidecar, "suite_sha256": TaskSuite.from_jsonl(p).sha256,
+                    "reps": 1, "runs": 4,
+                },
             )],
         )
 
-        assert _latest_gate_decision(tmp_path)["cl_noise_floor_passes"] == 0.5 * len(r.ho)
+        payload = _latest_gate_decision(tmp_path)
+        assert payload["cl_noise_floor_passes"] == 0.5 * len(r.ho)
+        assert "noise_floor_ignored_reason" not in payload
 
     def test_gate_tasks_missing_from_the_sidecar_are_recorded(
         self, tmp_path, monkeypatch, band, capsys,
@@ -1130,7 +1233,11 @@ class TestGatePrimaryDataFlow:
             tmp_path, monkeypatch, band,
             extra_kwargs={"noise_aware_gate": True},
             extra_patches=[patch(
-                "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+                "evolution.validation.noise_calibration.load_noise_sidecar",
+                side_effect=lambda p: {
+                    **sidecar, "suite_sha256": TaskSuite.from_jsonl(p).sha256,
+                    "reps": 1, "runs": 4,
+                },
             )],
         )
 
@@ -1152,7 +1259,11 @@ class TestGatePrimaryDataFlow:
             tmp_path, monkeypatch, band,
             extra_kwargs={"noise_aware_gate": True},
             extra_patches=[patch(
-                "evolution.validation.noise_calibration.load_noise_sidecar", return_value=sidecar,
+                "evolution.validation.noise_calibration.load_noise_sidecar",
+                side_effect=lambda p: {
+                    **sidecar, "suite_sha256": TaskSuite.from_jsonl(p).sha256,
+                    "reps": 1, "runs": 4,
+                },
             )],
         )
 

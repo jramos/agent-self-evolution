@@ -585,10 +585,10 @@ class TestNoiseAwareTolerances:
         def run(self, ctx):  # pragma: no cover - not exercised here
             raise AssertionError("runner.run should not be called")
 
-    def _suite(self, tmp_path):
-        p = tmp_path / "suite.jsonl"
-        p.write_text("")
-        return TaskSuite(path=p, sha256="x", tasks=())
+    def _suite(self, tmp_path, ids=("a",)):
+        return _write_suite(tmp_path, [
+            {"task_id": tid, "user_message": tid, "expected_tools": ["Read"]} for tid in ids
+        ])
 
     def _write_sidecar(self, tmp_path, payload):
         (tmp_path / "suite.jsonl.noise.json").write_text(json.dumps(payload))
@@ -597,38 +597,216 @@ class TestNoiseAwareTolerances:
         return ClosedLoopValidator(_StubInstaller(tmp_path / "t.txt"), self._Runner(), **kw)
 
     def test_disabled_is_noop(self, tmp_path):
-        self._write_sidecar(tmp_path, {"per_task_flip": {"a": 0.4}, "mean_per_task_flip": 0.4})
+        suite = self._suite(tmp_path)
+        self._write_sidecar(tmp_path, {
+            "per_task_flip": {"a": 0.4}, "mean_per_task_flip": 0.4,
+            "suite_sha256": suite.sha256, "reps": 1, "runs": 8,
+        })
         v = self._validator(tmp_path, noise_aware=False)
-        assert v._resolve_noise_tolerances(self._suite(tmp_path)) == ({}, 0.0)
+        assert v._resolve_noise_tolerances(suite) == ({}, 0.0, [])
 
     def test_loads_sidecar_when_enabled(self, tmp_path):
+        suite = self._suite(tmp_path, ids=("a", "b"))
         self._write_sidecar(tmp_path, {
             "per_task_flip": {"a": 0.375}, "mean_per_task_flip": 0.1875,
             "is_degenerate": False, "agent_model": "haiku",
+            "suite_sha256": suite.sha256, "reps": 1, "runs": 8,
         })
         v = self._validator(tmp_path, noise_aware=True)
-        per_task, aggregate = v._resolve_noise_tolerances(self._suite(tmp_path))
+        per_task, aggregate, _ = v._resolve_noise_tolerances(suite)
         assert per_task == {"a": 0.375}
         assert aggregate == 0.1875
 
     def test_missing_sidecar_is_noop(self, tmp_path):
         v = self._validator(tmp_path, noise_aware=True)
-        assert v._resolve_noise_tolerances(self._suite(tmp_path)) == ({}, 0.0)
+        assert v._resolve_noise_tolerances(self._suite(tmp_path)) == ({}, 0.0, [
+            "noise-aware: no usable A/A floor (no suite.jsonl.noise.json sidecar); "
+            "zero tolerance"
+        ])
+
+    def test_suite_without_path_records_reason(self, tmp_path):
+        suite = self._suite(tmp_path)
+        pathless = TaskSuite(path=None, sha256=suite.sha256, tasks=suite.tasks)
+        assert self._validator(tmp_path, noise_aware=True)._resolve_noise_tolerances(
+            pathless,
+        ) == ({}, 0.0, [
+            "noise-aware: no usable A/A floor (suite has no file path); zero tolerance"
+        ])
+        assert self._validator(tmp_path, noise_aware=False)._resolve_noise_tolerances(
+            pathless,
+        ) == ({}, 0.0, [])
 
     def test_degenerate_sidecar_ignored(self, tmp_path):
+        suite = self._suite(tmp_path)
         self._write_sidecar(tmp_path, {
             "per_task_flip": {"a": 0.5}, "mean_per_task_flip": 0.5, "is_degenerate": True,
+            "suite_sha256": suite.sha256, "reps": 1, "runs": 8,
         })
         v = self._validator(tmp_path, noise_aware=True)
-        assert v._resolve_noise_tolerances(self._suite(tmp_path)) == ({}, 0.0)
+        assert v._resolve_noise_tolerances(suite) == ({}, 0.0, [
+            "noise-aware: no usable A/A floor (degenerate: the A/A probe mostly abstained); "
+            "zero tolerance"
+        ])
 
     def test_multiplier_applied(self, tmp_path):
+        suite = self._suite(tmp_path)
         self._write_sidecar(tmp_path, {
             "per_task_flip": {"a": 0.2}, "mean_per_task_flip": 0.2, "is_degenerate": False,
+            "suite_sha256": suite.sha256, "reps": 1, "runs": 5,
         })
         v = self._validator(tmp_path, noise_aware=True, noise_tolerance_multiplier=2.0)
-        per_task, aggregate = v._resolve_noise_tolerances(self._suite(tmp_path))
+        per_task, aggregate, _ = v._resolve_noise_tolerances(suite)
         assert per_task == {"a": pytest.approx(0.4)} and aggregate == pytest.approx(0.4)
+
+
+class _RepScriptRunner:
+    """Scripted per-rep verdicts keyed by (installed artifact bytes, user_message).
+
+    Each run pops the next verdict: a pass emits the expected ``Read`` call, a
+    fail emits nothing.
+    """
+
+    def __init__(self, target: Path, script: dict[tuple[bytes, str], list[bool]], *, model=None):
+        self.target = target
+        self.script = {key: list(verdicts) for key, verdicts in script.items()}
+        self.model = model
+
+    def run(self, ctx: TaskRunContext) -> AgentRunResult:
+        passed = self.script[(self.target.read_bytes(), ctx.user_message)].pop(0)
+        return AgentRunResult(
+            tool_calls_seq=["Read"] if passed else [], final_text_tail="", duration_seconds=0.0,
+        )
+
+
+class TestNoiseAwareEndToEnd:
+    """The A/A floor reaches validate() only for the suite, reps and model it
+    measured, and only over the tasks the gate runs."""
+
+    _TRAIN = ("t0", "t1", "t2", "t3")
+    _HOLDOUT = ("h1", "h2", "h3", "h4")
+    # One holdout task flips on the A/A floor; the train tasks the gate does
+    # not run flip too, and must not widen the aggregate tolerance.
+    _FLIPS = {**{t: 0.5 for t in _TRAIN}, "h1": 0.5, "h2": 0.0, "h3": 0.0, "h4": 0.0}
+    _BASELINE = {"h1": [True, True, False], **{h: [True] * 3 for h in _HOLDOUT[1:]}}
+    _EVOLVED = {"h1": [True, False, False], **{h: [True] * 3 for h in _HOLDOUT[1:]}}
+
+    def _full_suite(self, tmp_path: Path) -> TaskSuite:
+        return _write_suite(tmp_path, [
+            {"task_id": tid, "user_message": tid, "expected_tools": ["Read"]}
+            for tid in self._TRAIN + self._HOLDOUT
+        ])
+
+    def _write_sidecar(self, tmp_path: Path, suite: TaskSuite, **overrides) -> None:
+        payload = {
+            "per_task_flip": dict(self._FLIPS),
+            "mean_per_task_flip": sum(self._FLIPS.values()) / len(self._FLIPS),
+            "runs": 4, "reps": 3, "suite_sha256": suite.sha256, "is_degenerate": False,
+        }
+        payload.update(overrides)
+        (tmp_path / "suite.jsonl.noise.json").write_text(json.dumps(payload))
+
+    def _validate(
+        self, tmp_path: Path, full: TaskSuite, *, reps: int = 3, model=None,
+        baseline=None, evolved=None,
+    ):
+        gate = TaskSuite(
+            path=full.path, sha256=full.sha256,
+            tasks=tuple(t for t in full.tasks if t.task_id in self._HOLDOUT),
+        )
+        target = tmp_path / "target.txt"
+        target.write_text("x")
+        b, e = tmp_path / "b.txt", tmp_path / "e.txt"
+        b.write_bytes(b"B")
+        e.write_bytes(b"E")
+        baseline = baseline or self._BASELINE
+        evolved = evolved or self._EVOLVED
+        script = {
+            **{(b"B", tid): verdicts for tid, verdicts in baseline.items()},
+            **{(b"E", tid): verdicts for tid, verdicts in evolved.items()},
+        }
+        validator = ClosedLoopValidator(
+            _StubInstaller(target), _RepScriptRunner(target, script, model=model),
+            reps=reps, noise_aware=True,
+        )
+        return validator.validate(ValidationInputs(
+            tool_name="x", suite=gate, baseline_artifact=b, evolved_artifact=e,
+        ))
+
+    def test_split_suite_aggregate_uses_gate_tasks(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        self._write_sidecar(tmp_path, full)
+        report = self._validate(tmp_path, full)
+        assert report.decision == "regression"
+        assert report.decision_reasons[0] == (
+            "evolved pass_rate 0.75 < baseline 1.00 (tolerance 0.12)"
+        )
+
+    def test_reps_mismatch_runs_legacy_gate_with_reason(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        self._write_sidecar(tmp_path, full, reps=1)
+        report = self._validate(tmp_path, full, reps=3)
+        assert report.decision == "regression"
+        assert (
+            "noise-aware: no usable A/A floor (measured at reps=1, gate runs reps=3); "
+            "zero tolerance"
+        ) in report.decision_reasons
+        assert (
+            "per-task regression: 1 losses, 0 wins (need wins >= 2 * losses)"
+        ) in report.decision_reasons
+
+    def test_model_mismatch_runs_legacy_gate_with_reason(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        self._write_sidecar(tmp_path, full, agent_model="haiku")
+        report = self._validate(tmp_path, full, model="sonnet")
+        assert (
+            "noise-aware: no usable A/A floor (measured on agent model 'haiku', gate runs "
+            "'sonnet'); zero tolerance"
+        ) in report.decision_reasons
+
+    def test_suite_edit_runs_legacy_gate_with_reason(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        self._write_sidecar(tmp_path, full)
+        full = _write_suite(tmp_path, [
+            {"task_id": tid, "user_message": tid, "expected_tools": ["Read"]}
+            for tid in self._HOLDOUT + self._TRAIN
+        ])
+        report = self._validate(tmp_path, full)
+        assert any(
+            r.startswith("noise-aware: no usable A/A floor (measured on suite ")
+            for r in report.decision_reasons
+        )
+
+    def test_unmeasured_gate_task_listed(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        flips = {tid: flip for tid, flip in self._FLIPS.items() if tid != "h2"}
+        self._write_sidecar(tmp_path, full, per_task_flip=flips)
+        report = self._validate(tmp_path, full)
+        assert (
+            "noise-aware: 1 gate task(s) not measured by the A/A floor (h2); "
+            "tolerance 0 for them"
+        ) in report.decision_reasons
+
+    def test_absent_sidecar_runs_legacy_gate_with_reason(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        report = self._validate(tmp_path, full)
+        assert report.decision == "regression"
+        assert report.decision_reasons == [
+            "evolved pass_rate 0.75 < baseline 1.00",
+            "per-task regression: 1 losses, 0 wins (need wins >= 2 * losses)",
+            "noise-aware: no usable A/A floor (no suite.jsonl.noise.json sidecar); "
+            "zero tolerance",
+        ]
+
+    def test_malformed_sidecar_runs_legacy_gate_with_reason(self, tmp_path):
+        full = self._full_suite(tmp_path)
+        self._write_sidecar(tmp_path, full, per_task_flip=[["h1", 0.5]])
+        report = self._validate(tmp_path, full)
+        assert report.decision_reasons == [
+            "evolved pass_rate 0.75 < baseline 1.00",
+            "per-task regression: 1 losses, 0 wins (need wins >= 2 * losses)",
+            "noise-aware: no usable A/A floor (per_task_flip is not an object); "
+            "zero tolerance",
+        ]
 
 
 class TestRoutingObservation:
@@ -881,7 +1059,7 @@ class TestAbstentionVerdict:
         target, inputs = self._inputs(tmp_path)
         validator = ClosedLoopValidator(_StubInstaller(target), self._TimeoutRunner(target))
         with patch.object(
-            ClosedLoopValidator, "_resolve_noise_tolerances", return_value=({"t1": 0.25}, 0.0),
+            ClosedLoopValidator, "_resolve_noise_tolerances", return_value=({"t1": 0.25}, 0.0, []),
         ), patch("evolution.validation.validator.decide", wraps=decide) as spy:
             validator.validate(inputs)
         assert spy.call_args.kwargs["per_task_tolerance"] == {"t1": 0.25}

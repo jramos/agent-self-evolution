@@ -1,5 +1,8 @@
 """A/A noise-floor probe: aggregation math + the calibrate_noise loop."""
 
+import json
+from pathlib import Path
+
 import pytest
 
 from evolution.validation.noise_calibration import (
@@ -7,43 +10,59 @@ from evolution.validation.noise_calibration import (
     aggregate_noise,
     calibrate_noise,
     load_noise_sidecar,
+    noise_floor_pass_count,
+    noise_sidecar_unusable_reason,
     noise_tolerances,
+    unmeasured_task_ids,
     write_noise_sidecar,
 )
+from evolution.validation.task import TaskSuite
 
 
 def test_noise_tolerances_from_sidecar():
     sidecar = {
         "per_task_flip": {"a": 0.375, "b": 0.0}, "mean_per_task_flip": 0.1875,
-        "is_degenerate": False,
+        "is_degenerate": False, "runs": 8,
     }
-    per_task, aggregate = noise_tolerances(sidecar)
+    per_task, aggregate = noise_tolerances(sidecar, task_ids=["a", "b"])
     assert per_task == {"a": 0.375, "b": 0.0}
     assert aggregate == pytest.approx(0.1875)
 
 
 def test_noise_tolerances_multiplier_scales():
-    sidecar = {"per_task_flip": {"a": 0.2}, "mean_per_task_flip": 0.2, "is_degenerate": False}
-    per_task, aggregate = noise_tolerances(sidecar, multiplier=2.0)
+    sidecar = {
+        "per_task_flip": {"a": 0.2}, "mean_per_task_flip": 0.2, "is_degenerate": False,
+        "runs": 5,
+    }
+    per_task, aggregate = noise_tolerances(sidecar, task_ids=["a"], multiplier=2.0)
     assert per_task == {"a": pytest.approx(0.4)}
     assert aggregate == pytest.approx(0.4)
 
 
 def test_degenerate_sidecar_yields_zero_tolerance():
-    sidecar = {"per_task_flip": {"a": 0.5}, "mean_per_task_flip": 0.5, "is_degenerate": True}
-    assert noise_tolerances(sidecar) == ({}, 0.0)
+    sidecar = {
+        "per_task_flip": {"a": 0.5}, "mean_per_task_flip": 0.5, "is_degenerate": True,
+        "runs": 8,
+    }
+    assert noise_tolerances(sidecar, task_ids=["a"]) == ({}, 0.0)
 
 
 def test_noise_floor_pass_count_sums_per_task_flip():
-    from evolution.validation.noise_calibration import noise_floor_pass_count
-    sidecar = {"per_task_flip": {"a": 0.375, "b": 0.0, "c": 0.5}, "mean_per_task_flip": 0.29}
-    assert noise_floor_pass_count(sidecar) == pytest.approx(0.875)
-    assert noise_floor_pass_count(sidecar, multiplier=2.0) == pytest.approx(1.75)
+    sidecar = {
+        "per_task_flip": {"a": 0.375, "b": 0.0, "c": 0.5}, "mean_per_task_flip": 0.29,
+        "runs": 8,
+    }
+    assert noise_floor_pass_count(sidecar, task_ids=["a", "b", "c"]) == pytest.approx(0.875)
+    assert noise_floor_pass_count(
+        sidecar, task_ids=["a", "b", "c"], multiplier=2.0,
+    ) == pytest.approx(1.75)
 
 
 def test_noise_floor_scoped_to_task_ids():
-    from evolution.validation.noise_calibration import noise_floor_pass_count
-    sidecar = {"per_task_flip": {"a": 0.375, "b": 0.0, "c": 0.5}, "mean_per_task_flip": 0.29}
+    sidecar = {
+        "per_task_flip": {"a": 0.375, "b": 0.0, "c": 0.5}, "mean_per_task_flip": 0.29,
+        "runs": 8,
+    }
     first_id = next(iter(sidecar["per_task_flip"]))
     assert noise_floor_pass_count(sidecar, task_ids=[first_id]) == pytest.approx(
         sidecar["per_task_flip"][first_id]
@@ -51,9 +70,175 @@ def test_noise_floor_scoped_to_task_ids():
 
 
 def test_noise_floor_pass_count_degenerate_is_zero():
-    from evolution.validation.noise_calibration import noise_floor_pass_count
-    sidecar = {"per_task_flip": {"a": 0.5, "b": 0.5}, "mean_per_task_flip": 0.5, "is_degenerate": True}
-    assert noise_floor_pass_count(sidecar) == 0.0
+    sidecar = {
+        "per_task_flip": {"a": 0.5, "b": 0.5}, "mean_per_task_flip": 0.5, "is_degenerate": True,
+        "runs": 8,
+    }
+    assert noise_floor_pass_count(sidecar, task_ids=["a", "b"]) == 0.0
+
+
+_SHA = "a" * 64
+_SHIPPED_SUITE = (
+    Path(__file__).resolve().parents[2] / "evolution" / "validation" / "suites"
+    / "claude_conventions.jsonl"
+)
+
+
+def _usable_sidecar(**overrides):
+    sidecar = {
+        "per_task_flip": {"a": 0.375}, "mean_per_task_flip": 0.375,
+        "is_degenerate": False, "suite_sha256": _SHA, "reps": 1, "runs": 8,
+        "agent_model": "haiku",
+    }
+    sidecar.update(overrides)
+    return sidecar
+
+
+def _reason(sidecar, *, suite_sha256=_SHA, reps=1, agent_model="haiku"):
+    return noise_sidecar_unusable_reason(
+        sidecar, suite_sha256=suite_sha256, reps=reps, agent_model=agent_model,
+    )
+
+
+class TestSidecarIdentity:
+    """A sidecar is used only for the suite, reps and agent model it measured."""
+
+    def test_matching_sidecar_is_usable(self):
+        assert _reason(_usable_sidecar()) is None
+
+    def test_degenerate(self):
+        assert _reason(_usable_sidecar(is_degenerate=True)) == (
+            "degenerate: the A/A probe mostly abstained"
+        )
+
+    def test_no_suite_sha(self):
+        sidecar = _usable_sidecar()
+        del sidecar["suite_sha256"]
+        assert _reason(sidecar) == "no suite_sha256 recorded"
+
+    def test_suite_sha_mismatch(self):
+        other = "b" * 64
+        assert _reason(_usable_sidecar(suite_sha256=other)) == (
+            f"measured on suite {'b' * 12}, gate runs suite {'a' * 12}"
+        )
+
+    def test_reps_missing(self):
+        sidecar = _usable_sidecar()
+        del sidecar["reps"]
+        assert _reason(sidecar) == "reps is not an integer"
+
+    def test_reps_mismatch(self):
+        assert _reason(_usable_sidecar(reps=1), reps=3) == (
+            "measured at reps=1, gate runs reps=3"
+        )
+
+    def test_runs_missing(self):
+        sidecar = _usable_sidecar()
+        del sidecar["runs"]
+        assert _reason(sidecar) == "runs is not a positive integer"
+
+    def test_model_mismatch(self):
+        assert _reason(_usable_sidecar(agent_model="haiku"), agent_model="sonnet") == (
+            "measured on agent model 'haiku', gate runs 'sonnet'"
+        )
+
+    def test_prefix_only_model_difference_is_usable(self):
+        sidecar = _usable_sidecar(agent_model="openai/gpt-5-mini")
+        assert _reason(sidecar, agent_model="gpt-5-mini") is None
+
+    @pytest.mark.parametrize(
+        "sidecar_model, gate_model", [(None, "sonnet"), ("haiku", None), ("", "sonnet")],
+    )
+    def test_model_unset_on_either_side_not_compared(self, sidecar_model, gate_model):
+        assert _reason(_usable_sidecar(agent_model=sidecar_model), agent_model=gate_model) is None
+
+    @pytest.mark.parametrize("sidecar", [[], [{"a": 0.375}], None])
+    def test_sidecar_not_an_object(self, sidecar):
+        assert _reason(sidecar) == "sidecar is not a JSON object"
+
+    @pytest.mark.parametrize("flips", [[], "a", [["a", 0.375]]])
+    def test_per_task_flip_not_an_object(self, flips):
+        assert _reason(_usable_sidecar(per_task_flip=flips)) == (
+            "per_task_flip is not an object"
+        )
+
+    @pytest.mark.parametrize("model", [7, ["haiku"]])
+    def test_agent_model_not_a_string(self, model):
+        assert _reason(_usable_sidecar(agent_model=model)) == "agent_model is not a string"
+
+    def test_no_verdict_accounting(self):
+        sidecar = _usable_sidecar()
+        del sidecar["is_degenerate"]
+        assert _reason(sidecar) == (
+            "no verdict accounting recorded (sidecar predates abstention tracking)"
+        )
+
+    def test_is_degenerate_not_a_bool(self):
+        assert _reason(_usable_sidecar(is_degenerate="false")) == (
+            "no verdict accounting recorded (sidecar predates abstention tracking)"
+        )
+
+    def test_shipped_sidecar_is_usable(self):
+        sidecar = json.loads(
+            _SHIPPED_SUITE.with_name(_SHIPPED_SUITE.name + NOISE_SIDECAR_SUFFIX).read_text()
+        )
+        assert noise_sidecar_unusable_reason(
+            sidecar,
+            suite_sha256=TaskSuite.from_jsonl(_SHIPPED_SUITE).sha256,
+            reps=1,
+            agent_model="haiku",
+        ) is None
+
+    @pytest.mark.parametrize("override, reason", [
+        ({"reps": True}, "reps is not an integer"),
+        ({"reps": 1.0}, "reps is not an integer"),
+        ({"runs": 0}, "runs is not a positive integer"),
+        ({"runs": True}, "runs is not a positive integer"),
+    ])
+    def test_malformed_reps_and_runs(self, override, reason):
+        assert _reason(_usable_sidecar(**override)) == reason
+
+
+class TestGatedRoster:
+    """Tolerances and the floor cover the gated task ids only."""
+
+    _FLIPS = {"t0": 0.5, "h1": 0.5, "h2": 0.0}
+
+    def _sidecar(self, flips=None):
+        return {
+            "per_task_flip": dict(flips if flips is not None else self._FLIPS),
+            "mean_per_task_flip": 0.0, "is_degenerate": False, "runs": 2,
+        }
+
+    def test_aggregate_over_gated_ids_only(self):
+        assert noise_tolerances(self._sidecar(), task_ids=["h1", "h2"]) == (
+            {"h1": 0.5, "h2": 0.0}, 0.25,
+        )
+
+    def test_unmeasured_gated_id_counts_zero(self):
+        sidecar = self._sidecar()
+        per_task, aggregate = noise_tolerances(sidecar, task_ids=["h1", "h9"])
+        assert per_task == {"h1": 0.5}
+        assert aggregate == 0.25
+        assert unmeasured_task_ids(sidecar, ["h1", "h9"]) == ["h9"]
+
+    def test_extra_sidecar_ids_never_count(self):
+        gated = ["h1", "h2"]
+        plain, extra = self._sidecar(), self._sidecar({**self._FLIPS, "zz": 0.5})
+        assert noise_tolerances(extra, task_ids=gated) == noise_tolerances(plain, task_ids=gated)
+        assert noise_floor_pass_count(extra, task_ids=gated) == noise_floor_pass_count(
+            plain, task_ids=gated,
+        ) == 0.5
+
+    def test_empty_or_disjoint_roster(self):
+        sidecar = self._sidecar()
+        assert noise_tolerances(sidecar, task_ids=[]) == ({}, 0.0)
+        assert noise_floor_pass_count(sidecar, task_ids=[]) == 0.0
+        assert noise_tolerances(sidecar, task_ids=["q"]) == ({}, 0.0)
+        assert noise_floor_pass_count(sidecar, task_ids=["q"]) == 0.0
+        assert unmeasured_task_ids(sidecar, ["q"]) == ["q"]
+
+
 from evolution.validation.report import (
     PhaseResult,
     TaskResult,
