@@ -392,7 +392,7 @@ sequenceDiagram
     CLI->>Val: validate_growth_with_quality on description chars (not full manifest)
     Val-->>CLI: pass
     CLI->>FS: write evolved_manifest.json + baseline_manifest.json + metrics.json + gate_decision.json
-    Note over CLI,FS: --apply rewrites the source manifest in place via ToolSource.apply_evolved (preserves every non-target tool's description + inputSchema + _evolution_metadata)
+    Note over CLI,FS: --apply rewrites the source manifest in place via ToolSource.apply_evolved, only if the selector surface still matches the scored one (preserves every other byte; a mismatch is recorded in deploy_target and exits 4)
 ```
 
 `gate_decision.json` adds `artifact_type: "tool_description"`, `target_tool`, `manifest_neighbor_count`, and `sentinel_failures` (the count of reflection-LM outputs the proposer rejected for failing sentinel preservation).
@@ -551,7 +551,7 @@ The prompt-section analog of Workflow 9 (tool descriptions), but **purely behavi
 
 - **Integration is in-place splice-and-restore**, not an MCP manifest rewrite or a copied skill directory. The target is a single named string constant inside the user's `prompt_builder.py`; the harness backs it up byte-for-byte and restores it on exit.
 - **The deploy gate is closed-loop pass-rate / win-loss**, not a paired-bootstrap confidence interval. Decision = pass-rate no-regression + `n_wins >= 2 * n_losses` (the `ClosedLoopValidator.decide` rule), all behavioral.
-- **PR automation is deferred.** `--create-pr` is recorded as `skipped`; deploy means `--apply` writes the evolved section into `prompt_builder.py` in place, and the user opens a PR by hand.
+- **PR automation is deferred.** `--create-pr` is recorded as `skipped`; deploy means `--apply` writes the evolved section into `prompt_builder.py` in place (refused, exit 4, if the live section changed since the run read it), and the user opens a PR by hand.
 
 ```bash
 python -m evolution.prompts.evolve_prompt_section \
@@ -753,7 +753,7 @@ sequenceDiagram
     end
 ```
 
-The runner records each `claude -p` invocation's `total_cost_usd` against the shared `CostLedger` and enforces `--max-cost-usd` eagerly (convention scoring makes no in-process LM call, so the cost guard fires in the runner rather than at a `BaseLM` boundary). The deploy gate is the same `ClosedLoopValidator.validate` over the holdout with its own backup/restore + flock, and `--create-pr` is still `skipped` (deferred for prompt sections); `--apply` is the only write to the user's CLAUDE.md, splicing the evolved region back in via `ClaudeCodePromptSource.write` (other bytes preserved; a fresh block is appended if the markers are absent).
+The runner records each `claude -p` invocation's `total_cost_usd` against the shared `CostLedger` and enforces `--max-cost-usd` eagerly (convention scoring makes no in-process LM call, so the cost guard fires in the runner rather than at a `BaseLM` boundary). The deploy gate is the same `ClosedLoopValidator.validate` over the holdout with its own backup/restore + flock, and `--create-pr` is still `skipped` (deferred for prompt sections); `--apply` is the only write to the user's CLAUDE.md, splicing the evolved region back in via `ClaudeCodePromptSource.write` (other bytes preserved; a fresh block is appended if the markers are absent). It first re-reads the region and refuses, exiting 4, if it changed since the run read it; a region that was absent at read time must still be absent.
 
 **Where the headroom is.** As with the Hermes backend, generic disciplines saturate. The convention suite targets project-specific commands the base agent cannot guess (custom `bin/check` / `bin/run` / `bin/fmt` / `bin/lint` wrappers) — inert in the base prompt by construction, yet temptable toward the default tool — which is where an evolved CLAUDE.md region has room to move the behavior.
 
@@ -870,3 +870,5 @@ The scan is free and schedulable; the attempt is the only step that spends and *
 | Prompt-section saturated baseline, non-interactive | `decision="denied"` `gate_decision.json`; GEPA never runs (override with `--force-saturation-check`, not available when `--saturation-ceiling` is set) | `gate_decision.json` (`saturation_band`) |
 | Prompt-section closed-loop gate rejects | `decision="reject"` `reason="closed_loop_gate"`; section not applied | `gate_decision.json` (`closed_loop` block) |
 | Prompt-section `--create-pr` | recorded as `skipped` (PR automation deferred); use `--apply` + manual PR | `gate_decision.json` (`pr_created` block) |
+| Deploy target changed since the run read it (`--apply`), or `origin/<base>` differs from the scored baseline (`--create-pr`) | nothing written; `decision` stays `deploy`, `deploy_target.refused: true`, exit 4 (a `--create-pr` refusal, `base_changed`, also exits 4 for skill, tool and code); evolved and baseline files kept | `gate_decision.json` (`deploy_target`, `pr_created`) |
+| Python `*_SCHEMA` tool source with `--create-pr` | PR `skipped` (`pr_unsupported_source`); use `--apply` + manual PR | `gate_decision.json` (`pr_created`) |
