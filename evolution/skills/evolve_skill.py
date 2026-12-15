@@ -32,6 +32,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from evolution.core.config import EvolutionConfig
+from evolution.core import config as core_config
 from evolution.core.auth_check import preflight as _preflight_lm_credentials
 from evolution.core.abstention import abstained_task_reps
 from evolution.core.saturation_check import (
@@ -389,8 +390,8 @@ def _default_gepa_runner(
     reflection_minibatch_size: int = 3,
     gepa_acceptance: str = "improvement_or_equal",
 ):
-    # max_tokens=32000 satisfies DSPy's reasoning-model floor of 16000
-    # (DSPy raises ValueError below that).
+    # core_config.REFLECTION_MAX_TOKENS must stay at or above DSPy's
+    # reasoning-model floor of 16000 (DSPy raises ValueError below that).
     reflection_lm_model = reflection_model or optimizer_model
     _reflection_lm = resolve_default_lm(role="reflection", explicit_model=reflection_lm_model)
     optimizer = dspy.GEPA(
@@ -401,7 +402,7 @@ def _default_gepa_runner(
         reflection_lm=instantiate_lm(
             _reflection_lm,
             temperature=1.0,
-            max_tokens=32000,
+            max_tokens=core_config.REFLECTION_MAX_TOKENS,
             cache=False,
             # 300s ≈ 3x the longest observed legitimate gpt-5-mini call.
             # num_retries=2 caps worst-case wall at 10min — preferable to
@@ -2728,7 +2729,7 @@ def evolve(
     default=None,
     help="Model for the GEPA reflection LM (the LM the instruction proposer "
     "calls). DSPy's GEPA docstring recommends gpt-5-class reasoning models. "
-    "Reasoning models require max_tokens >= 16000 (we set 32000). "
+    f"Reasoning models require max_tokens >= 16000 (we set {core_config.REFLECTION_MAX_TOKENS}). "
     "When unset, falls back to --optimizer-model.",
 )
 @click.option(

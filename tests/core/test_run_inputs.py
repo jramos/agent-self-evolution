@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import evolution.core.config as core_config
 from evolution.core.config import EvolutionConfig
 from evolution.core.hermes_provider import resolved_lms_dump
 from evolution.core.run_inputs import build_run_inputs
@@ -19,6 +20,19 @@ def _fake_config() -> EvolutionConfig:
 
 
 class TestBuildRunInputs:
+    def test_run_inputs_records_reflection_budget(self, monkeypatch):
+        monkeypatch.setattr(core_config, "REFLECTION_MAX_TOKENS", 40000)
+        result = build_run_inputs(
+            config=_fake_config(),
+            iterations=10,
+            optimizer_model="openai/gpt-4.1",
+            quality_gate_preset="default",
+            eval_source="synthetic",
+            gepa_acceptance="improvement_or_equal",
+            create_pr=False,
+        )
+        assert result["reflection_max_tokens"] == 40000
+
     def test_skill_side_shape(self):
         config = _fake_config()
         result = build_run_inputs(
@@ -43,6 +57,7 @@ class TestBuildRunInputs:
             "eval_source",
             "gepa_acceptance",
             "create_pr",
+            "reflection_max_tokens",
         }
         assert result["gepa_acceptance"] == "improvement_or_equal"
         assert result["create_pr"] is False
@@ -76,6 +91,7 @@ class TestBuildRunInputs:
             "create_pr",
             "fitness_profile",
             "enable_confusable_bucket",
+            "reflection_max_tokens",
         }
         assert result["gepa_acceptance"] == "strict_improvement"
         assert result["fitness_profile"] == "balanced"

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from evolution.validation.task import TaskSuite
 
 from evolution.core.config import EvolutionConfig
+from evolution.core import config as core_config
 from evolution.core.auth_check import preflight as _preflight_lm_credentials
 from evolution.core.abstention import abstained_task_reps
 from evolution.core.saturation_check import (
@@ -1050,7 +1051,7 @@ def evolve(
             reflection_lm = instantiate_lm(
                 _reflection_lm,
                 temperature=1.0,
-                max_tokens=32000,
+                max_tokens=core_config.REFLECTION_MAX_TOKENS,
                 cache=False,
                 request_timeout=300,
                 num_retries=2,

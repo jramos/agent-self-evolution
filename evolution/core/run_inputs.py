@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from evolution.core import config as core_config
 from evolution.core.config import EvolutionConfig
 from evolution.core.hermes_provider import resolved_lms_dump
 
@@ -44,6 +45,7 @@ def build_run_inputs(
         "eval_source": eval_source,
         "gepa_acceptance": gepa_acceptance,
         "create_pr": create_pr,
+        "reflection_max_tokens": core_config.REFLECTION_MAX_TOKENS,
     }
     if fitness_profile is not None:
         run_inputs["fitness_profile"] = fitness_profile

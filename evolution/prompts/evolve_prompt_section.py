@@ -39,6 +39,7 @@ from rich.panel import Panel
 
 from evolution.core.abstention import abstained_reps, abstained_task_reps
 from evolution.core.config import EvolutionConfig
+from evolution.core import config as core_config
 from evolution.core.deploy_target import (
     EXIT_DEPLOY_TARGET_CHANGED,
     DeployRefused,
@@ -718,7 +719,7 @@ def evolve_prompt_section(
     )
     reflection_lm = instantiate_lm(
         _reflection_rlm,
-        temperature=1.0, max_tokens=32000, cache=False,
+        temperature=1.0, max_tokens=core_config.REFLECTION_MAX_TOKENS, cache=False,
         request_timeout=300, num_retries=2,
     )
 
