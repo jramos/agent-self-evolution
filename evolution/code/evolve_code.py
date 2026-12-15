@@ -24,7 +24,13 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
-from evolution.code.gate import DEFAULT_FLOOR_PATHS, GATE_SCHEMA_VERSION, run_code_gate
+from evolution.code.gate import (
+    DEFAULT_FLOOR_PATHS,
+    GATE_SCHEMA_VERSION,
+    _expect_source,
+    run_code_gate,
+)
+from evolution.code.outcomes import RunOutcomes
 from evolution.code.repair import RepairEngine, build_dspy_proposer
 from evolution.code.trace import build_repair_trace, containment_of, write_repair_trace
 from evolution.core.sandbox import require_sandbox_or_fail
@@ -269,15 +275,28 @@ def main(
                       f"({package} resolves from worktree)")
 
         baseline = env.run_test(visible_test)
-        if baseline.passed:
+        b = baseline.outcomes or RunOutcomes(recorded=False, process_exit=baseline.exit_code)
+        if b.deselected:
+            # A failing test the repo's own options deselect would otherwise read
+            # as "already passes", or as a target the repair can never observe.
+            console.print(f"[red]✗ visible test is filtered by the repo's pytest options: "
+                          f"{escape(str(sorted(b.deselected)[:6]))} deselected; repair cannot "
+                          f"target a test it does not run[/red]")
+            raise SystemExit(2)
+        if b.clean_pass and b.passed:
             console.print(f"[yellow]Visible test already passes at {base_ref}; "
                           f"nothing to repair.[/yellow]")
             raise SystemExit(0)
-        if baseline.exit_code != 1:
-            # exit 1 == tests ran and failed (a real bug to repair). Anything
-            # else (5=nothing collected, 2/3/4=interrupted/internal/usage error)
-            # means the visible test didn't run cleanly — repairing against it
-            # would chase a phantom bug. Abort with the cause, don't proceed.
+        if b.clean_pass:
+            console.print("[red]✗ visible test did not run: every test was skipped or "
+                          "xfailed[/red]")
+            raise SystemExit(2)
+        if not (b.complete and b.process_exit == 1):
+            # Only a complete exit 1, whose recorded failures account for the
+            # exit, is a real bug to repair. Anything else (nothing collected, a
+            # collection error, an interrupted run, an exit the record does not
+            # explain) means the visible test didn't run cleanly — repairing
+            # against it would chase a phantom bug. Abort with the cause.
             console.print(f"[red]✗ visible test did not run cleanly "
                           f"(pytest exit {baseline.exit_code}); fix the test path/"
                           f"collection before repairing.[/red]")
@@ -317,9 +336,12 @@ def main(
         pending = COST_LEDGER.abort_exception()
         if pending is not None:
             abort_on_cost(pending)
-        console.print(f"  repair {'[green]fixed[/green]' if result.fixed else '[red]failed[/red]'}"
-                      f" after {len(result.rounds)} round(s)"
-                      + (f" (round {result.fixed_round})" if result.fixed else ""))
+        if result.refusal:
+            console.print(f"  [red]✗ {escape(result.refusal)}[/red]")
+        else:
+            status = "[green]fixed[/green]" if result.fixed else "[red]failed[/red]"
+            console.print(f"  repair {status} after {len(result.rounds)} round(s)"
+                          + (f" (round {result.fixed_round})" if result.fixed else ""))
 
         gate = run_code_gate(
             env, tool_relpath=tool_relpath, visible_test_relpath=visible_test,
@@ -349,11 +371,16 @@ def main(
                     os.environ["WORKTREE_PATH"] = prior
             block["is_full_suite"] = True
             gate.decision["full_suite"] = block
-            if not block["passed"]:
+            # The hook runs arbitrary commands in the worktree, so its verdict only
+            # covers the repair if the repaired source is still what is on disk.
+            changed = _expect_source(env, tool_relpath, result.final_source,
+                                     "after full-suite benchmark", gate.decision["guards"])
+            if changed or not block["passed"]:
                 gate.deploy = False
+                gate.reason = changed or "full-suite benchmark failed"
                 gate.decision["decision"] = "reject"
-                gate.decision["downgraded_from"] = "deploy"  # gate passed; full suite didn't
-                gate.decision["reason"] = "full-suite benchmark failed"
+                gate.decision["downgraded_from"] = "deploy"  # the gate passed; this tier did not
+                gate.decision["reason"] = gate.reason
 
         final_diff = env.diff()
         gate.decision["cost_summary"] = COST_LEDGER.summary()

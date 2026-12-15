@@ -6,13 +6,23 @@ ledger, resume, stratification, and futility-stop logic deterministically.
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
-from evolution.code.campaign import Skip, main, run_campaign
+from evolution.code import campaign as camp
+from evolution.code.campaign import (
+    LedgerSchemaMismatch,
+    Skip,
+    check_ledger_schema,
+    main,
+    run_campaign,
+)
 from evolution.code.campaign_report import OrganismResult
 from evolution.code.harvest import Candidate, stratify
+from tests.code.conftest import make_outcomes
 
 
 def _cands(n, tool="tools/t.py"):
@@ -123,7 +133,152 @@ class TestCampaignOrchestration:
         assert saved["unpriced_model"] == "qwen3-8b"
 
 
+class TestRunOrganism:
+    """Organism setup and gating, with the worktree and git replaced."""
+
+    _C = Candidate("tools/t.py", "tests/tools/test_t.py", "f" * 40, "p" * 40)
+
+    def _run(self, monkeypatch, established, gate=None):
+        class _Env:
+            def assert_authoritative(self, *a, **k): ...
+            def destroy(self): ...
+            def write_tool(self, *a, **k): ...
+
+        class _Engine:
+            def repair(self, *a, **k):
+                return object()
+
+        monkeypatch.setattr(camp, "_git_show", lambda *a, **k: "def add(a, b): return a\n")
+        monkeypatch.setattr(camp.WorktreeEnv, "create",
+                            classmethod(lambda cls, *a, **k: _Env()))
+        monkeypatch.setattr(camp, "establish_organism", lambda *a, **k: established)
+        if gate is not None:
+            monkeypatch.setattr(camp, "run_code_oracle_gate", gate)
+        return camp.run_organism(Path("/repo"), self._C, _Engine(), seeds=1,
+                                 base_python=None)
+
+    def test_organism_whose_bug_tests_the_oracle_never_passes_is_not_valid(self, monkeypatch):
+        oracle = make_outcomes(0, {"t::a": "skipped"})
+
+        assert self._run(monkeypatch, ((), oracle)) == Skip("not_valid")
+
+    def test_oracle_outcomes_reach_the_gate(self, monkeypatch):
+        oracle = make_outcomes(0, {"t::a": "passed"})
+        seen = []
+
+        def gate(env, **kw):
+            seen.append(kw)
+            return SimpleNamespace(deploy=True)
+
+        result = self._run(monkeypatch, (("t::a",), oracle), gate=gate)
+
+        assert result.seeds == [True]
+        assert seen[0]["oracle_outcomes"] is oracle
+        assert seen[0]["bug_tests"] == ("t::a",)
+        assert "oracle_failures" not in seen[0]
+
+
+class TestLedgerSchema:
+    def _legacy(self, out):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "campaign_ledger.jsonl").write_text(json.dumps(
+            {"fix_sha": "sha000", "tool": "tools/t.py", "status": "not_valid"}) + "\n")
+
+    def test_rows_carry_the_gate_schema_version(self, tmp_path):
+        canned = {
+            "sha000": OrganismResult("tools/t.py", "sha000", [True, True, True]),
+            "sha001": Skip("not_valid"),
+        }
+        run_campaign(Path("/unused"), output_dir=tmp_path, stages=(),
+                     candidates=_cands(2), organism_runner=lambda c: canned[c.fix_sha])
+        rows = [json.loads(l) for l in
+                (tmp_path / "campaign_ledger.jsonl").read_text().splitlines()]
+        assert len(rows) == 2
+        assert all(r["gate_schema_version"] == "2" for r in rows)
+
+    def test_legacy_ledger_is_refused(self, tmp_path):
+        import pytest
+
+        self._legacy(tmp_path)
+        calls = []
+        with pytest.raises(LedgerSchemaMismatch, match="gate schema 1"):
+            run_campaign(Path("/unused"), output_dir=tmp_path, stages=(),
+                         candidates=_cands(2),
+                         organism_runner=lambda c: calls.append(c))
+        assert calls == []
+
+    def test_same_version_ledger_resumes(self, tmp_path):
+        calls = []
+
+        def runner(c):
+            calls.append(c.fix_sha)
+            return Skip("not_valid")
+
+        for _ in range(2):
+            run_campaign(Path("/unused"), output_dir=tmp_path, stages=(),
+                         candidates=_cands(1), organism_runner=runner)
+        assert calls == ["sha000"]
+
+    def test_swebench_style_call_over_legacy_ledger_is_refused(self, tmp_path):
+        import pytest
+
+        self._legacy(tmp_path)
+        with pytest.raises(LedgerSchemaMismatch):
+            run_campaign(tmp_path, output_dir=tmp_path, candidates=_cands(1),
+                         organism_runner=lambda c: Skip("not_valid"))
+
+    def _ledger(self, out, *lines):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "campaign_ledger.jsonl").write_text("\n".join(lines) + "\n")
+
+    _ROW = json.dumps({"fix_sha": "sha000", "tool": "tools/t.py", "status": "not_valid",
+                       "gate_schema_version": "2"})
+
+    def test_a_legacy_row_after_a_versioned_one_is_refused(self, tmp_path):
+        self._ledger(tmp_path, self._ROW, json.dumps(
+            {"fix_sha": "sha001", "tool": "tools/t.py", "status": "not_valid"}))
+        with pytest.raises(LedgerSchemaMismatch, match="gate schema 1"):
+            check_ledger_schema(tmp_path)
+
+    @pytest.mark.parametrize("bad", ['{"fix_sha": "sha001"', "[1, 2]", '"row"'],
+                             ids=["torn", "array", "string"])
+    def test_an_unreadable_row_is_refused_by_line(self, tmp_path, bad):
+        self._ledger(tmp_path, self._ROW, bad)
+        with pytest.raises(LedgerSchemaMismatch,
+                           match="line 2 is unreadable.*start a new --output-dir"):
+            check_ledger_schema(tmp_path)
+
+    def test_blank_lines_are_skipped_and_the_ledger_resumes(self, tmp_path):
+        self._ledger(tmp_path, "", self._ROW, "   ")
+        calls = []
+
+        run_campaign(Path("/unused"), output_dir=tmp_path, stages=(), candidates=_cands(1),
+                     organism_runner=lambda c: calls.append(c))
+
+        assert calls == []
+
+    def test_a_numeric_version_matches_its_string(self, tmp_path):
+        self._ledger(tmp_path, json.dumps({"fix_sha": "sha000", "tool": "tools/t.py",
+                                           "status": "not_valid", "gate_schema_version": 2}))
+        check_ledger_schema(tmp_path)
+
+
 class TestCampaignCli:
+    def test_legacy_ledger_exits_two_before_any_model(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "campaign_ledger.jsonl").write_text(json.dumps(
+            {"fix_sha": "sha000", "tool": "tools/t.py", "status": "not_valid"}) + "\n")
+        with patch("evolution.code.campaign.resolve_default_lm") as lm, \
+             patch("evolution.code.campaign.run_campaign") as campaign:
+            res = CliRunner().invoke(main, [
+                "--repo", str(tmp_path), "--output-dir", str(out),
+            ], env={"COLUMNS": "200"})
+        lm.assert_not_called()
+        campaign.assert_not_called()
+        assert res.exit_code == 2, res.output
+        assert "gate schema 1" in res.output
+
     def test_refused_hermes_profile_exits_two_before_harvest(self, tmp_path):
         root = Path.home() / ".hermes"
         root.mkdir(parents=True)

@@ -75,3 +75,27 @@ def test_cli_refusal_exits_two(tmp_path):
     assert "--allow-unpriced-models" in res.output
     assert isinstance(res.exception, SystemExit)
     assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_cli_legacy_ledger_exits_two_before_any_runner(tmp_path):
+    import json
+    from unittest.mock import MagicMock, patch
+
+    from click.testing import CliRunner
+
+    from evolution.code.swebench.campaign import main
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "campaign_ledger.jsonl").write_text(json.dumps(
+        {"fix_sha": "sha000", "tool": "tools/t.py", "status": "not_valid"}) + "\n")
+    mocks = {name: MagicMock() for name in (
+        "load_single_file_lite", "build_swebench_runner", "resolve_default_lm",
+        "run_campaign")}
+    with patch.multiple("evolution.code.swebench.campaign", **mocks):
+        res = CliRunner().invoke(main, ["--max-cost-usd", "5", "--output-dir", str(out)],
+                                 env={"COLUMNS": "200"})
+    assert res.exit_code == 2, res.output
+    assert "gate schema 1" in res.output
+    for m in mocks.values():
+        m.assert_not_called()

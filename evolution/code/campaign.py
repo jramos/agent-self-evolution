@@ -24,10 +24,10 @@ from rich.console import Console
 from rich.markup import escape
 
 from evolution.code.campaign_report import OrganismResult, build_report, wilson_lower
-from evolution.code.gate import run_code_oracle_gate
+from evolution.code.gate import GATE_SCHEMA_VERSION, run_code_oracle_gate
 from evolution.code.harvest import (
     Candidate,
-    _failures,
+    establish_organism,
     harvest_candidates,
     stratify,
 )
@@ -54,6 +54,35 @@ PROPOSER_MAX_TOKENS = 32000
 MAX_TOOL_CHARS = 80000
 
 
+class LedgerSchemaMismatch(ValueError):
+    """The ledger holds rows judged under a different gate schema."""
+
+
+def check_ledger_schema(output_dir: Path) -> None:
+    """Refuse a ledger any of whose rows was judged under another gate schema. A
+    row with no version predates the field and is schema 1."""
+    ledger_path = output_dir / "campaign_ledger.jsonl"
+    if not ledger_path.exists():
+        return
+    for n, line in enumerate(ledger_path.read_text().splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if not isinstance(row, dict):
+            raise LedgerSchemaMismatch(
+                f"{ledger_path} line {n} is unreadable as a ledger row, so the gate schema "
+                f"it was judged under is unknown; start a new --output-dir.")
+        version = str(row.get("gate_schema_version", "1"))
+        if version != GATE_SCHEMA_VERSION:
+            raise LedgerSchemaMismatch(
+                f"{ledger_path} holds rows judged under gate schema {version}; this gate "
+                f"is schema {GATE_SCHEMA_VERSION}. Resuming would mix two decision rules "
+                "in one estimate. Start a new --output-dir.")
+
+
 @dataclass
 class Skip:
     """A candidate that yielded no organism, with the reason (for the ledger)."""
@@ -78,7 +107,7 @@ def run_organism(
     verify each against the oracle. Returns a :class:`Skip` (with reason) when the
     candidate yields no organism: source missing, too large for a whole-file
     rewrite, worktree setup failed, a test run that established nothing
-    (``run_inconclusive``), or the parent doesn't fail anything the fix passes
+    (``run_inconclusive``), or the parent fails nothing the fix ran and passed
     (not a clean single-tool bug)."""
     parent_src = _git_show(repo, f"{c.parent_sha}:{c.tool_path}")
     if parent_src is None:
@@ -100,10 +129,8 @@ def run_organism(
         return Skip("worktree_failed")
     try:
         env.assert_authoritative(c.tool_path.split("/")[0])
-        # Oracle (fix) is on disk at fix_sha → its own failures are env-flaky tests.
-        oracle_failures = frozenset(_failures(env, c.test_path))
-        env.write_tool(c.tool_path, parent_src)
-        bug_tests = tuple(sorted(set(_failures(env, c.test_path)) - oracle_failures))
+        # The oracle (fix) is on disk at fix_sha; its run is the reference.
+        bug_tests, oracle = establish_organism(env, c.tool_path, c.test_path, parent_src)
         if not bug_tests:
             return Skip("not_valid")
         seed_results: list[bool] = []
@@ -113,7 +140,7 @@ def run_organism(
             try:
                 gate = run_code_oracle_gate(
                     env, tool_relpath=c.tool_path, test_relpath=c.test_path,
-                    bug_tests=bug_tests, oracle_failures=oracle_failures,
+                    bug_tests=bug_tests, oracle_outcomes=oracle,
                     base_src=parent_src, repair_result=repair,
                 )
                 seed_results.append(bool(gate.deploy))
@@ -174,11 +201,14 @@ def run_campaign(
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    check_ledger_schema(output_dir)
     ledger_path = output_dir / "campaign_ledger.jsonl"
     done: set[str] = set()
     organisms: list[OrganismResult] = []
     if ledger_path.exists():
         for line in ledger_path.read_text().splitlines():
+            if not line.strip():
+                continue
             row = json.loads(line)
             done.add(row["fix_sha"])
             if row.get("status") == "organism":
@@ -229,7 +259,7 @@ def run_campaign(
 
     def _append(row: dict) -> None:
         with ledger_path.open("a") as fh:
-            fh.write(json.dumps(row) + "\n")
+            fh.write(json.dumps({**row, "gate_schema_version": GATE_SCHEMA_VERSION}) + "\n")
 
     aborted = False
     abort_fields: dict = {}
@@ -323,6 +353,11 @@ def main(repo_root, max_organisms, seeds, repair_rounds, max_per_tool, max_tool_
     if output_dir is None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_dir = Path("output") / "code_campaign" / ts
+    try:
+        check_ledger_schema(Path(output_dir))
+    except LedgerSchemaMismatch as exc:
+        console.print(f"[red]✗ Gate schema:[/red] {escape(str(exc))}")
+        raise SystemExit(2)
     try:
         run_campaign(repo_root, output_dir=Path(output_dir), max_organisms=max_organisms,
                      seeds=seeds, max_rounds=repair_rounds, max_per_tool=max_per_tool,

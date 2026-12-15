@@ -15,6 +15,7 @@ from rich.markup import escape
 
 from evolution.code.campaign import Skip, run_organism
 from evolution.code.campaign_report import OrganismResult
+from evolution.code.gate import GATE_SCHEMA_VERSION
 from evolution.code.harvest import Candidate
 from evolution.monitor.sentinel import RepairCandidate
 
@@ -89,7 +90,8 @@ def attempt_candidates(
             res = organism_runner(repo, c)
         except CostCeilingExceeded as exc:
             if row is not None:
-                row["attempt"] = {"status": "cost_ceiling", "abort_reason": exc.reason}
+                row["attempt"] = {"status": "cost_ceiling", "abort_reason": exc.reason,
+                                  "gate_schema_version": GATE_SCHEMA_VERSION}
                 if exc.model is not None:
                     row["attempt"]["unpriced_model"] = exc.model
             if console is not None:
@@ -101,7 +103,7 @@ def attempt_candidates(
         else:
             attempt = {"status": res.reason if isinstance(res, Skip) else "not_valid"}
         if row is not None:
-            row["attempt"] = attempt
+            row["attempt"] = {**attempt, "gate_schema_version": GATE_SCHEMA_VERSION}
         if console is not None:
             console.print(f"  attempted {rc.tool_path.split('/')[-1]}@{rc.fix_sha[:8]}: "
                           f"{attempt}")

@@ -16,7 +16,13 @@ import click
 from rich.console import Console
 from rich.markup import escape
 
-from evolution.code.campaign import PROPOSER_MAX_TOKENS, Skip, run_campaign
+from evolution.code.campaign import (
+    PROPOSER_MAX_TOKENS,
+    LedgerSchemaMismatch,
+    Skip,
+    check_ledger_schema,
+    run_campaign,
+)
 from evolution.code.harvest import stratify
 from evolution.code.campaign_report import OrganismResult
 from evolution.code.gate import run_code_oracle_gate
@@ -125,6 +131,11 @@ def main(max_organisms, stages, seeds, repair_rounds, max_cost_usd, allow_unpric
     logging.basicConfig(level=logging.INFO)
     output_dir = Path(output_dir or Path("output") / "swebench_campaign" /
                       datetime.now().strftime("%Y%m%d_%H%M%S"))
+    try:
+        check_ledger_schema(output_dir)
+    except LedgerSchemaMismatch as exc:
+        console.print(f"[red]✗ Gate schema:[/red] {escape(str(exc))}")
+        raise SystemExit(2)
     output_dir.mkdir(parents=True, exist_ok=True)
     instances = load_single_file_lite(limit=limit_instances)
     excluded = {r.strip() for r in exclude_repos.split(",") if r.strip()}
