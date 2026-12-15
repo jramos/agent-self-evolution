@@ -6,6 +6,8 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from evolution.orchestrator.run import reconcile, run_pipeline
 from evolution.orchestrator.spec import PhaseSpec, RunSpec
 
@@ -53,6 +55,33 @@ class TestReconcile:
 
     def test_gate_without_decision_key_recorded_as_unknown(self):
         assert reconcile({}, 0) == ("passed", "unknown")
+
+    def test_refused_deploy_target_fails(self):
+        gate = {"decision": "deploy", "deploy_target": {"refused": True}}
+        assert reconcile(gate, 4) == ("failed", "deploy")
+
+    @pytest.mark.parametrize("extra", [{}, {"deploy_target": None}, {"deploy_target": {}}])
+    def test_missing_or_null_deploy_target_passes(self, extra):
+        assert reconcile({"decision": "deploy", **extra}, 0) == ("passed", "deploy")
+
+    def test_errored_deploy_write_fails(self):
+        gate = {"decision": "deploy", "deploy_target": {
+            "refused": False,
+            "checks": [{"writer": "create_pr", "result": "matched"},
+                       {"writer": "apply", "result": "error", "reason": "OSError: x"}],
+        }}
+        assert reconcile(gate, 1) == ("failed", "deploy")
+
+    @pytest.mark.parametrize("result", ["matched", "skipped"])
+    def test_matched_or_skipped_checks_pass(self, result):
+        gate = {"decision": "deploy", "deploy_target": {
+            "refused": False, "checks": [{"writer": "apply", "result": result}]}}
+        assert reconcile(gate, 0) == ("passed", "deploy")
+
+    @pytest.mark.parametrize("checks", [None, "error", {"result": "error"}, ["error", None]])
+    def test_malformed_checks_do_not_crash(self, checks):
+        gate = {"decision": "deploy", "deploy_target": {"refused": False, "checks": checks}}
+        assert reconcile(gate, 0) == ("passed", "deploy")
 
 
 def _spec(*phases):
@@ -223,3 +252,32 @@ class TestSequencer:
                                clock=_CLOCK)
         assert summary["phases"][0]["status"] == "failed"  # not the stale deploy gate
         assert summary["deployable"] == []
+
+
+_REFUSED = (4, {"decision": "deploy", "deploy_target": {"refused": True}})
+
+
+class TestRefusedDeployTarget:
+    def test_refused_phase_halts_stop_on_error(self, tmp_path):
+        spec = _spec(
+            PhaseSpec("skills", "demo", {}),
+            PhaseSpec("tools", "demo", {"manifest": "m.json"}),
+        )
+        runner = make_runner({"skills-demo": _REFUSED})
+        summary = run_pipeline(spec, run_root=tmp_path, phase_runner=runner,
+                               stop_on_error=True, clock=_CLOCK)
+        assert len(runner.calls) == 1
+        assert summary["stopped_early"] is True
+
+    def test_refused_phase_is_rerun_on_resume(self, tmp_path):
+        spec = _spec(
+            PhaseSpec("skills", "demo", {}),
+            PhaseSpec("tools", "demo", {"manifest": "m.json"}),
+        )
+        run_pipeline(spec, run_root=tmp_path,
+                     phase_runner=make_runner({"skills-demo": _REFUSED}), clock=_CLOCK)
+        second = make_runner()
+        run_pipeline(spec, run_root=tmp_path, phase_runner=second,
+                     resume=True, clock=_CLOCK)
+        assert len(second.calls) == 1
+        assert "--skill" in second.calls[0]

@@ -80,7 +80,22 @@ def reconcile(gate: dict | None, exit_code: int) -> tuple[str, str]:
         return "aborted", decision  # e.g. cost-ceiling → halts
     if decision == "denied":
         return "denied", decision  # saturation no-headroom → does NOT halt
+    if _deploy_write_failed(gate.get("deploy_target")):
+        # The gate passed but the requested write did not land: halts under
+        # --stop-on-error; rerun on resume.
+        return "failed", decision
     return "passed", decision  # deploy | reject | dry_run
+
+
+def _deploy_write_failed(block: object) -> bool:
+    if not isinstance(block, dict):
+        return False
+    if block.get("refused") is True:
+        return True
+    checks = block.get("checks")
+    if not isinstance(checks, list):
+        return False
+    return any(isinstance(c, dict) and c.get("result") == "error" for c in checks)
 
 
 def _row(*, run_id, spec_index, ps: PhaseSpec, status, decision, exit_code,
