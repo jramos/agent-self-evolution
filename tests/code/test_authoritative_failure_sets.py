@@ -88,6 +88,8 @@ def test_oracle_gate_cannot_certify_a_timed_out_run(tmp_path, monkeypatch):
     env = _StubEnv(tmp_path, TestRun(passed=False, output="pytest timed out after 600s",
                                      duration_seconds=600.0, exit_code=None,
                                      outcomes=RunOutcomes(recorded=False, process_exit=None)))
+    (env.worktree / "tools").mkdir()
+    env.write_tool("tools/calc.py", _WRONG_REPAIR)
     with pytest.raises(WorktreeError, match="established nothing"):
         gate_mod.run_code_oracle_gate(
             env,
@@ -328,6 +330,8 @@ def test_the_floors_are_deliberately_stricter_than_the_seam(tmp_path):
                   outcomes=make_outcomes(2, {}, roster=(),
                                          collect_errors=("tests/tools/test_optional.py",)))
     env = _StubEnv(tmp_path, run)
+    (env.worktree / "tools").mkdir()
+    env.write_tool("tools/calc.py", "src")
 
     assert env.failing_tests("tests/tools") == {"tests/tools/test_optional.py"}
     floor = _outcome_floor(env, "tools/calc.py", "src", "base", ("tests/tools",), guards={})

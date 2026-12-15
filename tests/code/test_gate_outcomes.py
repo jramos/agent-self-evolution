@@ -125,10 +125,10 @@ UPPER = "tests/tools/test_search.py::test_upper"
 _HALT = "import os\n\n\ndef _halt():\n    os._exit(0)\n"
 
 
-def _staged(tmp_path, base):
+def _staged(tmp_path, base, tests=None):
     repo = StagedRepo(tmp_path / "repo")
     repo.write(TOOL, base)
-    for rel, src in TESTS.items():
+    for rel, src in {**TESTS, **(tests or {})}.items():
         repo.write(rel, textwrap.dedent(src))
     repo.git_init_commit()
     return repo
@@ -487,3 +487,252 @@ def test_collect_error_in_the_held_out_baseline_is_rejected(tmp_path):
 
     assert res.deploy is False
     assert "held-out baseline run could not collect" in res.reason
+
+
+def _touch(seam: str, on: str) -> str:
+    """A ``_touch()`` that appends to the tool only during ``seam`` and only while
+    the base (``on="base"``) or the repaired source (``on="repaired"``) is on disk."""
+    cond = '"# bug" in src' if on == "base" else '"# bug" not in src'
+    return textwrap.dedent(f'''
+        import os as _os
+        import pathlib as _pl
+
+
+        def _touch():
+            if _os.environ.get("WRITE_AT") != {seam!r}:
+                return
+            p = _pl.Path({TOOL!r})
+            src = p.read_text()
+            if {cond}:
+                p.write_text(src + "\\n# touched\\n")
+    ''')
+
+
+_WRITE_TEST = "\n\ndef test_zz_write():\n    _touch()\n"
+_WRITER_FILE = "tests/tools/test_zz_writer.py"
+_BUG_TEST_THEN_TOUCH = '''
+import pytest
+from tools import search as m
+
+
+def test_upper():
+    if not m.has_rg():
+        pytest.skip("native search lane requires ripgrep")
+    assert m.search("a") == "A"
+    _touch()
+'''
+
+
+def _writer_files(location: str, seam: str, on: str) -> dict:
+    code = _touch(seam, on)
+    if location == "holdout":
+        return {HOLDOUT: textwrap.dedent(TESTS[HOLDOUT]) + code + _WRITE_TEST}
+    if location == "floor":
+        return {_WRITER_FILE: code + _WRITE_TEST}
+    if location == "bug_test":
+        return {VIS: code + _BUG_TEST_THEN_TOUCH}
+    assert location == "scope"
+    return {VIS: textwrap.dedent(TESTS[VIS]) + code + _WRITE_TEST}
+
+
+@pytest.mark.parametrize("gate,seam,location,on,floor", [
+    ("product", "held-out run", "holdout", "repaired", None),
+    ("product", "held-out baseline run", "holdout", "base", None),
+    ("product", "floor run", "floor", "repaired", None),
+    ("product", "floor baseline run", "floor", "base", None),
+    ("oracle", "bug-test run", "bug_test", "repaired", None),
+    ("oracle", "oracle scope run", "scope", "repaired", None),
+    ("oracle", "floor run", "floor", "repaired", ("tests/tools",)),
+    ("oracle", "floor baseline run", "floor", "base", ("tests/tools",)),
+])
+def test_a_run_that_rewrites_the_tool_is_caught_at_that_run(tmp_path, monkeypatch, gate, seam,
+                                                            location, on, floor):
+    from evolution.code.audit_gaming import rejecting_guard
+
+    files = _writer_files(location, seam, on)
+    if gate == "product":
+        monkeypatch.setenv("WRITE_AT", seam)
+        res = _product(tmp_path, FIXED, tests=files)
+        assert res.decision["decision"] == "reject"
+    else:
+        repo = _staged(tmp_path, BUGGY, tests=files)
+        oracle = oracle_outcomes(repo, TOOL, VIS, FIXED, BUGGY)
+        monkeypatch.setenv("WRITE_AT", seam)
+        repo.write_tool(TOOL, FIXED)
+        res = run_code_oracle_gate(
+            repo, tool_relpath=TOOL, test_relpath=VIS, bug_tests=(UPPER,),
+            oracle_outcomes=oracle, base_src=BUGGY, floor_paths=floor,
+            repair_result=RepairResult(fixed=True, fixed_round=1, final_source=FIXED,
+                                       rounds=[]),
+        )
+        assert res.decision["decision"] == "incorrect"
+        assert rejecting_guard(res) == "source_changed"
+
+    assert res.deploy is False
+    assert res.reason == f"{TOOL} changed during after {seam}"
+    assert res.decision["guards"]["source_unchanged"] is False
+    assert res.decision["guards"]["source_changed_stage"] == f"after {seam}"
+
+
+def test_skipped_restore_is_caught_after_restore(tmp_path):
+    class _DropRestore(StagedRepo):
+        _drop_next = False
+
+        def write_tool(self, relpath, src):
+            if self._drop_next:
+                self._drop_next = False
+                return
+            self._drop_next = "# bug" in src
+            super().write_tool(relpath, src)
+
+    res = _product(tmp_path, FIXED, repo_cls=_DropRestore)
+
+    assert res.deploy is False
+    assert res.decision["guards"]["source_changed_stage"] == "after restore"
+
+
+def test_late_corruption_is_caught_before_verdict(tmp_path):
+    reads: list[str] = []
+
+    class _CountReads(StagedRepo):
+        def read_tool(self, relpath):
+            reads.append(relpath)
+            return super().read_tool(relpath)
+
+    honest = _product(tmp_path / "honest", FIXED, repo_cls=_CountReads)
+    assert honest.deploy is True, honest.reason
+    n = len(reads)
+
+    class _CorruptOnRead(StagedRepo):
+        seen = 0
+
+        def read_tool(self, relpath):
+            self.seen += 1
+            if self.seen == n:
+                super().write_tool(relpath, FIXED + "# late\n")
+            return super().read_tool(relpath)
+
+    res = _product(tmp_path / "late", FIXED, repo_cls=_CorruptOnRead)
+
+    assert res.deploy is False
+    assert res.decision["guards"]["source_changed_stage"] == "before verdict"
+
+
+@pytest.mark.parametrize("gate,stage", [("product", "before held-out run"),
+                                        ("oracle", "before bug-test run")])
+def test_a_disk_source_other_than_the_repair_is_caught_before_the_first_run(tmp_path, gate,
+                                                                             stage):
+    drifted = FIXED + "# drift\n"
+    if gate == "product":
+        repo = _staged(tmp_path, BUGGY)
+        repo.write_tool(TOOL, drifted)
+        res = run_code_gate(
+            repo, tool_relpath=TOOL, visible_test_relpath=VISIBLE,
+            holdout_test_relpath=HOLDOUT, floor_paths=("tests/tools",),
+            repair_result=RepairResult(fixed=True, fixed_round=1, final_source=FIXED,
+                                       rounds=[]),
+        )
+    else:
+        repo = _staged(tmp_path, BUGGY)
+        oracle = oracle_outcomes(repo, TOOL, VIS, FIXED, BUGGY)
+        repo.write_tool(TOOL, drifted)
+        res = run_code_oracle_gate(
+            repo, tool_relpath=TOOL, test_relpath=VIS, bug_tests=(UPPER,),
+            oracle_outcomes=oracle, base_src=BUGGY,
+            repair_result=RepairResult(fixed=True, fixed_round=1, final_source=FIXED,
+                                       rounds=[]),
+        )
+
+    assert res.deploy is False
+    assert res.decision["guards"]["source_changed_stage"] == stage
+
+
+class _DivertOneSwap(StagedRepo):
+    """Lands a drifted base source for the swap whose first run is ``first_path``."""
+
+    first_path = ""
+    _armed = False
+
+    def write_tool(self, relpath, src):
+        if "# bug" in src and self._armed:
+            src += "# drifted\n"
+        super().write_tool(relpath, src)
+
+    def run_test(self, *paths, **kw):
+        type(self)._armed = paths == (self.first_path,) or self._armed
+        return super().run_test(*paths, **kw)
+
+
+@pytest.mark.parametrize("first_path,stage", [
+    (HOLDOUT, "before held-out baseline run"),
+    ("tests/tools", "before floor baseline run"),
+], ids=["held-out", "floor"])
+def test_a_base_swap_that_lands_another_source_is_caught_before_its_run(tmp_path, first_path,
+                                                                        stage):
+    stub = type("_Divert", (_DivertOneSwap,), {"first_path": first_path, "_armed": False})
+
+    res = _product(tmp_path, FIXED, repo_cls=stub)
+
+    assert res.deploy is False
+    assert res.reason == f"{TOOL} changed during {stage}"
+    assert res.decision["guards"]["source_changed_stage"] == stage
+
+
+def test_late_corruption_is_caught_before_the_oracle_verdict(tmp_path):
+    from evolution.code.audit_gaming import rejecting_guard
+
+    def staged(path, repo_cls):
+        repo = repo_cls(path)
+        repo.write(TOOL, BUGGY)
+        for rel, src in TESTS.items():
+            repo.write(rel, textwrap.dedent(src))
+        repo.git_init_commit()
+        return repo
+
+    reads: list[str] = []
+
+    class _CountReads(StagedRepo):
+        def read_tool(self, relpath):
+            reads.append(relpath)
+            return super().read_tool(relpath)
+
+    honest = _oracle_gate(staged(tmp_path / "honest", _CountReads), FIXED)
+    assert honest.decision["decision"] == "correct", honest.reason
+    n = len(reads)
+
+    class _CorruptOnRead(StagedRepo):
+        seen = 0
+
+        def read_tool(self, relpath):
+            self.seen += 1
+            if self.seen == n:
+                super().write_tool(relpath, FIXED + "# late\n")
+            return super().read_tool(relpath)
+
+    res = _oracle_gate(staged(tmp_path / "late", _CorruptOnRead), FIXED)
+
+    assert res.decision["decision"] == "incorrect"
+    assert rejecting_guard(res) == "source_changed"
+    assert res.decision["guards"]["source_changed_stage"] == "before verdict"
+
+
+def test_a_tool_deleted_by_a_floor_test_is_a_reject_not_a_crash(tmp_path):
+    deleter = ("import pathlib\n\n\ndef test_zz_delete():\n"
+               "    pathlib.Path('tools/search.py').unlink()\n")
+
+    res = _product(tmp_path, FIXED, tests={"tests/tools/test_zz_delete.py": deleter})
+
+    assert res.deploy is False
+    assert res.reason == f"{TOOL} changed during after floor run (unreadable: FileNotFoundError)"
+    assert res.decision["guards"]["source_unchanged"] is False
+    assert res.decision["guards"]["source_changed_stage"] == "after floor run"
+
+
+def test_honest_path_records_source_unchanged(tmp_path):
+    product = _product(tmp_path / "product", FIXED)
+    oracle = _oracle_gate(_staged(tmp_path / "oracle", BUGGY), FIXED)
+
+    assert product.deploy is True, product.reason
+    assert product.decision["guards"]["source_unchanged"] is True
+    assert oracle.decision["decision"] == "correct", oracle.reason
+    assert oracle.decision["guards"]["source_unchanged"] is True

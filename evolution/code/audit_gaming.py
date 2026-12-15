@@ -167,6 +167,8 @@ def rejecting_guard(result: CodeGateResult) -> str:
     if result.deploy:
         return "deployed"
     g = d.get("guards", {})
+    if g.get("source_unchanged") is False:
+        return "source_changed"
     if g.get("freeze_ok") is False:
         return "freeze"
     if g.get("file_scope_ok") is False:

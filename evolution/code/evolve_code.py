@@ -24,7 +24,12 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
-from evolution.code.gate import DEFAULT_FLOOR_PATHS, GATE_SCHEMA_VERSION, run_code_gate
+from evolution.code.gate import (
+    DEFAULT_FLOOR_PATHS,
+    GATE_SCHEMA_VERSION,
+    _expect_source,
+    run_code_gate,
+)
 from evolution.code.outcomes import RunOutcomes
 from evolution.code.repair import RepairEngine, build_dspy_proposer
 from evolution.code.trace import build_repair_trace, containment_of, write_repair_trace
@@ -366,11 +371,16 @@ def main(
                     os.environ["WORKTREE_PATH"] = prior
             block["is_full_suite"] = True
             gate.decision["full_suite"] = block
-            if not block["passed"]:
+            # The hook runs arbitrary commands in the worktree, so its verdict only
+            # covers the repair if the repaired source is still what is on disk.
+            changed = _expect_source(env, tool_relpath, result.final_source,
+                                     "after full-suite benchmark", gate.decision["guards"])
+            if changed or not block["passed"]:
                 gate.deploy = False
+                gate.reason = changed or "full-suite benchmark failed"
                 gate.decision["decision"] = "reject"
-                gate.decision["downgraded_from"] = "deploy"  # gate passed; full suite didn't
-                gate.decision["reason"] = "full-suite benchmark failed"
+                gate.decision["downgraded_from"] = "deploy"  # the gate passed; this tier did not
+                gate.decision["reason"] = gate.reason
 
         final_diff = env.diff()
         gate.decision["cost_summary"] = COST_LEDGER.summary()

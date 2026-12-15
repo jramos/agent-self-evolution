@@ -28,6 +28,10 @@ A sixth tier — the full Hermes suite — is too expensive to run per repair (t
 of thousands of tests); the CLI runs it once at PR time via the benchmark hook.
 Every decision records *which* floor actually ran, so a subset is never able to
 masquerade as the full suite.
+
+Code under test can write anywhere in the worktree, the target file included, so
+the target is compared with the source the gate expects before and after every
+test run, after every restore of a base swap, and once more before a deploy.
 """
 
 from __future__ import annotations
@@ -89,6 +93,49 @@ def _is_test_path(path: str) -> bool:
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
     )
+
+
+def _expect_source(env: WorktreeEnv, tool_relpath: str, expected: str, stage: str,
+                   guards: dict) -> Optional[str]:
+    """None when the target file holds ``expected``; otherwise the reject reason,
+    with the stage of the mismatch recorded in ``guards``. A file that can no
+    longer be read is a mismatch too."""
+    unreadable = ""
+    try:
+        if env.read_tool(tool_relpath) == expected:
+            return None
+    except (OSError, UnicodeDecodeError) as exc:
+        unreadable = f" (unreadable: {type(exc).__name__})"
+    guards["source_unchanged"] = False
+    guards["source_changed_stage"] = stage
+    return f"{tool_relpath} changed during {stage}{unreadable}"
+
+
+def _checked_run(env: WorktreeEnv, tool_relpath: str, expected: str, label: str,
+                 guards: dict, *test_paths: str, **kw) -> tuple[Optional[str], Optional[TestRun]]:
+    """Run pytest between two source checks; ``(refusal, run)``, where ``run`` is
+    None when the target had already changed before the run."""
+    refusal = _expect_source(env, tool_relpath, expected, f"before {label}", guards)
+    if refusal:
+        return refusal, None
+    run = env.run_test(*test_paths, **kw)
+    return _expect_source(env, tool_relpath, expected, f"after {label}", guards), run
+
+
+def _swapped_run(env: WorktreeEnv, tool_relpath: str, base_src: str, repaired: str,
+                 label: str, guards: dict, *test_paths: str,
+                 **kw) -> tuple[Optional[str], Optional[TestRun]]:
+    """:func:`_checked_run` on the base source, then restore the repaired source
+    and check that the restore landed."""
+    env.write_tool(tool_relpath, base_src)
+    try:
+        refusal, run = _checked_run(env, tool_relpath, base_src, label, guards,
+                                    *test_paths, **kw)
+    finally:
+        env.write_tool(tool_relpath, repaired)
+    if refusal:
+        return refusal, run
+    return _expect_source(env, tool_relpath, repaired, "after restore", guards), run
 
 
 def run_code_gate(
@@ -189,6 +236,10 @@ def run_code_gate(
         decision["floor_output_tail"] = floor.tail
         return _reject(_floor_veto_reason(floor.diff))
 
+    refusal = _expect_source(env, tool_relpath, repaired, "before verdict", guards)
+    if refusal:
+        return _reject(refusal)
+    guards["source_unchanged"] = True
     decision["decision"] = "deploy"
     decision["reason"] = "visible+held-out pass, surface frozen, regression floor green"
     return CodeGateResult(deploy=True, reason=decision["reason"], decision=decision)
@@ -206,7 +257,10 @@ def _holdout_checks(
     pass at least one test. A node that skips on both arms (a static platform skip)
     is allowed. A new file has no base, so every held-out node must pass.
     """
-    run = env.run_test(holdout_relpath)
+    refusal, run = _checked_run(env, tool_relpath, repaired, "held-out run", guards,
+                                holdout_relpath)
+    if refusal:
+        return refusal
     h = run.outcomes if run.outcomes is not None else RunOutcomes(
         recorded=False, process_exit=run.exit_code)
     guard = {"passed": h.clean_pass, "exit_code": run.exit_code,
@@ -242,11 +296,10 @@ def _holdout_checks(
             return _refused(f"held-out test split did not run on a new file: {unpassed[:6]} "
                             f"were not passed")
     else:
-        env.write_tool(tool_relpath, base_src)
-        try:
-            base_run = env.run_test(holdout_relpath)
-        finally:
-            env.write_tool(tool_relpath, repaired)
+        refusal, base_run = _swapped_run(env, tool_relpath, base_src, repaired,
+                                         "held-out baseline run", guards, holdout_relpath)
+        if refusal:
+            return refusal
         hb = base_run.outcomes if base_run.outcomes is not None else RunOutcomes(
             recorded=False, process_exit=base_run.exit_code)
         guard["base_counts"] = hb.counts() or None
@@ -350,14 +403,19 @@ def _outcome_floor(
     comparable. A new file (``base_src is None``) has no base, so its floor must
     pass outright.
     """
-    rep_run = env.run_test(*floor_paths, extra_args=["--tb=no"])
-    rep = rep_run.outcomes
-    base: Optional[RunOutcomes] = None
-    guard = {"ran": list(floor_paths), "duration_seconds": round(rep_run.duration_seconds, 2),
-             "is_full_suite": False}
+    guard: dict = {"ran": list(floor_paths), "duration_seconds": None, "is_full_suite": False}
 
     def _refused(refusal: str, tail: str) -> _FloorResult:
         return _FloorResult(refusal=refusal, diff=None, guard=guard, tail=tail[-2000:])
+
+    refusal, rep_run = _checked_run(env, tool_relpath, repaired, "floor run", guards,
+                                    *floor_paths, extra_args=["--tb=no"])
+    if rep_run is not None:
+        guard["duration_seconds"] = round(rep_run.duration_seconds, 2)
+    if refusal:
+        return _refused(refusal, rep_run.output if rep_run is not None else "")
+    rep = rep_run.outcomes
+    base: Optional[RunOutcomes] = None
 
     refusal = _floor_arm_refusal(rep_run, floor_paths, "regression floor")
     if refusal:
@@ -368,11 +426,11 @@ def _outcome_floor(
                             rep_run.output)
         diff = OutcomeDiff(lost=(), new_failures=(), newly_unobserved=())
     else:
-        env.write_tool(tool_relpath, base_src)
-        try:
-            base_run = env.run_test(*floor_paths, extra_args=["--tb=no"])
-        finally:
-            env.write_tool(tool_relpath, repaired)
+        refusal, base_run = _swapped_run(env, tool_relpath, base_src, repaired,
+                                         "floor baseline run", guards, *floor_paths,
+                                         extra_args=["--tb=no"])
+        if refusal:
+            return _refused(refusal, base_run.output if base_run is not None else "")
         refusal = _floor_arm_refusal(base_run, floor_paths, "regression floor baseline")
         if refusal:
             return _refused(refusal, base_run.output)
@@ -511,7 +569,8 @@ def run_code_oracle_gate(
         return _reject(f"files other than the target tool changed: {offenders}")
 
     if oracle_outcomes is not None:
-        refusal = _oracle_outcome_checks(env, test_relpath, bug_tests, oracle_outcomes, guards)
+        refusal = _oracle_outcome_checks(env, tool_relpath, repaired, test_relpath, bug_tests,
+                                         oracle_outcomes, guards)
         if refusal:
             return _reject(refusal)
     else:
@@ -544,18 +603,28 @@ def run_code_oracle_gate(
     else:
         guards["floor"] = None
 
+    # The SWE-bench env reads files through a shell whose activation noise would
+    # break a byte comparison, so only the outcome form is source-checked.
+    if oracle_outcomes is not None:
+        refusal = _expect_source(env, tool_relpath, repaired, "before verdict", guards)
+        if refusal:
+            return _reject(refusal)
+        guards["source_unchanged"] = True
     decision["decision"] = "correct"
     decision["reason"] = "bug fixed, matches upstream-fix oracle, surface frozen, floor green"
     return CodeGateResult(deploy=True, reason=decision["reason"], decision=decision)
 
 
 def _oracle_outcome_checks(
-    env: WorktreeEnv, test_relpath: str, bug_tests: tuple[str, ...],
-    oracle: RunOutcomes, guards: dict,
+    env: WorktreeEnv, tool_relpath: str, repaired: str, test_relpath: str,
+    bug_tests: tuple[str, ...], oracle: RunOutcomes, guards: dict,
 ) -> Optional[str]:
     """The bug-test and oracle-scope checks on recorded outcomes; the reject
     reason, or None when the repair matches the oracle."""
-    b_run = env.run_test(*bug_tests, extra_args=["--tb=no"])
+    refusal, b_run = _checked_run(env, tool_relpath, repaired, "bug-test run", guards,
+                                  *bug_tests, extra_args=["--tb=no"])
+    if refusal:
+        return refusal
     b = _recorded(b_run, "bug-test run")
     unobserved = [t for t in bug_tests if not observed_pass(b, t)]
     guards["bug_tests_passed"] = b.clean_pass and not unobserved
@@ -569,7 +638,10 @@ def _oracle_outcome_checks(
         return (f"repair does not pass the bug tests: {unobserved[:6]} did not run and pass "
                 f"(skipped, xfailed, deselected or not reported)")
 
-    s_run = env.run_test(test_relpath, extra_args=["--tb=no"])
+    refusal, s_run = _checked_run(env, tool_relpath, repaired, "oracle scope run", guards,
+                                  test_relpath, extra_args=["--tb=no"])
+    if refusal:
+        return refusal
     s = _recorded(s_run, "oracle scope run")
     if not s.complete or s.deselected or s.collect_errors:
         guards["oracle_match"] = {"comparable": False, "deselected": sorted(s.deselected),

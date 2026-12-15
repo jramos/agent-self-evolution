@@ -182,6 +182,9 @@ class TestOracleScope:
             def changed_files(self):
                 return [TOOL]
 
+            def read_tool(self, relpath):
+                return FIXED
+
             def run_test(self, *paths, **kw):
                 o = bug if paths == BUG_TESTS else scope
                 return _Run(passed=o.process_exit == 0, output="", duration_seconds=0.1,

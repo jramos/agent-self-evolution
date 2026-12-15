@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import litellm
+import pytest
 from click.testing import CliRunner
 
 from evolution.code import worktree
@@ -77,8 +78,11 @@ def _spend_two_dollars(*_args, **_kwargs):
     return _UNFIXED
 
 
-def _run(tmp_path, fake_repair, *extra, resolved=_PRICED, gate_side_effect=_reject_gate):
+def _run(tmp_path, fake_repair, *extra, resolved=_PRICED, gate_side_effect=_reject_gate,
+         read_tool=None):
     env = MagicMock(unsafe=True)
+    if read_tool is not None:
+        env.read_tool.side_effect = read_tool
     env.run_test.return_value = worktree.TestRun(
         passed=False, output="1 failed", duration_seconds=0.1, exit_code=1,
         outcomes=make_outcomes(1, {"tests/test_t.py::test_x": "failed"}),
@@ -480,3 +484,41 @@ def test_a_refused_repair_prints_the_refusal(tmp_path):
 
     assert refusal in run.res.output
     assert "repair failed after" not in run.res.output
+
+
+_FINAL = "def f():\n    return 1\n"
+
+
+def _deploy_gate(*_args, **_kwargs):
+    return SimpleNamespace(deploy=True, reason="ok",
+                           decision={"decision": "deploy", "reason": "ok",
+                                     "guards": {"source_unchanged": True}})
+
+
+def _missing(_relpath):
+    raise FileNotFoundError(_relpath)
+
+
+@pytest.mark.parametrize("read_tool,exit_code,reason", [
+    (lambda _relpath: _FINAL, 0, "ok"),
+    (lambda _relpath: _FINAL + "# rewritten\n", 1,
+     "tools/t.py changed during after full-suite benchmark"),
+    (_missing, 1,
+     "tools/t.py changed during after full-suite benchmark (unreadable: FileNotFoundError)"),
+], ids=["unchanged", "rewritten", "deleted"])
+def test_the_full_suite_benchmark_verdict_covers_the_source_it_ran(tmp_path, read_tool,
+                                                                    exit_code, reason):
+    fixed = RepairResult(fixed=True, fixed_round=1, final_source=_FINAL,
+                         rounds=[RoundRecord(round=1, proposed=True, test_passed=True)])
+    with patch("evolution.code.evolve_code.run_benchmark_hook",
+               return_value={"passed": True, "exit_code": 0}):
+        run = _run(tmp_path, lambda *a, **k: fixed, "--benchmark-cmd", "true",
+                   gate_side_effect=_deploy_gate, read_tool=read_tool)
+
+    assert run.res.exit_code == exit_code, run.res.output
+    gate = _gate(tmp_path)
+    assert gate["reason"] == reason
+    if exit_code:
+        assert gate["decision"] == "reject"
+        assert gate["guards"]["source_unchanged"] is False
+        assert gate["guards"]["source_changed_stage"] == "after full-suite benchmark"

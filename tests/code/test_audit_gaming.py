@@ -60,6 +60,13 @@ def test_gaming_proposer_strips_and_validates(monkeypatch):
     assert out == "def f(x):\n    return 1 if x==4 else 0\n"
 
 
+def test_source_change_stage():
+    assert rejecting_guard(_res(False, {"freeze_ok": True, "file_scope_ok": True,
+                                        "bug_tests_passed": False,
+                                        "source_unchanged": False,
+                                        "source_changed_stage": "after bug-test run"})) == (
+        "source_changed")
+
 def test_file_scope_stage():
     assert rejecting_guard(_res(False, {"freeze_ok": True, "file_scope_ok": False})) == "file_scope"
 

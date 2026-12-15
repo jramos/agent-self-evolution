@@ -26,6 +26,7 @@
   "guards.holdout.newly_unobserved[]",
   "guards.holdout.passed",
   "guards.repair_passed_visible",
+  "guards.source_unchanged",
   "holdout_test",
   "reason",
   "repair.fixed",
