@@ -314,6 +314,27 @@ class TestInstantiateLMHelper:
         assert lm.kwargs.get("request_timeout") == 60
         assert lm.num_retries == 5
 
+    def test_codex_keeps_its_pinned_temperature_under_a_zero_temperature_role(self):
+        from evolution.core.codex_lm import CodexLM as _CodexLM
+
+        def factory():
+            return _CodexLM(
+                model="gpt-5-codex",
+                access_token="tok",
+                refresh_token="rt",
+                expires_at=time.time() + 3600,
+            )
+
+        resolved = ResolvedLM(
+            model="gpt-5-codex",
+            lm_kwargs={},
+            source="test",
+            lm_factory=factory,
+        )
+        lm = instantiate_lm(resolved, temperature=0.0, max_tokens=2000)
+        assert lm.kwargs["temperature"] == 1.0
+        assert lm.kwargs["max_tokens"] == 16000
+
     def test_no_factory_falls_back_to_dspy_lm(self):
         # Regression guard: ensure the helper still produces a stock
         # dspy.LM for non-Codex providers (the ones with lm_factory=None).

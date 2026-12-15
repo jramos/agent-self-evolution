@@ -15,6 +15,7 @@ Tests cover:
 """
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -61,6 +62,8 @@ from evolution.core.dataset_builder import (
     split_for_group,
     split_group_counts,
 )
+from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX
+from evolution.core.hermes_provider import HermesProviderError, ResolvedLM
 from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.core.stats import paired_bootstrap
 from tests.hermes_state_db import (
@@ -872,6 +875,126 @@ class TestIterHermesSessionsFromDb:
         assert [m["content"] for m in sessions["good"]] == [m["content"] for m in MINEABLE_TURNS]
 
 
+_ENVELOPE = HERMES_CONTENT_JSON_PREFIX
+_USER_A = "Please summarise the open issues list"
+_USER_C = "Thanks, that is everything for today"
+
+
+def _envelope_session(user_b: str, *, with_reply_a: bool) -> list[dict]:
+    turns = [{"role": "user", "content": _USER_A}]
+    if with_reply_a:
+        turns.append({"role": "assistant", "content": "reply A"})
+    turns += [
+        {"role": "user", "content": user_b},
+        {
+            "role": "assistant",
+            "content": "reply B",
+            "tool_calls": [{"function": {"name": "search_files"}}],
+        },
+        {"role": "user", "content": _USER_C},
+    ]
+    return turns
+
+
+def _mined_pairs(tmp_path, monkeypatch, turns: list[dict]) -> list[tuple[str, str]]:
+    db = tmp_path / "state.db"
+    make_hermes_state_db(db, [("s1", "cli", 1.0, turns)])
+    monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+    return [
+        (m["task_input"], m["assistant_response"])
+        for m in HermesSessionImporter.extract_messages()
+    ]
+
+
+class TestHermesContentEnvelope:
+    def test_envelope_text_is_mined_without_the_tag(self, tmp_path, monkeypatch):
+        parts = [{"type": "text", "text": "Compare the two deployment options"}]
+        image = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        mined = _mined_pairs(tmp_path, monkeypatch, [
+            {"role": "user", "content": _ENVELOPE + json.dumps(parts)},
+            {"role": "assistant", "content": "Option two is cheaper."},
+            {"role": "user", "content": _ENVELOPE + json.dumps(image)},
+            {"role": "assistant", "content": "A rising trend."},
+        ])
+        assert mined == [("Compare the two deployment options", "Option two is cheaper.")]
+        assert all("\x00" not in task and "base64" not in task for task, _ in mined)
+
+    def test_image_turn_is_not_mined(self, tmp_path, monkeypatch):
+        parts = [
+            {"type": "text", "text": "What does this chart show?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+        mined = _mined_pairs(tmp_path, monkeypatch, [
+            {"role": "user", "content": _ENVELOPE + json.dumps(parts)},
+            {"role": "assistant", "content": "A rising trend."},
+        ])
+        assert mined == []
+
+    def test_model_switch_note_is_stripped_after_decode(self, tmp_path, monkeypatch):
+        text = "[Note: model was just switched from a to b]\n\nList the failing tests now"
+        mined = _mined_pairs(tmp_path, monkeypatch, [
+            {"role": "user", "content": _ENVELOPE + json.dumps([{"type": "text", "text": text}])},
+            {"role": "assistant", "content": "Three tests fail."},
+        ])
+        assert mined == [("List the failing tests now", "Three tests fail.")]
+
+    def test_assistant_envelope_keeps_tool_calls(self, tmp_path, monkeypatch):
+        db = tmp_path / "state.db"
+        parts = [{"type": "output_text", "text": "Searched the tree."}]
+        make_hermes_state_db(db, [("s1", "cli", 1.0, [
+            {"role": "user", "content": "Find every TODO comment in the source tree"},
+            {
+                "role": "assistant",
+                "content": _ENVELOPE + json.dumps(parts),
+                "tool_calls": [{"function": {"name": "search_files"}}],
+            },
+        ])])
+        monkeypatch.setattr(HermesSessionImporter, "STATE_DB", db)
+        (_, _, msgs), = external_importers.iter_hermes_session_lineages()
+        assistant = msgs[1]
+        assert assistant["content"] == "Searched the tree."
+        assert assistant["tool_calls"] == [{"function": {"name": "search_files"}}]
+
+    def test_legacy_list_content_is_projected(self, tmp_path):
+        session_dir = HermesSessionImporter.SESSION_DIR
+        session_dir.mkdir(parents=True)
+        (session_dir / "s.json").write_text(json.dumps({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Explain the retry policy"}]},
+            {"role": "assistant", "content": "It backs off twice."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "And what about this screenshot"},
+                {"type": "image_url", "image_url": {"url": "x"}},
+            ]},
+            {"role": "assistant", "content": "It shows a timeout."},
+        ]}))
+        mined = [
+            (m["task_input"], m["assistant_response"])
+            for m in HermesSessionImporter.extract_messages()
+        ]
+        assert mined == [("Explain the retry policy", "It backs off twice.")]
+
+    def test_approved_fixture_keeps_a_response_and_b_boundary(self, tmp_path, monkeypatch):
+        turns = _envelope_session(_ENVELOPE + "{not json", with_reply_a=True)
+        assert _mined_pairs(tmp_path, monkeypatch, turns) == [
+            (_USER_A, "reply A"),
+            (_USER_C, ""),
+        ]
+
+    def test_malformed_envelope_row_stays_a_boundary(self, tmp_path, monkeypatch):
+        turns = _envelope_session(_ENVELOPE + "{not json", with_reply_a=False)
+        assert _mined_pairs(tmp_path, monkeypatch, turns) == [
+            (_USER_A, ""),
+            (_USER_C, ""),
+        ]
+
+    def test_malformed_part_row_stays_a_boundary(self, tmp_path, monkeypatch):
+        turns = _envelope_session(_ENVELOPE + json.dumps([{"type": "text"}]), with_reply_a=False)
+        assert _mined_pairs(tmp_path, monkeypatch, turns) == [
+            (_USER_A, ""),
+            (_USER_C, ""),
+        ]
+
+
 class TestStateDbBoundary:
     @pytest.mark.parametrize("kind", UNREADABLE_KINDS)
     def test_unreadable_db_mines_nothing_and_warns_once(self, kind, tmp_path, monkeypatch, caplog):
@@ -1020,6 +1143,28 @@ class TestRelevanceFilter:
             mock.context.return_value.__exit__ = MagicMock(return_value=False)
             yield mock
 
+    def test_resolves_once_and_prints_the_model_it_uses(self, mock_dspy):
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = None
+        rf.seed = 42
+        rf.scorer = MagicMock(return_value=SimpleNamespace(
+            scoring='{"relevant": true, "expected_behavior": "group", "difficulty": "easy", "category": "sorting"}'
+        ))
+        buf = io.StringIO()
+        resolve = MagicMock(return_value=ResolvedLM("openai/m1", {}, "hermes-config:openai"))
+        inst = MagicMock()
+        with patch("evolution.core.external_importers.resolve_default_lm", resolve), \
+             patch("evolution.core.external_importers.instantiate_lm", inst), \
+             patch("evolution.core.external_importers.console", Console(file=buf)):
+            rf.filter_and_score(
+                [{"task_input": "sort these messages by topic", "source": "claude-code"}],
+                "categorize", "Sort text into topics. Categorize content.", max_examples=10,
+            )
+
+        resolve.assert_called_once_with(role="judge", explicit_model=None)
+        assert inst.call_args.args[0] is resolve.return_value
+        assert "Relevance model: openai/m1 (hermes-config:openai)" in buf.getvalue()
+
     def test_relevant_messages_become_examples(self, mock_dspy):
         rf = RelevanceFilter.__new__(RelevanceFilter)
         rf.model = "test-model"
@@ -1091,6 +1236,40 @@ class TestRelevanceFilter:
         examples = rf.filter_and_score(messages, "categorize", "Sort text into topics. Categorize content.", max_examples=3)
         assert len(examples) == 3
 
+    @staticmethod
+    def _score_with_factory(model: str, source: str):
+        fake = MagicMock()
+        factory = MagicMock(return_value=fake)
+        resolved = ResolvedLM(model, {}, source, lm_factory=factory)
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = None
+        rf.seed = 42
+        rf.scorer = MagicMock(return_value=SimpleNamespace(
+            scoring='{"relevant": true, "expected_behavior": "group by topic", "difficulty": "easy", "category": "sorting"}'
+        ))
+        messages = [{"task_input": "categorize my emails please", "source": "claude-code"}]
+        with patch("evolution.core.external_importers.resolve_default_lm", return_value=resolved):
+            examples = rf.filter_and_score(messages, "categorize", "Sort text into topics.", max_examples=10)
+        return factory, fake, examples
+
+    def test_codex_factory_is_used(self, mock_dspy):
+        factory, fake, examples = self._score_with_factory(
+            "openai/gpt-5-codex", "hermes-config:openai-codex(base_url=x)",
+        )
+        factory.assert_called_once_with()
+        fake.copy.assert_called_once_with(max_tokens=16000)
+        mock_dspy.LM.assert_not_called()
+        assert [ex.task_input for ex in examples] == ["categorize my emails please"]
+
+    def test_nous_factory_is_used(self, mock_dspy):
+        factory, fake, examples = self._score_with_factory(
+            "openai/Hermes-4-70B", "hermes-config:nous(base_url=x)",
+        )
+        factory.assert_called_once_with()
+        fake.copy.assert_called_once_with(temperature=0.0, max_tokens=2000)
+        mock_dspy.LM.assert_not_called()
+        assert [ex.task_input for ex in examples] == ["categorize my emails please"]
+
     def test_scorer_exception_counted_as_error(self, mock_dspy):
         rf = RelevanceFilter.__new__(RelevanceFilter)
         rf.model = "test-model"
@@ -1104,6 +1283,28 @@ class TestRelevanceFilter:
         # Should not raise — errors are caught and counted
         examples = rf.filter_and_score(messages, "categorize", "Sort text into topics.", max_examples=10)
         assert len(examples) == 0
+
+    def test_first_scorer_exception_is_logged_once(self, mock_dspy, caplog):
+        class AuthenticationError(Exception):
+            pass
+
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = "test-model"
+        rf.scorer = MagicMock(side_effect=AuthenticationError("invalid api key"))
+        messages = [
+            {"task_input": f"sort these messages by topic please {i}", "source": "claude-code"}
+            for i in range(3)
+        ]
+
+        with caplog.at_level("WARNING", logger="evolution.core.external_importers"):
+            rf.filter_and_score(messages, "categorize", "Sort text into topics.", max_examples=10)
+
+        assert rf.scorer.call_count == 3
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "AuthenticationError" in warnings[0]
+        assert "invalid api key" in warnings[0]
+        assert "sort these messages" not in warnings[0]
 
 
 
@@ -1794,6 +1995,78 @@ class TestCLI:
 
         assert result.exit_code == 0
         assert "DRY RUN" in result.output
+
+    @staticmethod
+    def _skill_patch():
+        return patch("evolution.core.external_importers._load_skill_text", return_value=("test-skill", "Test skill."))
+
+    def test_help_has_no_openrouter_default(self):
+        assert "gemini-2.5-flash" not in CliRunner().invoke(main, ["--help"]).output
+
+    def test_model_option_defaults_to_none(self):
+        option = next(p for p in main.params if p.name == "model")
+        assert option.default is None
+
+    def test_no_model_flag_passes_none_through(self, tmp_path):
+        with self._skill_patch(), \
+             patch("evolution.core.external_importers.build_dataset_from_external") as build:
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--output", str(tmp_path),
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
+        assert build.call_args.kwargs["model"] is None
+
+    def test_explicit_model_is_passed_through(self, tmp_path):
+        with self._skill_patch(), \
+             patch("evolution.core.external_importers.build_dataset_from_external") as build:
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--model", "x", "--output", str(tmp_path),
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
+        assert build.call_args.kwargs["model"] == "x"
+
+    def test_empty_import_needs_no_provider(self, tmp_path):
+        with self._skill_patch(), \
+             patch.object(ClaudeCodeImporter, "extract_messages", return_value=[]), \
+             patch.object(CopilotImporter, "extract_messages", return_value=[]), \
+             patch.object(HermesSessionImporter, "extract_messages", return_value=[]), \
+             patch("evolution.core.external_importers.resolve_default_lm",
+                   MagicMock(side_effect=AssertionError("resolved"))):
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--output", str(tmp_path),
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
+        assert "No messages found from any source." in result.output
+
+    def test_unresolvable_provider_exits_2(self, tmp_path):
+        msgs = [{"task_input": "categorize my emails please", "source": "claude-code"}]
+        with self._skill_patch(), \
+             patch.object(ClaudeCodeImporter, "extract_messages", return_value=msgs), \
+             patch.object(CopilotImporter, "extract_messages", return_value=[]), \
+             patch.object(HermesSessionImporter, "extract_messages", return_value=[]), \
+             patch("evolution.core.external_importers.resolve_default_lm",
+                   MagicMock(side_effect=HermesProviderError("no provider"))):
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--output", str(tmp_path),
+            ])
+
+        assert result.exit_code == 2
+        assert len([ln for ln in result.output.splitlines() if ln.startswith("✗")]) == 1
+
+    def test_dry_run_resolves_nothing(self):
+        msgs = [{"task_input": "categorize my emails please", "source": "claude-code"}]
+        with self._skill_patch(), \
+             patch.object(ClaudeCodeImporter, "extract_messages", return_value=msgs), \
+             patch("evolution.core.external_importers.resolve_default_lm",
+                   MagicMock(side_effect=AssertionError("resolved"))):
+            result = CliRunner().invoke(main, [
+                "--skill", "test-skill", "--source", "claude-code", "--dry-run",
+            ], catch_exceptions=False)
+
+        assert result.exit_code == 0
 
     def test_missing_skill_exits_with_error(self):
         with patch("evolution.core.external_importers._load_skill_text", side_effect=FileNotFoundError("not found")):

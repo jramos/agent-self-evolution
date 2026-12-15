@@ -18,6 +18,9 @@ Usage as standalone CLI:
     python -m evolution.core.external_importers \\
         --source claude-code --skill my-skill --model openrouter/google/gemini-2.5-flash
 
+    Without ``--model``, relevance scoring uses the judge role from the Hermes
+    config.
+
 Usage from evolve_skill.py:
     python -m evolution.skills.evolve_skill --skill my-skill --eval-source sessiondb
 """
@@ -52,8 +55,9 @@ from evolution.core.dataset_builder import (
     prompt_dedup_key,
     split_examples,
 )
+from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX, mined_turn_text
 from evolution.core.hermes_home import HermesHomeError, get_hermes_home
-from evolution.core.hermes_provider import resolve_default_lm
+from evolution.core.hermes_provider import HermesProviderError, instantiate_lm, resolve_default_lm
 from evolution.core.split_snapshot import SplitDriftError, accepted_drift_notice, save_mined_split
 
 console = Console()
@@ -557,6 +561,7 @@ def _read_hermes_state_db(
     except sqlite3.Error as exc:
         return "unreadable", [], exc
     out: list[tuple[str, str, list[dict]]] = []
+    decoded = blanked = 0
     try:
         conn.row_factory = sqlite3.Row
         # Hand-built or very old databases have no parent_session_id column.
@@ -588,8 +593,13 @@ def _read_hermes_state_db(
                 content = m["content"] or ""
                 if not isinstance(content, str):
                     continue
+                structured = content.startswith(HERMES_CONTENT_JSON_PREFIX)
+                content = mined_turn_text(role, content) or ""
                 if role == "user":
                     content = _strip_model_switch_note(content)
+                if structured:
+                    decoded += 1
+                    blanked += role == "user" and not content
                 raw_tc = m["tool_calls"]
                 tool_calls = None
                 if raw_tc:
@@ -606,6 +616,10 @@ def _read_hermes_state_db(
         return "unreadable", [], exc
     finally:
         conn.close()
+    if decoded:
+        logger.info(
+            "Decoded %d structured Hermes messages (%d user turns blanked)", decoded, blanked
+        )
     return ("ok" if out else "empty"), out, None
 
 
@@ -754,12 +768,17 @@ def iter_hermes_session_lineages() -> Iterator[tuple[str, str, list[dict]]]:
                 session_dir,
             )
             warned = True
-        yield session_id, session_id, [
-            {**m, "content": _strip_model_switch_note(m["content"])}
-            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
-            else m
-            for m in msg_list
-        ]
+        yield session_id, session_id, [_legacy_message(m) for m in msg_list]
+
+
+def _legacy_message(m: object) -> object:
+    if not isinstance(m, dict):
+        return m
+    if isinstance(m.get("content"), list):
+        m = {**m, "content": mined_turn_text(str(m.get("role")), m["content"])}
+    if m.get("role") == "user" and isinstance(m.get("content"), str):
+        return {**m, "content": _strip_model_switch_note(m["content"])}
+    return m
 
 
 def dedupe_mined_messages(messages: list[dict]) -> tuple[list[dict], int]:
@@ -808,7 +827,7 @@ class RelevanceFilter:
     # __new__; runtime instances overwrite it.
     seed: int = 42
 
-    def __init__(self, model: str, seed: int = 42):
+    def __init__(self, model: Optional[str], seed: int = 42):
         self.scorer = dspy.ChainOfThought(self.ScoreRelevance)
         self.model = model
         self.seed = seed
@@ -878,8 +897,10 @@ class RelevanceFilter:
         examples = []
         errors = 0
         scored = 0
+        first_error_logged = False
         _lm = resolve_default_lm(role="judge", explicit_model=self.model)
-        lm = dspy.LM(_lm.model, **_lm.lm_kwargs, temperature=0.0, max_tokens=2000)
+        console.print(f"  Relevance model: {escape(_lm.model)} ({escape(_lm.source)})")
+        lm = instantiate_lm(_lm, temperature=0.0, max_tokens=2000)
 
         with Progress() as progress:
             task = progress.add_task("Scoring relevance...", total=len(candidates))
@@ -921,8 +942,14 @@ class RelevanceFilter:
                                 **validated,
                             ))
 
-                except Exception:
+                except Exception as e:
                     errors += 1
+                    if not first_error_logged:
+                        first_error_logged = True
+                        logger.warning(
+                            "Relevance scoring failed (%s: %s); later failures are only counted",
+                            type(e).__name__, e,
+                        )
 
                 progress.update(task, advance=1)
 
@@ -982,7 +1009,7 @@ def build_dataset_from_external(
     skill_text: str,
     sources: list[str],
     output_path: Path,
-    model: str,
+    model: Optional[str],
     max_examples: int = 50,
     seed: int = 42,
     accept_split_drift: bool = False,
@@ -1125,8 +1152,8 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 @click.option("--skill", required=True, help="Skill name to generate eval data for")
 @click.option("--output", type=click.Path(), default=None,
               help="Output directory (default: datasets/skills/<skill>/)")
-@click.option("--model", default="openrouter/google/gemini-2.5-flash",
-              help="LiteLLM model string for relevance scoring")
+@click.option("--model", default=None,
+              help="LiteLLM model for relevance scoring (default: the judge role resolved from your Hermes config, as evolve_skill does)")
 @click.option("--max-examples", default=50, help="Max eval examples to generate")
 @click.option("--dry-run", is_flag=True, help="Show message counts without LLM scoring")
 @click.option("--accept-split-drift", is_flag=True, default=False, help="Proceed when the rebuild would move prompts recorded in earlier mined splits across the holdout boundary; the new assignment is recorded.")
@@ -1142,18 +1169,21 @@ def main(source, skill, output, model, max_examples, dry_run, accept_split_drift
     except SplitDriftError as exc:
         console.print(f"[red]✗ {escape(str(exc))}[/red]")
         sys.exit(1)
+    except HermesProviderError as exc:
+        console.print(f"[red]✗ {escape(str(exc))}[/red]")
+        raise SystemExit(2)
 
 
 def _run_import(
     source: str,
     skill: str,
     output: Optional[str],
-    model: str,
+    model: Optional[str],
     max_examples: int,
     dry_run: bool,
     accept_split_drift: bool = False,
 ) -> None:
-    """Body of the CLI, split out so ``main`` can turn ``HermesHomeError`` and ``SplitDriftError`` into clean exits."""
+    """Body of the CLI, split out so ``main`` can turn ``HermesHomeError``, ``SplitDriftError`` and ``HermesProviderError`` into clean exits."""
     try:
         skill_name, skill_text = _load_skill_text(skill)
     except FileNotFoundError as e:

@@ -866,6 +866,10 @@ class TestGoldenRowValidation:
         path = _golden(tmp_path, '{"input":"q","expected":[1]}\n')
         _assert_golden_error(path, 1, "'expected'")
 
+    def test_duplicate_key_raises_golden_case_error(self, tmp_path):
+        path = _golden(tmp_path, '\n{"input":"q","input":"r","expected":"a"}\n')
+        _assert_golden_error(path, 2, "duplicate key 'input'")
+
     def test_blank_input_raises(self, tmp_path):
         path = _golden(tmp_path, '{"input":"  ","expected":"x"}\n')
         _assert_golden_error(path, 1, "'input'")
@@ -987,6 +991,14 @@ class TestGoldenRowValidation:
         assert [e.to_dict() for e in loaded.train] == [e.to_dict() for e in ds.train]
         assert [e.to_dict() for e in loaded.val] == [e.to_dict() for e in ds.val]
         assert [e.to_dict() for e in loaded.holdout] == [e.to_dict() for e in ds.holdout]
+
+
+class TestEvalDatasetLoadDuplicateKeys:
+    def test_pre_split_duplicate_names_file_and_line(self, tmp_path):
+        row = '{"task_input":"a","task_input":"b","expected_behavior":"x","difficulty":"easy","category":"c","source":"s"}\n'
+        (tmp_path / "train.jsonl").write_text(row)
+        with pytest.raises(ValueError, match=r"train\.jsonl:1: duplicate key 'task_input'"):
+            EvalDataset.load(tmp_path)
 
 
 class TestCrossSplitPrompts:

@@ -642,6 +642,7 @@ def evolve(
     ))
     root_logger = logging.getLogger()
     root_logger.addHandler(file_handler)
+    evolved_description: Optional[str] = None
     try:
         try:
             register_litellm_failure_callback()
@@ -2016,6 +2017,30 @@ def evolve(
                 regression_guard=regression_guard if closed_loop_suite_path is not None else None,
                 regression_guard_reps=regression_guard_reps if regression_guard else None,
             )
+            preserved_fields: dict[str, Any] = {"candidate_preserved": False}
+            failed_path = output_dir / "evolved_FAILED.json"
+            try:
+                if evolved_description is not None and not text_unchanged(
+                    baseline_description, evolved_description,
+                ):
+                    failed_manifest = manifest.replace_description(
+                        tool_name,
+                        redact_new_credentials(evolved_description, baseline_description),
+                    )
+                    preserved_fields = {
+                        "candidate_preserved": True,
+                        "candidate_sha256": write_artifact(
+                            failed_path, _manifest_text(failed_manifest),
+                        ),
+                    }
+            except Exception as write_err:
+                logger.warning(
+                    "Could not save %s: %s: %s",
+                    failed_path, type(write_err).__name__, write_err,
+                )
+            else:
+                if preserved_fields["candidate_preserved"]:
+                    console.print(f"  Saved optimized candidate to {failed_path}")
             write_cost_ceiling_abort(
                 exc,
                 output_dir=output_dir,
@@ -2023,6 +2048,7 @@ def evolve(
                 extra_fields={
                     "artifact_type": "tool_description",
                     "target_tool": tool_name,
+                    **preserved_fields,
                 },
                 schema_version="5",
             )

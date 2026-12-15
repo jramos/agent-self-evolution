@@ -30,7 +30,7 @@ from evolution.code.trace import build_repair_trace, containment_of, write_repai
 from evolution.core.sandbox import require_sandbox_or_fail
 from evolution.code.worktree import WorktreeEnv, WorktreeError
 from evolution.core.hermes_home import HermesHomeError
-from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
+from evolution.core.hermes_provider import HermesProviderError, reasoning_safe_lm_kwargs, resolve_default_lm
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
@@ -131,7 +131,7 @@ def _resolve_proposer(proposer_model: str | None, *, ceiling_usd: float | None,
                                   ceiling_usd=ceiling_usd, allow_unpriced=allow_unpriced)
     # 32000 so a whole-file rewrite + reasoning doesn't truncate on larger tools
     # (an 8000 cap silently truncated → unparseable → false "couldn't repair").
-    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=32000)
+    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=32000))
     console.print(f"  [dim]proposer model: {rlm.model}[/dim]")
     return build_dspy_proposer(lm)
 

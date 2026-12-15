@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Optional, Sequence
 
+from evolution.core.strict_json import DuplicateKeyError, loads_unique
+from evolution.validation.report import _conv_matches
+
 
 @dataclass(frozen=True)
 class Task:
@@ -91,7 +94,9 @@ class TaskSuite:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             try:
-                obj = json.loads(line)
+                obj = loads_unique(line)
+            except DuplicateKeyError as exc:
+                raise ValueError(f"{path}:{lineno}: {exc}") from exc
             except json.JSONDecodeError as exc:
                 raise ValueError(
                     f"{path}:{lineno}: invalid JSON: {exc}"
@@ -189,6 +194,14 @@ def _check_fixture_path(path: object, source: str) -> None:
         )
 
 
+_TOOL_LIST_BYPASS_ACTIONS = frozenset({"skill_select", "patch", "convention"})
+
+
+def _tool_lists_scored(expected_action: Optional[str], test_command: Optional[str]) -> bool:
+    """True iff ``score_task`` judges the row by its tool lists."""
+    return expected_action not in _TOOL_LIST_BYPASS_ACTIONS and test_command is None
+
+
 def task_from_dict(obj: object, *, source: str) -> Task:
     """Build a ``Task`` from one decoded suite row, raising ``ValueError``
     prefixed with ``source`` (e.g. ``path:line``) for any malformed field."""
@@ -264,6 +277,22 @@ def task_from_dict(obj: object, *, source: str) -> Task:
             f"'required_cmd_substr' (else the verdict always fails)."
         )
     acceptable_skills, ignored_skills = _skill_select_fields(obj, expected_action, source)
+    expected_tools = _string_list(obj, "expected_tools", source)
+    forbidden_tools = _string_list(obj, "forbidden_tools", source)
+    if _tool_lists_scored(expected_action, test_command):
+        overlap = sorted(set(expected_tools) & set(forbidden_tools))
+        if overlap:
+            raise ValueError(
+                f"{source}: {overlap} appear in both expected_tools and forbidden_tools"
+            )
+    if expected_action == "convention":
+        for forb in forbidden_cmd_substr:
+            for req in required_cmd_substr:
+                if _conv_matches(forb, req):
+                    raise ValueError(
+                        f"{source}: forbidden_cmd_substr {forb!r} matches "
+                        f"required_cmd_substr {req!r}, so the task can never pass"
+                    )
     split = obj.get("split")
     if "split" in obj and split not in _SPLITS:
         raise ValueError(
@@ -272,8 +301,8 @@ def task_from_dict(obj: object, *, source: str) -> Task:
     return Task(
         task_id=obj["task_id"],
         user_message=obj["user_message"],
-        expected_tools=_string_list(obj, "expected_tools", source),
-        forbidden_tools=_string_list(obj, "forbidden_tools", source),
+        expected_tools=expected_tools,
+        forbidden_tools=forbidden_tools,
         fixture_setup=dict(fixture_setup),
         test_command=test_command,
         expected_save_content=expected_save_content,

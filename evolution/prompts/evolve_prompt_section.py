@@ -73,6 +73,7 @@ from evolution.core.quality_gate import (
     print_skipped_output_notices,
     resolve_floor_fallback,
     text_unchanged,
+    write_artifact,
     write_gate_decision,
 )
 from evolution.core.run_inputs import build_run_inputs
@@ -741,6 +742,7 @@ def evolve_prompt_section(
     # The pre-flight's score, thresholds and rep counts, persisted on every
     # later gate_decision; None when the pre-flight is skipped.
     preflight_block: Optional[dict] = None
+    evolved_text: Optional[str] = None
 
     try:
         start_time = time.time()
@@ -1074,6 +1076,24 @@ def evolve_prompt_section(
         )
     except CostCeilingExceeded as exc:
         console.print(f"[red]✗ Cost ceiling exceeded: {exc}[/red]")
+        preserved_fields: dict[str, Any] = {"candidate_preserved": False}
+        evolved_path = output_dir / "evolved_section.txt"
+        writing = output_dir / "baseline_section.txt"
+        try:
+            if evolved_text is not None and not text_unchanged(baseline_text, evolved_text):
+                write_artifact(writing, baseline_text)
+                writing = evolved_path
+                preserved_fields = {
+                    "candidate_preserved": True,
+                    "candidate_sha256": write_artifact(evolved_path, evolved_text),
+                }
+        except Exception as write_err:
+            logger.warning(
+                "Could not save %s: %s: %s", writing, type(write_err).__name__, write_err,
+            )
+        else:
+            if preserved_fields["candidate_preserved"]:
+                console.print(f"  Saved optimized candidate to {evolved_path}")
         write_gate_decision(output_dir, {
             "schema_version": _GATE_SCHEMA_VERSION,
             "decision": "aborted",
@@ -1085,6 +1105,7 @@ def evolve_prompt_section(
             **({"saturation_preflight": preflight_block} if preflight_block is not None else {}),
             "pr_created": disabled_pr_block(),
             **section_payload,
+            **preserved_fields,
         })
         return {"decision": "aborted", "reason": exc.reason}
     except AgentRateLimited as exc:

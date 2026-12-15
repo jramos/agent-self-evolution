@@ -20,6 +20,8 @@ from evolution.core.dataset_builder import (
 )
 from evolution.core import external_importers
 from evolution.core.external_importers import HermesSessionImporter
+from evolution.core.hermes_content import HERMES_CONTENT_JSON_PREFIX
+from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.split_snapshot import SNAPSHOT_NAME, SplitDriftError
 from evolution.tools.session_mining import (
     CATEGORY_AGREED,
@@ -554,6 +556,44 @@ class TestToolRelevanceFilterBandDecision:
         assert drops["noisy_middle"] == 1
 
 
+class TestToolRelevanceFilterProviderFactory:
+    """The relevance LM is built from the resolved provider, so a Codex or
+    Nous factory carries its own credentials into the judge calls."""
+
+    @staticmethod
+    def _score_with_factory(manifest: ToolManifest, model: str, source: str):
+        fake = MagicMock()
+        factory = MagicMock(return_value=fake)
+        resolved = ResolvedLM(model, {}, source, lm_factory=factory)
+        rf = _make_filter_with_scorer(manifest, json.dumps({
+            "relevant": True,
+            "correct_tool": "search_files",
+            "confidence": 0.9,
+        }))
+        candidates = [{"task_input": "Find Python tests", "invoked_tool": "search_files", "source": "hermes"}]
+        with patch("evolution.tools.session_mining.resolve_default_lm", return_value=resolved):
+            examples, _ = rf.filter_and_score(candidates, max_examples=10)
+        return factory, fake, examples
+
+    def test_codex_factory_is_used(self, manifest, mock_dspy_for_filter):
+        factory, fake, examples = self._score_with_factory(
+            manifest, "openai/gpt-5-codex", "hermes-config:openai-codex(base_url=x)",
+        )
+        factory.assert_called_once_with()
+        fake.copy.assert_called_once_with(max_tokens=16000)
+        mock_dspy_for_filter.LM.assert_not_called()
+        assert [ex.task_input for ex in examples] == ["Find Python tests"]
+
+    def test_nous_factory_is_used(self, manifest, mock_dspy_for_filter):
+        factory, fake, examples = self._score_with_factory(
+            manifest, "openai/Hermes-4-70B", "hermes-config:nous(base_url=x)",
+        )
+        factory.assert_called_once_with()
+        fake.copy.assert_called_once_with(temperature=0.0, max_tokens=2000)
+        mock_dspy_for_filter.LM.assert_not_called()
+        assert [ex.task_input for ex in examples] == ["Find Python tests"]
+
+
 class TestToolRelevanceFilterEdgeCases:
     """Drop reasons that aren't the confidence band itself."""
 
@@ -581,6 +621,28 @@ class TestToolRelevanceFilterEdgeCases:
         examples, drops = rf.filter_and_score(candidates, max_examples=10)
         assert examples == []
         assert drops["judge_error"] == 1
+
+    def test_first_judge_exception_is_logged_once(self, manifest, mock_dspy_for_filter, caplog):
+        class AuthenticationError(Exception):
+            pass
+
+        rf = _make_filter_with_scorer(manifest, "")
+        rf.scorer = MagicMock(side_effect=AuthenticationError("invalid api key"))
+        candidates = [
+            {"task_input": f"Find files {i}", "invoked_tool": "search_files", "source": "hermes"}
+            for i in range(3)
+        ]
+
+        with caplog.at_level("WARNING", logger="evolution.tools.session_mining"):
+            examples, drops = rf.filter_and_score(candidates, max_examples=10)
+
+        assert examples == []
+        assert drops["judge_error"] == 3
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "AuthenticationError" in warnings[0]
+        assert "invalid api key" in warnings[0]
+        assert "Find files" not in warnings[0]
 
     def test_correct_tool_outside_manifest_dropped(self, manifest, mock_dspy_for_filter):
         # The judge hallucinates a tool name not in the manifest.
@@ -974,6 +1036,72 @@ def _chain_turns(prompt: str) -> list[dict]:
         {"role": "assistant", "content": "done",
          "tool_calls": [{"function": {"name": "search_files"}}]},
     ]
+
+
+class TestToolMinerEnvelopeBoundary:
+    USER_A = "Please summarise the open issues list"
+    USER_C = "Thanks, that is everything for today"
+
+    def _candidates(self, manifest, tmp_path, user_b: str, *, with_reply_a: bool):
+        turns = [{"role": "user", "content": self.USER_A}]
+        if with_reply_a:
+            turns.append({"role": "assistant", "content": "reply A"})
+        turns += [
+            {"role": "user", "content": user_b},
+            {
+                "role": "assistant",
+                "content": "reply B",
+                "tool_calls": [{"function": {"name": "search_files"}}],
+            },
+            {"role": "user", "content": self.USER_C},
+        ]
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [("s1", "cli", 1.0, turns)])
+        with patch.object(HermesSessionImporter, "STATE_DB", db):
+            return HermesToolImporter.extract_candidates(manifest)
+
+    def test_approved_fixture_gives_no_candidate(self, manifest, tmp_path):
+        candidates, drops = self._candidates(
+            manifest, tmp_path, HERMES_CONTENT_JSON_PREFIX + "{not json", with_reply_a=True
+        )
+        assert candidates == []
+        assert drops["short_task"] == 1
+        assert drops["no_tool_calls"] == 2
+
+    def test_malformed_envelope_row_stays_a_boundary(self, manifest, tmp_path):
+        candidates, drops = self._candidates(
+            manifest, tmp_path, HERMES_CONTENT_JSON_PREFIX + "{not json", with_reply_a=False
+        )
+        assert candidates == []
+        assert drops["short_task"] == 1
+        assert drops["no_tool_calls"] == 2
+
+    def test_malformed_part_row_stays_a_boundary(self, manifest, tmp_path):
+        candidates, drops = self._candidates(
+            manifest,
+            tmp_path,
+            HERMES_CONTENT_JSON_PREFIX + json.dumps([{"type": "text"}]),
+            with_reply_a=False,
+        )
+        assert candidates == []
+        assert drops["short_task"] == 1
+        assert drops["no_tool_calls"] == 2
+
+    def test_image_turn_does_not_lend_its_tool_to_the_previous_prompt(self, manifest, tmp_path):
+        image = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        db = tmp_path / "state.db"
+        make_hermes_state_db(db, [("s1", "cli", 1.0, [
+            {"role": "user", "content": self.USER_A},
+            {"role": "user", "content": HERMES_CONTENT_JSON_PREFIX + json.dumps(image)},
+            {
+                "role": "assistant",
+                "content": "reply B",
+                "tool_calls": [{"function": {"name": "search_files"}}],
+            },
+        ])])
+        with patch.object(HermesSessionImporter, "STATE_DB", db):
+            candidates, _ = HermesToolImporter.extract_candidates(manifest)
+        assert candidates == []
 
 
 class TestToolLineageMining:

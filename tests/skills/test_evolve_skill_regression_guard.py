@@ -6,6 +6,7 @@ replaced with a fake that returns chosen per-task rep counts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -17,6 +18,7 @@ from click.testing import CliRunner
 
 from evolution.core.lm_timing_callback import COST_LEDGER, CostCeilingExceeded
 from evolution.skills.evolve_skill import evolve, main
+from evolution.skills.skill_module import reassemble_skill
 from evolution.validation.report import PhaseResult, TaskResult, ValidationReport, WinLoss
 from tests.skills.test_evolve_skill_cl_aware_gate import (
     _BASELINE_BODY,
@@ -306,6 +308,10 @@ class TestHealthyBand:
 
         payload = _latest_gate_decision(tmp_path)
         assert (payload["decision"], payload["reason"]) == ("aborted", "cost_ceiling_exceeded")
+        saved = (_latest_run_dir(tmp_path) / "evolved_FAILED.md").read_bytes()
+        assert saved == reassemble_skill(_SKILL_FRONTMATTER, _EVOLVED).encode()
+        assert payload["candidate_preserved"] is True
+        assert payload["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
 
     def test_console_names_the_vetoing_tasks(self, skill_dir, suite_file, tmp_path, monkeypatch, capsys):  # noqa: F811
         monkeypatch.chdir(tmp_path)

@@ -224,7 +224,7 @@ Standalone session-history importer. Useful for previewing what `--eval-source s
 | `--source {claude-code,copilot,hermes,all}` | `all` | Which session source(s) to mine. |
 | `--skill <name>` | required | Target skill name. |
 | `--output <dir>` | `datasets/skills/<skill>/` | Where to write `train/val/holdout.jsonl`. |
-| `--model <name>` | `openrouter/google/gemini-2.5-flash` | LiteLLM model for relevance scoring. |
+| `--model <name>` | the judge role from the Hermes config | Model for relevance scoring. Resolved once, inside scoring, after mining finds messages (an import that mines none needs no provider), and printed as `Relevance model: <model> (<source>)`; an unresolvable provider exits 2. |
 | `--max-examples <int>` | `50` | Cap on generated eval examples. |
 | `--dry-run` | off | Show source counts without LLM scoring. |
 | `--accept-split-drift` | off | A mined rebuild exits 1, saving nothing, when it would move a prompt recorded in `mined_split.json` across the holdout boundary, when that record is unreadable or for another version/miner/assignment, or when it first adopts an existing unrecorded mined dataset. This flag accepts the new assignment and records it. |

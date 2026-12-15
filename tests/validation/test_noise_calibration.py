@@ -11,6 +11,7 @@ from evolution.validation.noise_calibration import (
     aggregate_noise,
     calibrate_noise,
     load_noise_sidecar,
+    noise_sidecar_path,
     noise_floor_pass_count,
     noise_sidecar_unusable_reason,
     noise_tolerances,
@@ -510,6 +511,13 @@ def test_sidecar_roundtrip(tmp_path):
     loaded = load_noise_sidecar(suite_path)
     assert loaded["suite_sha256"] == "sha"
     assert loaded["runs"] == 1
+
+
+def test_load_sidecar_rejects_duplicate_keys(tmp_path):
+    suite_path = tmp_path / "s.jsonl"
+    noise_sidecar_path(suite_path).write_text('{"reps": 3, "reps": 5}')
+    with pytest.raises(ValueError, match=r"noise\.json: duplicate key 'reps'"):
+        load_noise_sidecar(suite_path)
 
 
 def test_load_sidecar_absent_returns_none(tmp_path):

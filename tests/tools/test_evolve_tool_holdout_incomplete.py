@@ -6,6 +6,7 @@ scorer is replaced, so a chosen description fails one holdout row.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,10 +14,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from evolution.core import saturation_check
+from evolution.core.constraints import ConstraintResult, ConstraintValidator
 from evolution.core.lm_timing_callback import CostCeilingExceeded
 from evolution.core.pr_automation import PRResult
 from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
 from evolution.tools import evolve_tool
+from evolution.tools.tool_source import ToolManifest
 from tests.core.test_holdout_eval import failing_rows_scorer
 from tests.tools.test_evolve_tool_cl_aware_gate import (
     _EVOLVED_DESCRIPTION,
@@ -40,8 +43,11 @@ _SIDE_EFFECTS = (
 )
 
 
-def _run(manifest_path: Path, run_dir: Path, *, skip: bool, scorer) -> tuple[object, MagicMock, dict]:
-    gepa = MagicMock(side_effect=_make_fake_gepa(_EVOLVED_DESCRIPTION))
+def _run(
+    manifest_path: Path, run_dir: Path, *, skip: bool, scorer,
+    evolved_description: str = _EVOLVED_DESCRIPTION,
+) -> tuple[object, MagicMock, dict]:
+    gepa = MagicMock(side_effect=_make_fake_gepa(evolved_description))
     side_effects = {name: MagicMock(name=name) for name in _SIDE_EFFECTS}
     # Shaped like the real returns, so a run that wrongly reaches them still
     # ends in a verdict instead of a mock-unpacking crash.
@@ -50,7 +56,9 @@ def _run(manifest_path: Path, run_dir: Path, *, skip: bool, scorer) -> tuple[obj
     side_effects["create_pr"].return_value = PRResult(status="skipped", reason="test")
     side_effects["_emit_patch"].return_value = ""
 
-    with _patch_stack(sat_report=_healthy_report(), fake_cache=None), \
+    with _patch_stack(
+        sat_report=_healthy_report(), fake_cache=None, evolved_description=evolved_description,
+    ), \
             patch.object(evolve_tool, "saturation_preflight", new=_real_preflight), \
             patch.object(evolve_tool, "_holdout_evaluate_with_metric", new=_real_delegate), \
             patch.object(evolve_tool, "score_holdout_rows", new=scorer), \
@@ -166,6 +174,168 @@ def test_cost_ceiling_inside_the_holdout_is_a_cost_abort(
     assert result == {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
     assert (payload["decision"], payload["reason"]) == ("aborted", "cost_ceiling_exceeded")
     assert "holdout_failure" not in payload
+    saved = (run_dir / "evolved_FAILED.json").read_bytes()
+    assert saved == _manifest_bytes(temp_manifest, _EVOLVED_DESCRIPTION)
+    assert payload["candidate_preserved"] is True
+    assert payload["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
+
+
+def _manifest_bytes(manifest_path: Path, description: str) -> bytes:
+    expected = json.dumps(evolve_tool._manifest_to_dict(
+        ToolManifest.from_json_file(manifest_path).replace_description("search_files", description)
+    ), indent=2) + "\n"
+    return expected.encode()
+
+
+def test_ceiling_trip_redacts_a_new_credential(
+    temp_manifest: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,  # noqa: F811
+):
+    run_dir = tmp_path / "run"
+    tok = "ghp_" + "A" * 36
+    description = f"{_EVOLVED_DESCRIPTION} Token {tok} here."
+    scorer = failing_rows_scorer(
+        lambda t: t == description, [], error=lambda: CostCeilingExceeded(10.0, 5.0),
+    )
+    # The static no_new_credentials check would reject this candidate before
+    # the holdout, so it is passed here to reach the ceiling handler.
+    monkeypatch.setattr(
+        ConstraintValidator, "_check_no_new_credentials",
+        lambda self, candidate, baseline: ConstraintResult(
+            passed=True, constraint_name="no_new_credentials", message="ok",
+        ),
+    )
+
+    _run(temp_manifest, run_dir, skip=False, scorer=scorer, evolved_description=description)
+
+    saved = (run_dir / "evolved_FAILED.json").read_bytes()
+    gate = (run_dir / "gate_decision.json").read_text()
+    out = capsys.readouterr()
+    assert saved == _manifest_bytes(
+        temp_manifest, f"{_EVOLVED_DESCRIPTION} Token [REDACTED:github] here.",
+    )
+    assert tok.encode() not in saved
+    assert tok not in gate
+    assert tok not in out.out + out.err
+    assert json.loads(gate)["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
+
+
+def test_unpriced_trip_after_the_search_keeps_the_candidate(
+    temp_manifest: Path, tmp_path: Path,  # noqa: F811
+):
+    run_dir = tmp_path / "run"
+    scorer = failing_rows_scorer(
+        _is_evolved, [],
+        error=lambda: CostCeilingExceeded(0.0, 5.0, reason="unpriced_model", model="m"),
+    )
+
+    result, _, _ = _run(temp_manifest, run_dir, skip=False, scorer=scorer)
+
+    payload = json.loads((run_dir / "gate_decision.json").read_text())
+    saved = (run_dir / "evolved_FAILED.json").read_bytes()
+    assert result == {"decision": "aborted", "reason": "unpriced_model"}
+    assert (payload["decision"], payload["reason"]) == ("aborted", "unpriced_model")
+    assert saved == _manifest_bytes(temp_manifest, _EVOLVED_DESCRIPTION)
+    assert payload["candidate_preserved"] is True
+    assert payload["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
+
+
+def test_stale_failed_file_is_overwritten(
+    temp_manifest: Path, tmp_path: Path,  # noqa: F811
+):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "evolved_FAILED.json").write_text("STALE")
+    scorer = failing_rows_scorer(_is_evolved, [], error=lambda: CostCeilingExceeded(10.0, 5.0))
+
+    _run(temp_manifest, run_dir, skip=False, scorer=scorer)
+
+    payload = json.loads((run_dir / "gate_decision.json").read_text())
+    saved = (run_dir / "evolved_FAILED.json").read_bytes()
+    assert b"STALE" not in saved
+    assert saved == _manifest_bytes(temp_manifest, _EVOLVED_DESCRIPTION)
+    assert payload["candidate_sha256"] == hashlib.sha256(saved).hexdigest()
+
+
+def test_failed_write_keeps_the_cost_abort(
+    temp_manifest: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+):
+    run_dir = tmp_path / "run"
+    real_write_artifact = evolve_tool.write_artifact
+
+    def write_artifact(path: Path, text: str) -> str:
+        if path.name == "evolved_FAILED.json":
+            raise OSError("disk full")
+        return real_write_artifact(path, text)
+
+    monkeypatch.setattr(evolve_tool, "write_artifact", write_artifact)
+    scorer = failing_rows_scorer(_is_evolved, [], error=lambda: CostCeilingExceeded(10.0, 5.0))
+
+    with caplog.at_level("WARNING", logger=evolve_tool.logger.name):
+        result, _, _ = _run(temp_manifest, run_dir, skip=False, scorer=scorer)
+
+    payload = json.loads((run_dir / "gate_decision.json").read_text())
+    assert result == {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+    assert payload["candidate_preserved"] is False
+    assert "candidate_sha256" not in payload
+    assert any(
+        r.levelname == "WARNING" and "evolved_FAILED.json" in r.getMessage()
+        and "disk full" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_failed_candidate_preparation_keeps_the_cost_abort(
+    temp_manifest: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+):
+    run_dir = tmp_path / "run"
+
+    def manifest_text(manifest: ToolManifest) -> str:
+        raise ValueError("cannot serialize")
+
+    monkeypatch.setattr(evolve_tool, "_manifest_text", manifest_text)
+    scorer = failing_rows_scorer(_is_evolved, [], error=lambda: CostCeilingExceeded(10.0, 5.0))
+
+    with caplog.at_level("WARNING", logger=evolve_tool.logger.name):
+        result, _, _ = _run(temp_manifest, run_dir, skip=False, scorer=scorer)
+
+    payload = json.loads((run_dir / "gate_decision.json").read_text())
+    assert result == {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+    assert (payload["decision"], payload["reason"]) == ("aborted", "cost_ceiling_exceeded")
+    assert payload["candidate_preserved"] is False
+    assert "candidate_sha256" not in payload
+    assert not (run_dir / "evolved_FAILED.json").exists()
+    assert any(
+        r.levelname == "WARNING" and "evolved_FAILED.json" in r.getMessage()
+        and "cannot serialize" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_unchanged_candidate_trip_writes_nothing(
+    temp_manifest: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+):
+    run_dir = tmp_path / "run"
+    (baseline,) = [
+        t.description for t in ToolManifest.from_json_file(temp_manifest).tools
+        if t.name == "search_files"
+    ]
+    monkeypatch.setattr(
+        ConstraintValidator, "validate_candidate_static",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(CostCeilingExceeded(10.0, 5.0)),
+    )
+
+    result, gepa, _ = _run(
+        temp_manifest, run_dir, skip=False, scorer=failing_rows_scorer(lambda t: False, []),
+        evolved_description=f"  {baseline}\n",
+    )
+
+    payload = json.loads((run_dir / "gate_decision.json").read_text())
+    assert gepa.called
+    assert result == {"decision": "aborted", "reason": "cost_ceiling_exceeded"}
+    assert payload["candidate_preserved"] is False
+    assert "candidate_sha256" not in payload
     assert not (run_dir / "evolved_FAILED.json").exists()
 
 

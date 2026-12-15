@@ -375,14 +375,14 @@ def adjudicate_main():
     def _adj(in_path, out, max_cost, require_sandbox):
         require_sandbox_or_fail(require_sandbox)
         import dspy
-        from evolution.core.hermes_provider import resolve_default_lm
+        from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
         from evolution.core.lm_timing_callback import (
             COST_LEDGER, LMTimingCallback, register_litellm_cost_callback,
             register_litellm_failure_callback)
         from evolution.code.campaign import PROPOSER_MAX_TOKENS
 
         rlm = resolve_default_lm(role="optimizer")
-        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS)
+        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
         dspy.configure(callbacks=[LMTimingCallback()])
         register_litellm_cost_callback()
         register_litellm_failure_callback()
@@ -540,14 +540,14 @@ def main():
         require_sandbox_or_fail(require_sandbox)
         import dspy
         from pathlib import Path
-        from evolution.core.hermes_provider import resolve_default_lm
+        from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
         from evolution.core.lm_timing_callback import (
             COST_LEDGER, LMTimingCallback, register_litellm_cost_callback,
             register_litellm_failure_callback)
         from evolution.code.campaign import PROPOSER_MAX_TOKENS
         from evolution.code.worktree import WorktreeEnv
         rlm = resolve_default_lm(role="optimizer")
-        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS)
+        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
         dspy.configure(callbacks=[LMTimingCallback()])
         register_litellm_cost_callback()
         register_litellm_failure_callback()

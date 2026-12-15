@@ -23,6 +23,7 @@ from evolution.core.fitness import (
     _clamp_to_unit,
     _score_behavioral_example,
 )
+from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
 from evolution.tools.tool_source import ToolManifest
 
 logger = logging.getLogger(__name__)
@@ -89,10 +90,13 @@ class ToolJudge:
         lm = dspy.LM(
             _lm.model,
             **_lm.lm_kwargs,
-            temperature=0.0,
-            max_tokens=4000,
-            request_timeout=60,
-            num_retries=5,
+            **reasoning_safe_lm_kwargs(
+                _lm.model,
+                temperature=0.0,
+                max_tokens=4000,
+                request_timeout=60,
+                num_retries=5,
+            ),
         )
 
         with dspy.context(lm=lm):

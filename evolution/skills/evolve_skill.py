@@ -1050,6 +1050,7 @@ def evolve(
     ))
     root_logger = logging.getLogger()
     root_logger.addHandler(file_handler)
+    evolved_full: Optional[str] = None
     try:
         try:
             register_litellm_failure_callback()
@@ -2634,6 +2635,26 @@ def evolve(
             logger.error("Run stopped: %s", exc)
             raise
         except CostCeilingExceeded as exc:
+            preserved_fields: dict[str, Any] = {"candidate_preserved": False}
+            failed_path = output_dir / "evolved_FAILED.md"
+            try:
+                if evolved_full is not None and not _is_unchanged_candidate(
+                    skill["frontmatter"], skill["body"], evolved_full,
+                ):
+                    preserved_fields = {
+                        "candidate_preserved": True,
+                        "candidate_sha256": write_artifact(
+                            failed_path, redact_new_credentials(evolved_full, skill["raw"]),
+                        ),
+                    }
+            except Exception as write_err:
+                logger.warning(
+                    "Could not save %s: %s: %s",
+                    failed_path, type(write_err).__name__, write_err,
+                )
+            else:
+                if preserved_fields["candidate_preserved"]:
+                    console.print(f"  Saved optimized candidate to {failed_path}")
             write_cost_ceiling_abort(
                 exc,
                 output_dir=output_dir,
@@ -2649,6 +2670,7 @@ def evolve(
                     regression_guard_reps=regression_guard_reps if regression_guard else None,
                     closed_loop_artifact_format=closed_loop_artifact_format,
                 ),
+                extra_fields=preserved_fields,
                 schema_version="5",
             )
             return

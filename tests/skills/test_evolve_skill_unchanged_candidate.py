@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from evolution.core.lm_timing_callback import CostCeilingExceeded
 from tests.skills.test_evolve_skill_cl_aware_gate import (
     _BASELINE_BODY,
     _SKILL_FRONTMATTER,
@@ -169,6 +170,37 @@ class TestUnchangedCandidateWithCompiledFloor:
         assert (payload["decision"], payload["reason"]) == ("deploy", "floor_fallback")
         deployed = (_latest_run_dir(tmp_path) / "evolved_skill.md").read_text()
         assert _FLOOR_TEXT in deployed
+
+    def test_ceiling_trip_in_the_guard_keeps_no_candidate(
+        self, skill_dir: Path, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        fake_cache = MagicMock()
+        fake_cache.force_run.return_value = _fake_validation_report(
+            baseline_pass=[True, True, True, True, True, False, False],
+            evolved_pass=[True, True, True, True, True, False, False],
+        )
+        guard = MagicMock()
+        guard.validate.side_effect = CostCeilingExceeded(5.1, 5.0)
+        with _patch_stack(
+            sat_report=_floor_report([1.0] * 7),
+            fake_cache=fake_cache,
+            evolved_body=_BASELINE_BODY,
+        ), _compiled_floor(), patch(
+            "evolution.skills.evolve_skill._build_closed_loop_validator_skill",
+            return_value=guard,
+        ):
+            _run_evolve(skill_dir=skill_dir, extra_kwargs={
+                "compile_floor": True, "regression_guard": True,
+            })
+
+        payload = _latest_gate_decision(tmp_path)
+        guard.validate.assert_called_once()
+        assert (payload["decision"], payload["reason"]) == ("aborted", "cost_ceiling_exceeded")
+        assert payload["candidate_preserved"] is False
+        assert "candidate_sha256" not in payload
+        assert not (_latest_run_dir(tmp_path) / "evolved_FAILED.md").exists()
 
     def test_unchanged_candidate_cannot_ship_on_a_noisy_gain(
         self, skill_dir: Path, tmp_path: Path,  # noqa: F811

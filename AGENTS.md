@@ -243,7 +243,7 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 | `evolved_skill.md` | deploy only | New SKILL.md ready to ship |
 | `baseline_skill.md` | deploy only | Original (for diffing) |
 | `metrics.json` | deploy only | Top-level run summary |
-| `evolved_FAILED.md` | reject, or an abort after GEPA (`holdout_incomplete`, `cl_eval_failed`, gate-stage `cl_eval_incomplete`, `regression_guard_failed`, `regression_guard_incomplete`) | The proposed body that failed (for inspection) |
+| `evolved_FAILED.md` | reject, or an abort after GEPA (`holdout_incomplete`, `cl_eval_failed`, gate-stage `cl_eval_incomplete`, `regression_guard_failed`, `regression_guard_incomplete`), or a cost-ceiling abort after GEPA (`candidate_preserved` / `candidate_sha256` in `gate_decision.json`) | The proposed body that failed (for inspection) |
 
 `output/holdout_looks.jsonl` is one ledger shared by every run under `output/`: forward-only, digests and counts only, locked with `fcntl` (POSIX-only), and counting this machine's runs only. A run dir outside `output/` records `prior_looks: null`.
 
@@ -272,6 +272,7 @@ Per-run dir: `output/<skill>/<YYYYMMDD_HHMMSS>/`. Contents vary by outcome:
 - **A dspy-cache re-run measures zero noise.** Identical prompts are cache hits; a selector A/A needs `lm.copy(rollout_id=...)`.
 - **`max_tokens=16000` on dataset gen LM** — load-bearing. At `eval_dataset_size>=60` the JSON output truncates mid-string with anything lower; the current default `eval_dataset_size=150` makes this even more critical. Locked by `TestSyntheticGeneratorLMConfig`.
 - **`eval_dataset_size=150` is the current default**, sized for a ~53-example holdout that's tight enough on the bootstrap CI to detect ±2% effects. Per-skill calibration runs at smaller N are no longer authoritative.
+- **Reasoning-model roles run at the provider-default temperature with `max_tokens >= 16000`.** o-series and `gpt-N` (N >= 5, except `gpt-5-chat*` and Azure's `gpt-35*`) reject a custom `temperature` and spend completion tokens on hidden reasoning, so `reasoning_safe_lm_kwargs` (`evolution/core/hermes_provider.py`) drops `temperature` (logged at INFO, once per model) and raises a passed `max_tokens` below 16000 to 16000 at every `dspy.LM` site. There is no runtime retry. See [docs/model_resolution.md](docs/model_resolution.md).
 - **Reflection LM `request_timeout=300, num_retries=2`** (vs `=5` for judge) — deliberate fast-fail. A reflection-LM `TimeoutError` triggers MIPROv2 fallback rather than burning more time on a stuck call.
 - **Candidate selection reads `optimized_module.detailed_results`** — only present when GEPA succeeded (and `track_stats=True`). The val-best path reads `details.candidates[details.best_idx]` directly; the `smallest` path additionally consumes `val_aggregate_scores` to walk the ε-band. MIPROv2 fallback path skips both cleanly. `gate_decision.json.knee_point.applied=false` with `reason="no_detailed_results"` is the signal.
 - **`SkillModule.TaskWithSkill` docstring is a placeholder** — `__init__` overwrites the signature instructions per-instance via `with_instructions(skill_text)`. Don't rely on the class-level docstring.
