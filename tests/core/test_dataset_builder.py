@@ -21,8 +21,10 @@ from evolution.core.dataset_builder import (
     SyntheticDatasetBuilder,
     cross_split_duplicate_prompts,
     cross_split_warning,
+    drop_cross_split_prompts,
     holdout_group_index,
     holdout_group_warning,
+    mined_group_of,
     mined_split_group,
     split_examples,
     split_for_group,
@@ -985,3 +987,40 @@ class TestGoldenRowValidation:
         assert [e.to_dict() for e in loaded.train] == [e.to_dict() for e in ds.train]
         assert [e.to_dict() for e in loaded.val] == [e.to_dict() for e in ds.val]
         assert [e.to_dict() for e in loaded.holdout] == [e.to_dict() for e in ds.holdout]
+
+
+class TestCrossSplitPrompts:
+    side = {"a": "train", "b": "holdout", "c": "train"}
+
+    @staticmethod
+    def split_of(m):
+        return TestCrossSplitPrompts.side[m["session_id"]]
+
+    def test_copies_on_two_sides_are_all_dropped(self):
+        msgs = [
+            {"task_input": "Review the PR", "session_id": "a"},
+            {"task_input": "other", "session_id": "a"},
+            {"task_input": "review  the pr", "session_id": "b"},
+        ]
+        kept, n = drop_cross_split_prompts(msgs, self.split_of)
+        assert [m["task_input"] for m in kept] == ["other"] and n == 2
+
+    def test_copies_on_one_side_are_kept_for_dedup(self):
+        msgs = [
+            {"task_input": "Review the PR", "session_id": "a"},
+            {"task_input": "review the pr", "session_id": "c"},
+        ]
+        assert drop_cross_split_prompts(msgs, self.split_of) == (msgs, 0)
+
+    def test_copies_equal_in_their_first_2000_characters_are_one_prompt(self):
+        prefix = "review " + "x" * 2000
+        msgs = [
+            {"task_input": prefix + " in the train session", "session_id": "a"},
+            {"task_input": prefix + " in the holdout session", "session_id": "b"},
+        ]
+        kept, n = drop_cross_split_prompts(msgs, self.split_of)
+        assert kept == [] and n == 2
+
+    def test_mined_group_of_matches_the_built_example(self):
+        msg = {"task_input": "categorize " + "x" * 2100, "source": "claude-code", "session_id": ""}
+        assert mined_group_of(msg) == mined_split_group("claude-code", "", msg["task_input"][:2000])

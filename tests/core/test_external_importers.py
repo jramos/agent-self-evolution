@@ -54,7 +54,10 @@ from evolution.core.constraints import ConstraintValidator
 from evolution.core.dataset_builder import (
     EvalExample,
     mined_split_group,
+    mined_split_ratios,
+    prompt_dedup_key,
     split_examples,
+    split_for_group,
     split_group_counts,
 )
 from evolution.core.stats import paired_bootstrap
@@ -2095,7 +2098,9 @@ class TestRelevanceFilterSplitGroup:
 
         assert len(examples) == 1
         stored = (prefix + "A")[:2000]
-        assert examples[0].split_group == "claude-code:prompt:" + hashlib.sha256(stored.encode()).hexdigest()
+        assert examples[0].split_group == (
+            "claude-code:prompt:" + hashlib.sha256(prompt_dedup_key(stored).encode()).hexdigest()
+        )
 
     def test_build_dataset_keeps_sessions_whole(self, mock_dspy, tmp_path):
         messages = [
@@ -2819,3 +2824,77 @@ class TestLineageLogging:
             ids = [sid for sid, _ in iter_hermes_sessions()]
         assert ids == ["good-new", "good-old"]
         assert importer_warnings(caplog) == [legacy_warning()]
+
+
+class TestRelevanceFilterQuarantine:
+    """A prompt mined in conversations on both sides of the split is dropped,
+    so a new copy can remove it from the holdout but never move it into train."""
+
+    @pytest.fixture(autouse=True)
+    def _skill_source_env(self, tmp_path, monkeypatch):
+        fake_repo = tmp_path / "fake_skill_repo"
+        (fake_repo / "skills").mkdir(parents=True)
+        monkeypatch.setenv("SKILL_SOURCES_HERMES_REPO", str(fake_repo))
+
+    @pytest.fixture
+    def mock_dspy(self):
+        with patch("evolution.core.external_importers.dspy") as mock:
+            mock.context.return_value.__enter__ = MagicMock(return_value=None)
+            mock.context.return_value.__exit__ = MagicMock(return_value=False)
+            yield mock
+
+    @staticmethod
+    def _filter() -> RelevanceFilter:
+        rf = RelevanceFilter.__new__(RelevanceFilter)
+        rf.model = "test-model"
+        rf.seed = 42
+        rf.scorer = MagicMock(return_value=SimpleNamespace(scoring=_RELEVANT_SCORING))
+        return rf
+
+    def test_copy_switch_drops_the_prompt_instead_of_moving_it(self, mock_dspy):
+        text = "categorize the quarterly notes"
+        run1 = [{"task_input": text, "source": "claude-code", "session_id": "cc2"}]
+        run2 = run1 + [{"task_input": text, "source": "hermes", "session_id": "h6", "assistant_response": "done"}]
+        SKILL = "Sort text into topics. Categorize content."
+        ex1 = self._filter().filter_and_score(run1, "categorize", SKILL, max_examples=10)
+        assert [split_for_group(e.split_group, seed=42, **mined_split_ratios()) for e in ex1] == ["holdout"]
+        rf = self._filter()
+        assert rf.filter_and_score(run2, "categorize", SKILL, max_examples=10) == []
+        rf.scorer.assert_not_called()
+
+    def test_builder_quarantines_under_the_run_seed(self, mock_dspy, tmp_path):
+        shared = "categorize the quarterly notes"
+        messages = [
+            {"task_input": shared, "source": "claude-code", "session_id": "cc0"},
+            {"task_input": shared, "source": "claude-code", "session_id": "cc2"},
+            *({"task_input": f"categorize batch {i} into topics", "source": "claude-code",
+               "session_id": f"other{i}"} for i in range(10)),
+        ]
+        ratios = mined_split_ratios()
+        sides = {seed: {split_for_group(f"claude-code:session:{s}", seed=seed, **ratios) for s in ("cc0", "cc2")}
+                 for seed in (7, 42)}
+        assert len(sides[7]) == 2 and len(sides[42]) == 1
+        seeds: list[int] = []
+
+        def _init(self, model, seed=42):
+            seeds.append(seed)
+            self.model = model
+            self.seed = seed
+            self.scorer = MagicMock(return_value=SimpleNamespace(scoring=_RELEVANT_SCORING))
+
+        def build(seed: int):
+            with patch.object(ClaudeCodeImporter, "extract_messages", return_value=messages), \
+                 patch.object(RelevanceFilter, "__init__", _init):
+                return build_dataset_from_external(
+                    skill_name="categorize",
+                    skill_text="Sort text into topics. Categorize content.",
+                    sources=["claude-code"],
+                    output_path=tmp_path / f"seed{seed}",
+                    model="test-model",
+                    max_examples=100,
+                    seed=seed,
+                )
+
+        assert shared not in {ex.task_input for ex in build(7).all_examples}
+        assert shared in {ex.task_input for ex in build(42).all_examples}
+        assert seeds == [7, 42]

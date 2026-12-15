@@ -45,7 +45,9 @@ from evolution.core.dataset_builder import (
     EvalDataset,
     EvalExample,
     _iter_top_level,
-    mined_split_group,
+    drop_cross_split_prompts,
+    mined_group_of,
+    mined_split_of,
     prompt_dedup_key,
     split_examples,
 )
@@ -833,6 +835,10 @@ class RelevanceFilter:
         skill_desc = skill_text[:800]
 
         messages = [m for m in messages if m.get("task_input") and m.get("source")]
+        messages, n_cross = drop_cross_split_prompts(messages, mined_split_of(self.seed))
+        if n_cross:
+            logger.info("sessiondb: dropped %d prompt(s) mined on both sides of the split", n_cross)
+            console.print(f"  Dropped {n_cross} prompt(s) mined in conversations on both sides of the split")
         messages, n_duplicates = dedupe_mined_messages(messages)
         if n_duplicates:
             logger.info("sessiondb: dropped %d repeated prompt(s) before scoring", n_duplicates)
@@ -909,11 +915,7 @@ class RelevanceFilter:
                         if validated:
                             examples.append(EvalExample(
                                 source=msg["source"],
-                                split_group=mined_split_group(
-                                    msg["source"],
-                                    msg.get("lineage_id") or msg.get("session_id"),
-                                    validated["task_input"],
-                                ),
+                                split_group=mined_group_of(msg),
                                 **validated,
                             ))
 

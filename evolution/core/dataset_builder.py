@@ -14,7 +14,7 @@ import random
 import re
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 
 import dspy
 
@@ -445,6 +445,48 @@ def split_for_group(
     if u < (train_ratio + val_ratio) / total:
         return "val"
     return "holdout"
+
+
+def mined_group_of(msg: Mapping[str, Any]) -> str:
+    """The ``split_group`` a mined message's example will carry."""
+    return mined_split_group(
+        msg["source"],
+        msg.get("lineage_id") or msg.get("session_id"),
+        msg["task_input"][:2000],
+    )
+
+
+def mined_split_ratios() -> dict[str, float]:
+    """The ratios every mined split uses: ``EvolutionConfig``'s defaults."""
+    c = EvolutionConfig()
+    return {
+        "train_ratio": c.train_ratio,
+        "val_ratio": c.val_ratio,
+        "holdout_ratio": c.holdout_ratio,
+    }
+
+
+def mined_split_of(seed: int) -> Callable[[Mapping[str, Any]], str]:
+    """A function mapping a mined message to the split its group hashes to."""
+    ratios = mined_split_ratios()
+    return lambda m: split_for_group(mined_group_of(m), seed=seed, **ratios)
+
+
+def drop_cross_split_prompts(
+    messages: list[dict],
+    split_of: Callable[[Mapping[str, Any]], str],
+) -> tuple[list[dict], int]:
+    """Drop every copy of a prompt whose copies fall on different splits.
+
+    Returns ``(survivors, n_dropped)``; survivors keep input order. Dedup keeps
+    one copy per prompt, so without this a copy in another conversation could
+    become the kept one and carry the prompt across the split.
+    """
+    splits: dict[str, set[str]] = {}
+    for m in messages:
+        splits.setdefault(prompt_dedup_key(m["task_input"]), set()).add(split_of(m))
+    kept = [m for m in messages if len(splits[prompt_dedup_key(m["task_input"])]) == 1]
+    return kept, len(messages) - len(kept)
 
 
 def _row_split(
