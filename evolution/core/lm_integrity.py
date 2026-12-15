@@ -1,0 +1,277 @@
+"""Completion state and served-model identity of in-process LM responses.
+
+``response_facts`` classifies one raw provider response (a litellm chat
+``ModelResponse`` or a Responses-API ``ResponsesAPIResponse``) as
+``complete``, ``truncated`` or ``unknown``. The ``BaseLM`` guard feeds every
+response, cache hits included, to the innermost ``lm_role`` scope; a call site
+then calls ``scope.raise_if_incomplete()`` to refuse a reply nobody can
+certify as whole.
+
+litellm rewrites a missing or ``null`` chat ``finish_reason`` to ``"stop"``
+before the guard sees it, so a server that omits the field reads as
+``complete``. Anthropic and Bedrock reasons litellm does not map (such as
+``pause_turn`` or ``model_context_window_exceeded``) also arrive as plain
+``"stop"``. Only an unmapped reason on the OpenAI wire survives, as
+``provider_specific_fields["native_finish_reason"]``. Gateways such as
+OpenRouter send a native reason on every reply, so a native reason that is
+itself a complete chat reason (``"stop"``, ``"tool_calls"``) is complete.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import re
+import threading
+from dataclasses import dataclass
+from typing import Any, Iterator, Literal
+
+CompletionState = Literal["complete", "truncated", "unknown"]
+CostStatus = Literal["priced", "unpriced", "malformed_usage"]
+COST_STATUSES: tuple[str, ...] = CostStatus.__args__
+
+ROLES = ("task", "judge", "reflection", "dataset_gen", "relevance")
+UNSCOPED = "unscoped"
+UNREPORTED = "<unreported>"
+
+ROLE_CONSEQUENCES: dict[str, str] = {
+    "task": "the output is not scored (a prompt-section passthrough only records it)",
+    "judge": "the judgement is not used",
+    "reflection": "the proposal is skipped",
+    "dataset_gen": "dataset generation stops",
+    "relevance": "the candidate is dropped",
+    UNSCOPED: "recorded only",
+}
+
+RECOGNISED_COMPLETE_NATIVE = frozenset(
+    {"end_turn", "stop_sequence", "eos", "eos_token", "STOP", "COMPLETE", "tool_use"}
+)
+_COMPLETE_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
+_SEVERITY: dict[str, int] = {"complete": 0, "unknown": 1, "truncated": 2}
+_SNAPSHOT_SUFFIX = re.compile(r"-(\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
+@dataclass(frozen=True)
+class ResponseFacts:
+    state: CompletionState
+    reason: str
+    served_model: str | None
+
+
+def _served_model(response: Any) -> str | None:
+    model = getattr(response, "model", None)
+    return model if isinstance(model, str) and model else None
+
+
+def _choice_facts(choice: Any) -> tuple[CompletionState, str]:
+    finish_reason = getattr(choice, "finish_reason", None)
+    if finish_reason is None or finish_reason == "":
+        return "unknown", "no_finish_reason"
+    if not isinstance(finish_reason, str):
+        return "unknown", str(finish_reason)
+    if finish_reason == "length":
+        return "truncated", "length"
+    if finish_reason in _COMPLETE_FINISH_REASONS:
+        fields = getattr(choice, "provider_specific_fields", None)
+        native = fields.get("native_finish_reason") if isinstance(fields, dict) else None
+        if native is not None and not (
+            isinstance(native, str)
+            and (native in RECOGNISED_COMPLETE_NATIVE or native in _COMPLETE_FINISH_REASONS)
+        ):
+            return "unknown", f"native:{native}"
+        return "complete", finish_reason
+    return "unknown", finish_reason
+
+
+def _responses_facts(response: Any) -> tuple[CompletionState, str]:
+    status = getattr(response, "status", None)
+    if status == "completed":
+        return "complete", "status:completed"
+    if status == "incomplete":
+        details = getattr(response, "incomplete_details", None)
+        reason = getattr(details, "reason", None)
+        if reason == "max_output_tokens":
+            return "truncated", "incomplete:max_output_tokens"
+        return "unknown", f"incomplete:{reason}"
+    return "unknown", f"status:{status}"
+
+
+def response_facts(response: Any) -> ResponseFacts:
+    """Classify one raw LM response. Chat choices aggregate worst-of:
+    ``truncated`` beats ``unknown``, which beats ``complete``.
+    """
+    served = _served_model(response)
+    if not hasattr(response, "choices") and hasattr(response, "status"):
+        state, reason = _responses_facts(response)
+        return ResponseFacts(state=state, reason=reason, served_model=served)
+    try:
+        choices = list(getattr(response, "choices", None) or [])
+    except TypeError:
+        choices = []
+    if not choices:
+        return ResponseFacts(state="unknown", reason="no_choices", served_model=served)
+    state, reason = max(
+        (_choice_facts(choice) for choice in choices),
+        key=lambda facts: _SEVERITY[facts[0]],
+    )
+    return ResponseFacts(state=state, reason=reason, served_model=served)
+
+
+def normalize_model_id(name: str) -> str:
+    """The last ``/`` segment, casefolded, without a trailing
+    ``-YYYY-MM-DD`` or ``-YYYYMMDD`` snapshot suffix.
+    """
+    return _SNAPSHOT_SUFFIX.sub("", name.rsplit("/", 1)[-1].casefold())
+
+
+def same_model(requested: str, served: str) -> bool:
+    """Whether ``served`` is ``requested`` up to provider prefix, case and a
+    dated snapshot suffix.
+    """
+    return normalize_model_id(requested) == normalize_model_id(served)
+
+
+class LMOutputIncomplete(Exception):
+    """An LM reply whose final response is not known to be complete.
+
+    An ``Exception`` rather than a ``BaseException`` on purpose: GEPA then
+    skips the proposal, holdout scoring marks the row unscored, and dspy's
+    evaluators apply their failure score.
+    """
+
+    def __init__(
+        self,
+        *,
+        role: str,
+        model: str,
+        state: CompletionState,
+        reason: str,
+        max_output_tokens: int | None,
+    ) -> None:
+        self.role = role
+        self.model = model
+        self.state = state
+        self.reason = reason
+        self.max_output_tokens = max_output_tokens
+        super().__init__(
+            f"{role} LM output {state} ({reason}) from {model}; "
+            f"max_output_tokens={max_output_tokens}"
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        fields = {
+            "role": self.role,
+            "model": self.model,
+            "state": self.state,
+            "reason": self.reason,
+            "max_output_tokens": self.max_output_tokens,
+        }
+        return _rebuild_incomplete, (type(self), fields, self.args)
+
+
+def _rebuild_incomplete(
+    cls: type[LMOutputIncomplete], fields: dict[str, Any], args: tuple[Any, ...]
+) -> LMOutputIncomplete:
+    exc = cls(**fields)
+    exc.args = args
+    return exc
+
+
+class LMOutputTruncated(LMOutputIncomplete):
+    """The final response stopped at its output cap."""
+
+
+class LMOutputUnverified(LMOutputIncomplete):
+    """The final response's completion state is unknown."""
+
+
+class LMCallScope:
+    """The responses seen by one role-scoped call, in arrival order, as
+    ``(model, max_output_tokens, facts)``.
+    """
+
+    def __init__(self, role: str) -> None:
+        self.role = role
+        self.facts: list[tuple[str, int | None, ResponseFacts]] = []
+        self._lock = threading.Lock()
+
+    def add(self, model: str, max_output_tokens: int | None, facts: ResponseFacts) -> None:
+        with self._lock:
+            self.facts.append((model, max_output_tokens, facts))
+
+    def incomplete_error(self) -> LMOutputIncomplete | None:
+        """The error for the last response when it is not ``complete``, else
+        ``None``. Only the last one counts because dspy's adapter fallback
+        retries in sequence and returns the output of the last call.
+        """
+        with self._lock:
+            if not self.facts:
+                return None
+            model, cap, facts = self.facts[-1]
+        if facts.state == "complete":
+            return None
+        exc_type = LMOutputTruncated if facts.state == "truncated" else LMOutputUnverified
+        return exc_type(
+            role=self.role,
+            model=model,
+            state=facts.state,
+            reason=facts.reason,
+            max_output_tokens=cap,
+        )
+
+    def raise_if_incomplete(self) -> None:
+        """Raise ``incomplete_error()`` when there is one."""
+        exc = self.incomplete_error()
+        if exc is not None:
+            raise exc
+
+
+_ACTIVE_SCOPE: contextvars.ContextVar[LMCallScope | None] = contextvars.ContextVar(
+    "lm_integrity_scope", default=None
+)
+
+_GUARD_INSTALLED = False
+
+
+def mark_guard_installed() -> None:
+    """Record that the ``BaseLM`` guard feeding ``lm_role`` scopes is in place."""
+    global _GUARD_INSTALLED
+    _GUARD_INSTALLED = True
+
+
+@contextlib.contextmanager
+def lm_role(role: str) -> Iterator[LMCallScope]:
+    """Collect the facts of every LM response made inside the block under
+    ``role``. Scopes nest; only the innermost receives responses.
+
+    An ``Exception`` leaving the block after an incomplete last response
+    (typically the adapter failing to parse a cut reply) is replaced by that
+    response's ``LMOutputIncomplete``, chained from it. Raises
+    ``RuntimeError`` when the guard was never installed, since no scope
+    would then see a response and every reply would pass as complete.
+    """
+    if role not in ROLES:
+        raise ValueError(f"unknown LM role {role!r}; expected one of {ROLES}")
+    if not _GUARD_INSTALLED:
+        raise RuntimeError(
+            "LM integrity guard not installed; import evolution.core.lm_timing_callback "
+            "before opening an LM role scope"
+        )
+    scope = LMCallScope(role)
+    token = _ACTIVE_SCOPE.set(scope)
+    try:
+        yield scope
+    except LMOutputIncomplete:
+        raise
+    except Exception as exc:
+        incomplete = scope.incomplete_error()
+        if incomplete is None:
+            raise
+        raise incomplete from exc
+    finally:
+        _ACTIVE_SCOPE.reset(token)
+
+
+def active_scope() -> LMCallScope | None:
+    """The innermost ``lm_role`` scope of this context, if any."""
+    return _ACTIVE_SCOPE.get()

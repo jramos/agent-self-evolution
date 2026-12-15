@@ -38,11 +38,24 @@ import logging
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Optional
 
 import litellm
 from dspy.utils.callback import BaseCallback
+
+from evolution.core.lm_integrity import (
+    COST_STATUSES,
+    ROLE_CONSEQUENCES,
+    UNREPORTED,
+    UNSCOPED,
+    CostStatus,
+    ResponseFacts,
+    active_scope,
+    mark_guard_installed,
+    response_facts,
+    same_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +308,49 @@ class _ModelCostRow:
         }
 
 
+def _log_incomplete(
+    role_key: str, model: str, facts: ResponseFacts, max_output_tokens: int | None
+) -> None:
+    if role_key in ROLE_CONSEQUENCES and role_key != UNSCOPED:
+        consequence = f"if this is the call's final response, {ROLE_CONSEQUENCES[role_key]}"
+    else:
+        consequence = f"outside a role scope it is {ROLE_CONSEQUENCES[UNSCOPED]}"
+    logger.warning(
+        "%s LM output %s (%s) from model '%s' (max_output_tokens=%s); %s",
+        role_key, facts.state, facts.reason, model, max_output_tokens, consequence,
+    )
+
+
+@dataclass
+class _IntegrityRow:
+    responses: int = 0
+    cache_hits: int = 0
+    truncated: int = 0
+    unknown_completion: int = 0
+    unknown_reasons: dict[str, int] = field(default_factory=dict)
+    max_output_tokens: set[int | None] = field(default_factory=set)
+    served_models: dict[str, int] = field(default_factory=dict)
+    served_model_mismatch: int = 0
+    cost_status: dict[str, int] = field(
+        default_factory=lambda: {"priced": 0, "unpriced": 0, "malformed_usage": 0}
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "responses": self.responses,
+            "cache_hits": self.cache_hits,
+            "truncated": self.truncated,
+            "unknown_completion": self.unknown_completion,
+            "unknown_reasons": dict(self.unknown_reasons),
+            "max_output_tokens": sorted(
+                self.max_output_tokens, key=lambda v: (v is not None, v or 0)
+            ),
+            "served_models": dict(self.served_models),
+            "served_model_mismatch": self.served_model_mismatch,
+            "cost_status": dict(self.cost_status),
+        }
+
+
 class CostLedger:
     """Per-model token + cost aggregator, fed by the ``BaseLM`` guard (dspy LM
     calls) and the litellm success callback (direct litellm calls).
@@ -329,6 +385,9 @@ class CostLedger:
         self._generation: int = 0
         self._inflight: int = 0
         self._n_stale_records_dropped: int = 0
+        self._integrity: dict[str, dict[str, _IntegrityRow]] = {}
+        self._warned_incomplete: set[tuple[str, str, str]] = set()
+        self._warned_mismatch: set[tuple[str, str]] = set()
 
     @property
     def generation(self) -> int:
@@ -365,6 +424,9 @@ class CostLedger:
             self._n_lm_cost_uncaptured = 0
             self._warned_unpriced.clear()
             self._n_stale_records_dropped = 0
+            self._integrity.clear()
+            self._warned_incomplete.clear()
+            self._warned_mismatch.clear()
             self._generation += 1
             inflight = self._inflight
         if inflight > 0:
@@ -497,6 +559,125 @@ class CostLedger:
                     "the $%.4f cost ceiling cannot meter it",
                     model, ceiling,
                 )
+
+    def record_response_facts(
+        self,
+        *,
+        role: str | None,
+        model: str,
+        facts: ResponseFacts,
+        max_output_tokens: int | None,
+        cache_hit: bool,
+        local_endpoint: bool,
+        generation: int | None,
+        cost_status: CostStatus | None,
+    ) -> None:
+        """Record one in-process LM response's completion state, served model
+        and effective output cap under ``role`` (``None`` records under
+        ``"unscoped"``) and the requested ``model``.
+
+        ``cost_status`` is ``None`` for a cache hit, which is not metered.
+        A served model is a mismatch only at a remote endpoint and only when
+        it is not ``model`` up to provider prefix, case and snapshot suffix.
+        A record from an earlier ``generation`` is dropped. An unknown
+        ``cost_status`` raises ``ValueError``.
+        """
+        if cost_status is not None and cost_status not in COST_STATUSES:
+            raise ValueError(f"unknown cost_status {cost_status!r}")
+        role_key = role if role is not None else UNSCOPED
+        served = facts.served_model
+        reported = isinstance(served, str) and bool(served)
+        mismatch = reported and not local_endpoint and not same_model(model, served)
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                stale = True
+            else:
+                stale = False
+                row = self._integrity.setdefault(role_key, {}).setdefault(
+                    model, _IntegrityRow()
+                )
+                row.responses += 1
+                if cache_hit:
+                    row.cache_hits += 1
+                if cost_status is not None:
+                    row.cost_status[cost_status] += 1
+                if facts.state == "truncated":
+                    row.truncated += 1
+                elif facts.state == "unknown":
+                    row.unknown_completion += 1
+                    row.unknown_reasons[facts.reason] = (
+                        row.unknown_reasons.get(facts.reason, 0) + 1
+                    )
+                row.max_output_tokens.add(max_output_tokens)
+                served_key = served if reported else UNREPORTED
+                row.served_models[served_key] = row.served_models.get(served_key, 0) + 1
+                if mismatch:
+                    row.served_model_mismatch += 1
+            incomplete_key = (role_key, model, facts.state)
+            warn_incomplete = (
+                not stale
+                and facts.state != "complete"
+                and incomplete_key not in self._warned_incomplete
+            )
+            if warn_incomplete:
+                self._warned_incomplete.add(incomplete_key)
+            warn_mismatch = (
+                not stale and mismatch and (model, served) not in self._warned_mismatch
+            )
+            if warn_mismatch:
+                self._warned_mismatch.add((model, served))
+        if stale:
+            logger.debug(
+                "dropped an LM integrity record from an earlier run (model=%s)", model
+            )
+            return
+        if warn_incomplete:
+            _log_incomplete(role_key, model, facts, max_output_tokens)
+        if warn_mismatch:
+            logger.warning(
+                "model '%s' was requested but '%s' served the call; recorded in "
+                "lm_integrity.by_role.%s",
+                model, served, role_key,
+            )
+
+    def warn_incomplete(
+        self,
+        *,
+        role: str | None,
+        model: str,
+        facts: ResponseFacts,
+        max_output_tokens: int | None,
+    ) -> None:
+        """Warn once per role, model and state about an incomplete response
+        without recording it, for calls made while cost recording is off.
+        Shares its once-only state with ``record_response_facts``.
+        """
+        if facts.state == "complete":
+            return
+        role_key = role if role is not None else UNSCOPED
+        key = (role_key, model, facts.state)
+        with self._lock:
+            if key in self._warned_incomplete:
+                return
+            self._warned_incomplete.add(key)
+        _log_incomplete(role_key, model, facts, max_output_tokens)
+
+    def integrity_summary(self) -> dict[str, Any]:
+        """Completion and served-model counters of in-process LM responses,
+        per role and requested model.
+        """
+        with self._lock:
+            by_role = {
+                role: {model: row.to_dict() for model, row in rows.items()}
+                for role, rows in self._integrity.items()
+            }
+        rows = [row for models in by_role.values() for row in models.values()]
+        return {
+            "n_truncated": sum(row["truncated"] for row in rows),
+            "n_unknown_completion": sum(row["unknown_completion"] for row in rows),
+            "n_served_model_mismatch": sum(row["served_model_mismatch"] for row in rows),
+            "by_role": by_role,
+        }
 
     def record_agent_cost(self, usd: Optional[float], *, partial: bool = False) -> None:
         """Record cost from an agent run captured out-of-process by an agent runner.
@@ -661,6 +842,18 @@ def _ledger_key(lm: Any) -> str:
         return str(lm.model)
 
 
+def _effective_cap(lm: Any) -> int | None:
+    """The output-token cap ``lm`` sends: ``max_tokens``, else
+    ``max_completion_tokens`` (what dspy stores for reasoning models).
+    """
+    kwargs = getattr(lm, "kwargs", None) or {}
+    for name in ("max_tokens", "max_completion_tokens"):
+        value = kwargs.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
 def _record_response(
     ledger: CostLedger,
     *,
@@ -668,8 +861,10 @@ def _record_response(
     response: Any,
     generation: int | None,
     local_endpoint: bool = False,
-) -> None:
-    """Record one LM response's usage + cost into ``ledger`` and log it."""
+) -> CostStatus:
+    """Record one LM response's usage + cost into ``ledger``, log it, and
+    return the cost status it recorded.
+    """
     prompt_t, cached_t, completion_t, reasoning_t = _extract_usage_fields(response)
     cost: float | None
     try:
@@ -695,6 +890,7 @@ def _record_response(
         model, prompt_t - cached_t, cached_t, cached_t, completion_t,
         "uncaptured" if cost is None else f"${cost:.6f}",
     )
+    return "unpriced" if cost is None else "priced"
 
 
 def _log_litellm_cost(
@@ -863,19 +1059,63 @@ def _install_cost_ceiling_lm_guard() -> None:
         def process_with_cost(self, response, prompt, messages, **kwargs):
             # Recorded before processing: the provider has already billed the
             # call even if parsing its output raises.
-            if _COST_RECORDING and not getattr(response, "cache_hit", False):
-                ctx = _CALL_CONTEXT.get()
-                _record_response(
-                    COST_LEDGER,
-                    model=_ledger_key(self),
-                    response=response,
-                    generation=ctx.generation if ctx else None,
-                    local_endpoint=ctx.local_endpoint if ctx else False,
+            model = _ledger_key(self)
+            cap = _effective_cap(self)
+            try:
+                facts = response_facts(response)
+            except Exception:  # noqa: BLE001 — classifying must never break the call
+                logger.warning(
+                    "could not classify an LM response from model '%s'; its "
+                    "completion is unknown", model, exc_info=True,
                 )
+                facts = ResponseFacts(state="unknown", reason="facts_error", served_model=None)
+            scope = active_scope()
+            role = scope.role if scope is not None else None
+            if scope is not None:
+                scope.add(model, cap, facts)
+            if not _COST_RECORDING:
+                COST_LEDGER.warn_incomplete(
+                    role=role,
+                    model=model,
+                    facts=facts,
+                    max_output_tokens=cap,
+                )
+            else:
+                ctx = _CALL_CONTEXT.get()
+                generation = ctx.generation if ctx else None
+                local_endpoint = ctx.local_endpoint if ctx else False
+                cache_hit = bool(getattr(response, "cache_hit", False))
+                status: CostStatus | None = None
+                if not cache_hit:
+                    status = _record_response(
+                        COST_LEDGER,
+                        model=model,
+                        response=response,
+                        generation=generation,
+                        local_endpoint=local_endpoint,
+                    )
+                try:
+                    COST_LEDGER.record_response_facts(
+                        role=role,
+                        model=model,
+                        facts=facts,
+                        max_output_tokens=cap,
+                        cache_hit=cache_hit,
+                        local_endpoint=local_endpoint,
+                        generation=generation,
+                        cost_status=status,
+                    )
+                except Exception:  # noqa: BLE001 — recording must never break the call
+                    logger.warning(
+                        "could not record LM integrity facts for model '%s'", model,
+                        exc_info=True,
+                    )
             return original_process(self, response, prompt, messages, **kwargs)
 
         process_with_cost._cost_ceiling_guarded = True  # type: ignore[attr-defined]
         BaseLM._process_lm_response = process_with_cost
+
+    mark_guard_installed()
 
 
 _install_cost_ceiling_lm_guard()
