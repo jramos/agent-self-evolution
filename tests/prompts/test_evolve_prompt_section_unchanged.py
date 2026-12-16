@@ -1062,11 +1062,11 @@ class TestGuardedRunBlock:
             if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))
         }
 
-    def test_provider_setup_is_inside_the_guarded_try_and_callbacks_outside(self):
+    @staticmethod
+    def _run_try(fn):
         import ast
 
-        fn = self._fn()
-        run_try = next(
+        return next(
             n for n in fn.body
             if isinstance(n, ast.Try)
             and any(
@@ -1074,6 +1074,10 @@ class TestGuardedRunBlock:
                 for h in n.handlers
             )
         )
+
+    def test_provider_setup_is_inside_the_guarded_try_and_callbacks_outside(self):
+        fn = self._fn()
+        run_try = self._run_try(fn)
         outside = [n for n in fn.body if n is not run_try]
         assert {
             "reset", "resolve_default_lm", "enforce_unpriced_model_policy", "instantiate_lm",
@@ -1087,7 +1091,7 @@ class TestGuardedRunBlock:
         import ast
 
         fn = self._fn()
-        run_try = next(n for n in fn.body if isinstance(n, ast.Try) and n.handlers)
+        run_try = self._run_try(fn)
         before = fn.body[: fn.body.index(run_try)]
         assigned = {
             t.id
@@ -1096,4 +1100,4 @@ class TestGuardedRunBlock:
             for t in ([n.target] if isinstance(n, ast.AnnAssign) else n.targets)
             if isinstance(t, ast.Name)
         }
-        assert {"val_warning", "preflight_block", "evolved_text"} <= assigned
+        assert {"val_warning", "preflight_block", "evolved_text", "stage"} <= assigned

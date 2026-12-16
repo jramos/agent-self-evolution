@@ -74,6 +74,7 @@ from evolution.core.quality_gate import (
     print_skipped_output_notices,
     resolve_floor_fallback,
     text_unchanged,
+    try_write_provider_abort,
     write_artifact,
     write_gate_decision,
 )
@@ -680,6 +681,7 @@ def evolve_prompt_section(
     # later gate_decision; None when the pre-flight is skipped.
     preflight_block: Optional[dict] = None
     evolved_text: Optional[str] = None
+    stage = "preflight"
 
     try:
         COST_LEDGER.reset()
@@ -912,6 +914,7 @@ def evolve_prompt_section(
                 reflection_minibatch_size=config.reflection_minibatch_size,
                 gepa_kwargs={"acceptance_criterion": config.gepa_acceptance},
             )
+            stage = "optimization"
             optimized = optimizer.compile(
                 baseline_module, trainset=trainset, valset=valset
             )
@@ -941,6 +944,7 @@ def evolve_prompt_section(
         else:
             evolved_text = optimized.section_text
         candidate_unchanged = text_unchanged(baseline_text, evolved_text)
+        stage = "post_optimization"
 
         # --- Constraint-floor probe (opt-in) ---
         # Behaviorally score baseline vs baseline + a zero-LM compiled floor on
@@ -1130,6 +1134,19 @@ def evolve_prompt_section(
             **preserved_fields,
         })
         return {"decision": "aborted", "reason": exc.reason}
+    except (HermesProviderError, HermesHomeError) as exc:
+        logger.error("Run stopped: %s", exc)
+        try_write_provider_abort(
+            exc, stage=stage, output_dir=output_dir, run_inputs=run_inputs, cost_key="cost",
+            extra_fields={
+                "decision_signal": "closed_loop",
+                "pr_created": disabled_pr_block(),
+                **({"saturation_preflight": preflight_block} if preflight_block is not None else {}),
+                **section_payload,
+                **_preserve_candidate(output_dir, baseline_text, evolved_text),
+            },
+        )
+        raise
     except AgentRateLimited as exc:
         console.print(f"[red]✗ Agent backend rate-limited: {exc}[/red]")
         write_gate_decision(output_dir, {
