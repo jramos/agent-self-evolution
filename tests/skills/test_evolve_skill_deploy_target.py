@@ -23,7 +23,7 @@ from evolution.core.deploy_target import (
     DeployTargetChanged,
     text_sha256,
 )
-from evolution.core.pr_automation import PRResult
+from evolution.core.pr_automation import EXIT_PR_FAILED, PRFailed, PRResult
 from evolution.skills import evolve_skill
 from tests.skills.test_evolve_skill_cl_aware_gate import (
     _SKILL_FRONTMATTER,
@@ -369,7 +369,8 @@ class TestCreatePr:
         monkeypatch.chdir(tmp_path)
         result = PRResult(status="failed", reason="fetch failed")
         with patch("evolution.skills.evolve_skill.create_pr", return_value=result), \
-                patch("evolution.skills.evolve_skill.find_git_root", return_value=tmp_path):
+                patch("evolution.skills.evolve_skill.find_git_root", return_value=tmp_path), \
+                pytest.raises(PRFailed):
             _deploy(rich_skill_dir, extra_kwargs=_pr_kwargs())
 
         gate = _latest_gate_decision(tmp_path)
@@ -380,6 +381,127 @@ class TestCreatePr:
         assert gate["deploy_target"]["refused"] is False
         assert gate["pr_created"]["status"] == "failed"
 
+    def test_failed_pr_raises_after_everything_is_written(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        result = PRResult(
+            "failed", reason="gh pr create failed: x", branch="evolve/x",
+            commit_sha="c" * 40, pushed="yes",
+        )
+        gate_spy = MagicMock(wraps=quality_gate.write_gate_decision)
+        with patch("evolution.skills.evolve_skill.create_pr", return_value=result), \
+                patch("evolution.skills.evolve_skill.find_git_root", return_value=tmp_path), \
+                patch.object(evolve_skill, "write_gate_decision", gate_spy), \
+                pytest.raises(PRFailed) as info:
+            _deploy(rich_skill_dir, extra_kwargs=_pr_kwargs())
+
+        run = _latest_run_dir(tmp_path)
+        assert info.value.result is result
+        assert info.value.run_dir.resolve() == run.resolve()
+        assert gate_spy.call_count == 1
+        assert (run / "evolved_skill.md").exists()
+        assert (run / "baseline_skill.md").exists()
+        assert (run / "metrics.json").exists()
+        gate = _latest_gate_decision(tmp_path)
+        assert gate["decision"] == "deploy"
+        assert gate["pr_created"]["pushed"] == "yes"
+
+    def test_create_pr_exception_is_recorded_then_reraised(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        gate_spy = MagicMock(wraps=quality_gate.write_gate_decision)
+        with patch("evolution.skills.evolve_skill.create_pr", side_effect=RuntimeError("boom")), \
+                patch("evolution.skills.evolve_skill.find_git_root", return_value=tmp_path), \
+                patch.object(evolve_skill, "write_gate_decision", gate_spy), \
+                pytest.raises(RuntimeError) as info:
+            _deploy(rich_skill_dir, extra_kwargs=_pr_kwargs())
+
+        assert not isinstance(info.value, PRFailed)
+        assert str(info.value) == "boom"
+        assert gate_spy.call_count == 1
+        run = _latest_run_dir(tmp_path)
+        assert (run / "evolved_skill.md").exists()
+        assert (run / "baseline_skill.md").exists()
+        gate = _latest_gate_decision(tmp_path)
+        assert gate["decision"] == "deploy"
+        assert gate["pr_created"]["status"] == "failed"
+        assert gate["pr_created"]["reason"] == "RuntimeError: boom"
+        assert gate["pr_created"]["pushed"] == "no"
+        assert gate["deploy_target"]["checks"] == [{
+            "writer": "create_pr", "against": "origin/main:skills/demo-skill/SKILL.md",
+            "found_sha256": None, "result": "error", "reason": "RuntimeError: boom",
+        }]
+        assert gate["deploy_target"]["refused"] is False
+
+    def test_find_git_root_exception_is_recorded_then_reraised(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        skill_md = _skill_md(rich_skill_dir)
+        with patch("evolution.skills.evolve_skill.find_git_root", side_effect=ValueError("bad")), \
+                patch("evolution.skills.evolve_skill.create_pr") as create_pr_mock, \
+                pytest.raises(ValueError):
+            _deploy(rich_skill_dir, extra_kwargs=_pr_kwargs())
+
+        create_pr_mock.assert_not_called()
+        gate = _latest_gate_decision(tmp_path)
+        assert gate["pr_created"]["status"] == "failed"
+        assert gate["pr_created"]["reason"] == "ValueError: bad"
+        assert gate["deploy_target"]["checks"] == [{
+            "writer": "create_pr", "against": str(skill_md),
+            "found_sha256": None, "result": "error", "reason": "ValueError: bad",
+        }]
+
+    def test_skipped_pr_returns_normally(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        with patch("evolution.skills.evolve_skill.find_git_root", return_value=None):
+            _deploy(rich_skill_dir, extra_kwargs=_pr_kwargs())
+
+        gate = _latest_gate_decision(tmp_path)
+        assert gate["pr_created"]["status"] == "skipped"
+        assert gate["deploy_target"]["checks"] == []
+
+    def test_failed_pr_does_not_skip_apply(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        skill_md = _skill_md(rich_skill_dir)
+        result = PRResult(status="failed", reason="fetch failed")
+        with patch("evolution.skills.evolve_skill.create_pr", return_value=result), \
+                patch("evolution.skills.evolve_skill.find_git_root", return_value=tmp_path), \
+                pytest.raises(PRFailed):
+            _deploy(rich_skill_dir, extra_kwargs={**_pr_kwargs(), **_apply_kwargs()})
+
+        assert skill_md.read_text() == (_latest_run_dir(tmp_path) / "evolved_skill.md").read_text()
+        checks = _latest_gate_decision(tmp_path)["deploy_target"]["checks"]
+        assert [(c["writer"], c["result"]) for c in checks] == [
+            ("create_pr", "error"), ("apply", "matched"),
+        ]
+
+    def test_apply_refusal_outranks_failed_pr(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        skill_md = _skill_md(rich_skill_dir)
+        result = PRResult(status="failed", reason="fetch failed")
+        with patch("evolution.skills.evolve_skill.create_pr", return_value=result), \
+                patch("evolution.skills.evolve_skill.find_git_root", return_value=tmp_path), \
+                pytest.raises(DeployTargetChanged):
+            _deploy(
+                rich_skill_dir,
+                edit=lambda: skill_md.write_bytes(b"moved\n"),
+                extra_kwargs={**_pr_kwargs(), **_apply_kwargs()},
+            )
+
+        assert skill_md.read_bytes() == b"moved\n"
+        checks = _latest_gate_decision(tmp_path)["deploy_target"]["checks"]
+        assert [(c["writer"], c["result"]) for c in checks] == [
+            ("create_pr", "error"), ("apply", "refused"),
+        ]
 
     def test_evolve_accepts_deprecated_pr_allow_dirty(
         self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -421,6 +543,34 @@ class TestCli:
         assert result.exit_code == EXIT_DEPLOY_TARGET_CHANGED == 4
         assert "Deploy refused" in result.output
         assert "--apply refused" in result.output
+
+    def test_pr_failure_exits_five_with_panel(self, tmp_path: Path):
+        failure = PRFailed(
+            PRResult(
+                "failed", reason="gh pr create failed: auth", branch="evolve/x",
+                commit_sha="c" * 40, pushed="yes",
+            ),
+            base_branch="main",
+        )
+        failure.run_dir = tmp_path
+        with patch("evolution.skills.evolve_skill.evolve", side_effect=failure):
+            result = CliRunner().invoke(
+                evolve_skill.main, ["--skill", "demo-skill", "--create-pr"],
+                env={"COLUMNS": "200"},
+            )
+
+        assert result.exit_code == EXIT_PR_FAILED == 5
+        flat = " ".join(result.output.replace("│", " ").split())
+        assert "PR not opened" in flat
+        assert "gh pr create --head evolve/x --base main" in flat
+        assert "did not directly modify your checkout" in flat
+
+    def test_create_pr_that_returns_normally_exits_zero(self):
+        with patch("evolution.skills.evolve_skill.evolve") as fake:
+            result = CliRunner().invoke(evolve_skill.main, ["--skill", "demo-skill", "--create-pr"])
+
+        assert result.exit_code == 0, result.output
+        assert fake.call_args.kwargs["create_pr_flag"] is True
 
     def test_pr_allow_dirty_cli_flag_is_accepted(self):
         with patch("evolution.skills.evolve_skill.evolve") as fake:
