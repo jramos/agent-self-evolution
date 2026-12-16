@@ -12,6 +12,8 @@ they survive litellm version bumps that change the price table.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import logging
 import threading
 import time
@@ -26,7 +28,7 @@ from litellm import ModelResponse, Usage
 from litellm.types.llms.openai import ResponsesAPIResponse
 
 import evolution.core.lm_timing_callback as ltc
-from evolution.core.lm_integrity import lm_role
+from evolution.core.lm_integrity import SCORE_CLASSES, lm_role
 from evolution.core.lm_timing_callback import (
     _CALL_CONTEXT,
     COST_LEDGER,
@@ -1488,3 +1490,245 @@ class TestCostStatus:
             "1 of 2 in-process LM calls had malformed usage; "
             "the recorded total is a lower bound."
         )
+
+
+_JUDGE_LOGGER = "evolution.core.lm_timing_callback"
+
+
+def _empty_judge_scores() -> dict:
+    return {
+        "n_scores": 0,
+        "n_off_format": 0,
+        "by_class": dict.fromkeys(SCORE_CLASSES, 0),
+        "by_judge": {},
+    }
+
+
+def _judge_score(ledger: CostLedger, **overrides) -> None:
+    kwargs = dict(judge="skill_judge", arm="search", cls="clean", length=3, generation=None)
+    kwargs.update(overrides)
+    ledger.record_judge_score(**kwargs)
+
+
+def _off_format_warnings(caplog) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.name == _JUDGE_LOGGER and r.levelno == logging.WARNING
+        and "judge score off-format" in r.getMessage()
+    ]
+
+
+class TestJudgeScoreLedger:
+    def test_empty_summary_is_the_all_zero_block(self):
+        assert CostLedger().judge_score_summary() == _empty_judge_scores()
+
+    def test_counts_per_class_judge_and_arm(self):
+        ledger = CostLedger()
+        _judge_score(ledger)
+        _judge_score(ledger)
+        _judge_score(ledger, cls="suspected_scale")
+        _judge_score(ledger, arm="holdout/evolved", cls="unparseable")
+        _judge_score(ledger, judge="tool_judge", arm="holdout/baseline", cls="clamped")
+        _judge_score(ledger, judge="save_call_judge", cls="non_finite")
+        summary = ledger.judge_score_summary()
+        zero = dict.fromkeys(SCORE_CLASSES, 0)
+        assert summary["by_judge"] == {
+            "save_call_judge": {"search": {"n_scores": 1, **zero, "non_finite": 1}},
+            "skill_judge": {
+                "holdout/evolved": {"n_scores": 1, **zero, "unparseable": 1},
+                "search": {"n_scores": 3, **zero, "clean": 2, "suspected_scale": 1},
+            },
+            "tool_judge": {"holdout/baseline": {"n_scores": 1, **zero, "clamped": 1}},
+        }
+        assert summary["by_class"] == {
+            "clean": 2, "clamped": 1, "suspected_scale": 1, "non_finite": 1, "unparseable": 1,
+        }
+        assert summary["n_scores"] == 6
+        assert summary["n_off_format"] == 4
+        rows = [row for arms in summary["by_judge"].values() for row in arms.values()]
+        assert summary["n_scores"] == sum(row["n_scores"] for row in rows)
+        for cls in SCORE_CLASSES:
+            assert summary["by_class"][cls] == sum(row[cls] for row in rows)
+        assert summary["n_off_format"] == summary["n_scores"] - summary["by_class"]["clean"]
+
+    def test_summary_orders_judges_and_arms(self):
+        ledger = CostLedger()
+        _judge_score(ledger, judge="tool_judge", arm="search")
+        _judge_score(ledger, judge="skill_judge", arm="search")
+        _judge_score(ledger, judge="skill_judge", arm="holdout/band")
+        by_judge = ledger.judge_score_summary()["by_judge"]
+        assert list(by_judge) == ["skill_judge", "tool_judge"]
+        assert list(by_judge["skill_judge"]) == ["holdout/band", "search"]
+
+    def test_reset_zeroes_counts(self):
+        ledger = CostLedger()
+        _judge_score(ledger, cls="unparseable")
+        ledger.reset()
+        assert ledger.judge_score_summary() == _empty_judge_scores()
+
+    def test_stale_generation_is_dropped(self, caplog):
+        caplog.set_level(logging.DEBUG, logger=_JUDGE_LOGGER)
+        ledger = CostLedger()
+        gen = ledger.generation
+        ledger.reset()
+        _judge_score(ledger, cls="unparseable", generation=gen)
+        assert ledger.judge_score_summary() == _empty_judge_scores()
+        debug = [
+            r for r in caplog.records
+            if r.name == _JUDGE_LOGGER and r.levelno == logging.DEBUG
+            and "earlier run" in r.getMessage()
+        ]
+        assert len(debug) == 1
+        assert _off_format_warnings(caplog) == []
+
+    def test_current_generation_and_none_record(self):
+        ledger = CostLedger()
+        ledger.reset()
+        _judge_score(ledger, generation=ledger.generation)
+        _judge_score(ledger, generation=None)
+        assert ledger.judge_score_summary()["n_scores"] == 2
+
+    def test_warning_cap_per_judge_and_class(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_JUDGE_LOGGER)
+        ledger = CostLedger()
+        for arm in ("search", "search", "holdout/baseline", "holdout/baseline",
+                    "holdout/evolved"):
+            _judge_score(ledger, arm=arm, cls="unparseable", length=9)
+        warnings = _off_format_warnings(caplog)
+        assert len(warnings) == 3
+        for record, arm in zip(warnings, ("search", "search", "holdout/baseline")):
+            message = record.getMessage()
+            assert "skill_judge" in message
+            assert "unparseable" in message
+            assert f"arm={arm}" in message
+            assert "length=9" in message
+        _judge_score(ledger, cls="suspected_scale")
+        assert len(_off_format_warnings(caplog)) == 4
+        assert "suspected_scale" in _off_format_warnings(caplog)[-1].getMessage()
+        assert ledger.judge_score_summary()["by_class"]["unparseable"] == 5
+
+    def test_clean_never_warns(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_JUDGE_LOGGER)
+        ledger = CostLedger()
+        for _ in range(5):
+            _judge_score(ledger, cls="clean")
+        assert _off_format_warnings(caplog) == []
+
+    def test_another_judge_has_its_own_cap(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_JUDGE_LOGGER)
+        ledger = CostLedger()
+        for _ in range(4):
+            _judge_score(ledger, cls="unparseable")
+        _judge_score(ledger, judge="tool_judge", cls="unparseable")
+        assert len(_off_format_warnings(caplog)) == 4
+
+    def test_reset_rearms_the_warning_cap(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_JUDGE_LOGGER)
+        ledger = CostLedger()
+        for _ in range(4):
+            _judge_score(ledger, cls="unparseable")
+        assert len(_off_format_warnings(caplog)) == 3
+        ledger.reset()
+        _judge_score(ledger, cls="unparseable")
+        assert len(_off_format_warnings(caplog)) == 4
+
+    def test_warn_cap_constant(self):
+        assert ltc.JUDGE_SCORE_WARN_CAP == 3
+
+    def test_no_raw_text_reaches_summary_or_logs(self, caplog):
+        caplog.set_level(logging.DEBUG, logger=_JUDGE_LOGGER)
+        ledger = CostLedger()
+        _judge_score(ledger, cls="unparseable", length=len("sk-SECRET-123"))
+        gen = ledger.generation
+        ledger.reset()
+        _judge_score(ledger, cls="unparseable", length=len("sk-SECRET-123"), generation=gen)
+        _judge_score(ledger, cls="unparseable", length=len("sk-SECRET-123"))
+        text = json.dumps(ledger.judge_score_summary()) + "\n".join(
+            r.getMessage() for r in caplog.records
+        )
+        assert "SECRET" not in text
+        assert "sk-" not in text
+
+    def test_ledger_record_takes_no_raw_text(self):
+        params = list(inspect.signature(CostLedger.record_judge_score).parameters.values())[1:]
+        assert [p.name for p in params] == ["judge", "arm", "cls", "length", "generation"]
+        assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params)
+
+    @pytest.mark.parametrize(
+        "override", [{"judge": "other"}, {"arm": "holdout"}, {"cls": "weird"}],
+    )
+    def test_unknown_names_are_rejected(self, override):
+        ledger = CostLedger()
+        with pytest.raises(ValueError):
+            _judge_score(ledger, **override)
+        assert ledger.judge_score_summary() == _empty_judge_scores()
+
+    @pytest.mark.parametrize("length", ["sk-SECRET-123", -1, 3.0, True])
+    def test_length_must_be_a_non_negative_int(self, length):
+        ledger = CostLedger()
+        with pytest.raises(ValueError) as info:
+            _judge_score(ledger, cls="unparseable", length=length)
+        assert "SECRET" not in str(info.value)
+        assert ledger.judge_score_summary() == _empty_judge_scores()
+
+    def test_unknown_name_is_not_echoed(self):
+        ledger = CostLedger()
+        with pytest.raises(ValueError) as info:
+            _judge_score(ledger, judge="sk-SECRET-judge")
+        assert "SECRET" not in str(info.value)
+
+    def test_bump_runs_under_the_lock(self, monkeypatch):
+        ledger = CostLedger()
+        real_bump = ledger._bump_judge_score
+        calls = []
+
+        def spy(row, cls):
+            assert ledger._lock.locked()
+            calls.append(cls)
+            real_bump(row, cls)
+
+        monkeypatch.setattr(ledger, "_bump_judge_score", spy)
+        _judge_score(ledger, cls="clamped")
+        assert calls == ["clamped"]
+        assert ledger.judge_score_summary()["by_class"]["clamped"] == 1
+
+    def test_two_concurrent_bumps_both_count(self, monkeypatch):
+        ledger = CostLedger()
+        barrier = threading.Barrier(2)
+
+        def racy(row, cls):
+            seen = row.counts[cls]
+            try:
+                barrier.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+            row.counts[cls] = seen + 1
+
+        monkeypatch.setattr(ledger, "_bump_judge_score", racy)
+        args = dict(judge="skill_judge", arm="search", cls="clean", length=3, generation=None)
+        threads = [
+            threading.Thread(target=ledger.record_judge_score, kwargs=args) for _ in range(2)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert ledger.judge_score_summary()["n_scores"] == 2
+
+    def test_concurrent_records_sum_correctly(self):
+        ledger = CostLedger()
+        n_threads = 8
+        per_thread = 500
+        barrier = threading.Barrier(n_threads)
+
+        def worker():
+            barrier.wait()
+            for _ in range(per_thread):
+                _judge_score(ledger, cls="clean")
+
+        threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert ledger.judge_score_summary()["n_scores"] == n_threads * per_thread

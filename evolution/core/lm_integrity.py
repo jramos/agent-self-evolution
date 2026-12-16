@@ -51,6 +51,22 @@ _SCALE_FORM = re.compile(
     r"[+-]?\d+(?:\.\d+)?\s*(?:/\s*\d+(?:\.\d+)?|%|out of\s+\d+(?:\.\d+)?)", re.IGNORECASE
 )
 
+JUDGE_NAMES = ("skill_judge", "tool_judge", "save_call_judge")
+SEARCH_ARM = "search"
+_NAMED_HOLDOUT_ARMS = {
+    "baseline": "holdout/baseline",
+    "evolved": "holdout/evolved",
+    "preflight baseline": "holdout/preflight baseline",
+}
+ARMS = (
+    SEARCH_ARM,
+    *_NAMED_HOLDOUT_ARMS.values(),
+    "holdout/band",
+    "holdout/unlabelled",
+    "holdout/other",
+)
+_BAND_LABEL = re.compile(r"band\[\d+\]")
+
 
 def classify_score_string(value: object) -> ScoreClass:
     """The class of one judge score string; never changes the value a parser returns."""
@@ -305,6 +321,42 @@ def active_scope() -> LMCallScope | None:
     return _ACTIVE_SCOPE.get()
 
 
+_ACTIVE_ARM: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "judge_arm", default=SEARCH_ARM
+)
+
+
+def arm_for_label(label: str | None) -> str:
+    """The closed arm name for a holdout pass ``label``; the label itself is
+    never used as a name, so an arbitrary label cannot become a key."""
+    if label is None:
+        return "holdout/unlabelled"
+    if label in _NAMED_HOLDOUT_ARMS:
+        return _NAMED_HOLDOUT_ARMS[label]
+    if _BAND_LABEL.fullmatch(label):
+        return "holdout/band"
+    return "holdout/other"
+
+
+@contextlib.contextmanager
+def judge_arm(arm: str) -> Iterator[None]:
+    """Attribute judge scores parsed inside the block to ``arm``. Outside any
+    block the arm is ``"search"``. Raises ``ValueError`` for an arm not in
+    ``ARMS``."""
+    if arm not in ARMS:
+        raise ValueError(f"unknown judge arm {arm!r:.40}; expected one of {ARMS}")
+    token = _ACTIVE_ARM.set(arm)
+    try:
+        yield
+    finally:
+        _ACTIVE_ARM.reset(token)
+
+
+def current_judge_arm() -> str:
+    """The arm judge scores parsed in this context are counted under."""
+    return _ACTIVE_ARM.get()
+
+
 _INTEGRITY_KEYS = ("n_truncated", "n_unknown_completion", "n_served_model_mismatch", "by_role")
 
 
@@ -319,3 +371,71 @@ def validate_integrity_block(value: Any) -> None:
             "lm_integrity must be a mapping with n_truncated, n_unknown_completion, "
             "n_served_model_mismatch and by_role"
         )
+
+
+_JUDGE_SCORES_KEYS = frozenset({"n_scores", "n_off_format", "by_class", "by_judge"})
+_JUDGE_SCORE_ROW_KEYS = frozenset({"n_scores", *SCORE_CLASSES})
+
+
+def _check_count(value: Any, path: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"judge_scores count {path} must be a non-negative int")
+    return value
+
+
+def _judge_scores_invariant(holds: bool, name: str) -> None:
+    if not holds:
+        raise ValueError(f"judge_scores invariant failed: {name}")
+
+
+def validate_judge_scores_block(value: Any) -> None:
+    """Raise ``ValueError`` unless ``value`` is a well-formed ``judge_scores``
+    block: exact key sets, closed judge, arm and class names, non-negative
+    int counts, and every total equal to the sum of its rows. A supplied
+    value is never echoed except an unknown judge or arm name, cut to 40
+    characters."""
+    if not isinstance(value, Mapping) or set(value) != _JUDGE_SCORES_KEYS:
+        raise ValueError(
+            "judge_scores must be a mapping with exactly n_scores, n_off_format, "
+            "by_class and by_judge"
+        )
+    by_class = value["by_class"]
+    if not isinstance(by_class, Mapping) or set(by_class) != set(SCORE_CLASSES):
+        raise ValueError(
+            "judge_scores.by_class must have exactly the classes "
+            + ", ".join(SCORE_CLASSES)
+        )
+    by_judge = value["by_judge"]
+    if not isinstance(by_judge, Mapping) or not all(
+        isinstance(arms, Mapping) for arms in by_judge.values()
+    ):
+        raise ValueError("judge_scores.by_judge must be a mapping of judge to arm to row")
+    n_scores = _check_count(value["n_scores"], "n_scores")
+    n_off_format = _check_count(value["n_off_format"], "n_off_format")
+    class_totals = {cls: _check_count(by_class[cls], f"by_class.{cls}") for cls in SCORE_CLASSES}
+    rows: list[dict[str, int]] = []
+    for judge, arms in by_judge.items():
+        if judge not in JUDGE_NAMES:
+            raise ValueError(f"judge_scores.by_judge has unknown judge {judge!r:.40}")
+        for arm, row in arms.items():
+            if arm not in ARMS:
+                raise ValueError(f"judge_scores.by_judge.{judge} has unknown arm {arm!r:.40}")
+            if not isinstance(row, Mapping) or set(row) != _JUDGE_SCORE_ROW_KEYS:
+                raise ValueError(
+                    f"judge_scores row {judge}/{arm} must be a mapping with exactly "
+                    "n_scores and the five classes"
+                )
+            rows.append({
+                key: _check_count(row[key], f"by_judge.{judge}.{arm}.{key}")
+                for key in ("n_scores", *SCORE_CLASSES)
+            })
+    _judge_scores_invariant(
+        all(row["n_scores"] == sum(row[cls] for cls in SCORE_CLASSES) for row in rows),
+        "row_n_scores",
+    )
+    _judge_scores_invariant(n_scores == sum(row["n_scores"] for row in rows), "n_scores")
+    _judge_scores_invariant(
+        all(class_totals[cls] == sum(row[cls] for row in rows) for cls in SCORE_CLASSES),
+        "by_class",
+    )
+    _judge_scores_invariant(n_off_format == n_scores - class_totals["clean"], "n_off_format")
