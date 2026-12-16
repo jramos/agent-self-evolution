@@ -378,6 +378,21 @@ class TestCreatePr:
         assert gate["pr_created"]["status"] == "failed"
 
 
+    def test_evolve_accepts_deprecated_pr_allow_dirty(
+        self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        result = PRResult(status="created", branch="evolve/x", commit_sha="c" * 40,
+                          url="https://example.invalid/pr/1", pushed="yes")
+        with patch("evolution.skills.evolve_skill.create_pr", return_value=result) as create_pr_mock, \
+                patch("evolution.skills.evolve_skill.find_git_root", return_value=tmp_path), \
+                pytest.warns(DeprecationWarning, match="pr_allow_dirty"):
+            _deploy(rich_skill_dir, extra_kwargs={**_pr_kwargs(), "pr_allow_dirty": True})
+
+        create_pr_mock.assert_called_once()
+        assert "allow_dirty" not in create_pr_mock.call_args.kwargs
+
+
 class TestCli:
     def test_apply_and_create_pr_are_mutually_exclusive(self):
         with patch("evolution.skills.evolve_skill.evolve") as fake_evolve:
@@ -404,3 +419,11 @@ class TestCli:
         assert "Deploy refused" in result.output
         assert "--apply refused" in result.output
 
+    def test_pr_allow_dirty_cli_flag_is_accepted(self):
+        with patch("evolution.skills.evolve_skill.evolve") as fake:
+            result = CliRunner().invoke(
+                evolve_skill.main, ["--skill", "demo-skill", "--create-pr", "--pr-allow-dirty"],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert fake.call_args.kwargs["pr_allow_dirty"] is True

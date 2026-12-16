@@ -27,6 +27,7 @@ from evolution.core.deploy_target import (
     DeployTargetLocked,
 )
 from evolution.core.holdout_eval import HoldoutRows
+from evolution.core.pr_automation import PRResult
 from evolution.core.quality_gate import write_gate_decision
 from evolution.tools import evolve_tool
 from evolution.tools.tool_source import MCPManifestSource
@@ -281,6 +282,17 @@ class TestCli:
         assert "--apply refused" in result.output
 
 
+    def test_pr_allow_dirty_cli_flag_is_accepted(self, temp_manifest: Path):
+        with patch("evolution.tools.evolve_tool.evolve") as fake:
+            result = CliRunner().invoke(evolve_tool.main, [
+                "--tool", "search_files", "--manifest", str(temp_manifest),
+                "--create-pr", "--pr-allow-dirty",
+            ])
+
+        assert result.exit_code == 0, result.output
+        assert fake.call_args.kwargs["pr_allow_dirty"] is True
+
+
 class TestCreatePr:
     @pytest.fixture(autouse=True)
     def _git_env(self, monkeypatch):
@@ -350,6 +362,30 @@ class TestCreatePr:
                 extra_kwargs={"create_pr_flag": True, "pr_base_branch": "main"},
             )
 
+    def test_evolve_accepts_deprecated_pr_allow_dirty(self, temp_manifest: Path, tmp_path: Path):
+        result = PRResult(status="created", branch="evolve/x", commit_sha="c" * 40,
+                          url="https://example.invalid/pr/1", pushed="yes")
+        with _patch_stack(
+            sat_report=_healthy_report(), fake_cache=MagicMock(),
+            evolved_description=EVOLVED_DESCRIPTION, holdout_evolved_mean=0.5,
+        ), patch(
+            "evolution.tools.evolve_tool._holdout_evaluate_with_metric",
+            return_value=HoldoutRows(0.5, [0.5] * 10),
+        ), patch(
+            "evolution.tools.evolve_tool.dspy.GEPA", new=_drifting_gepa(lambda: None),
+        ), patch(
+            "evolution.tools.evolve_tool.create_pr", return_value=result,
+        ) as create_pr_mock, patch(
+            "evolution.tools.evolve_tool.find_git_root", return_value=temp_manifest.resolve().parent,
+        ), pytest.warns(DeprecationWarning, match="pr_allow_dirty"):
+            _run_evolve(
+                manifest_path=temp_manifest, output_dir=tmp_path / "run",
+                extra_kwargs={"create_pr_flag": True, "pr_allow_dirty": True},
+            )
+
+        create_pr_mock.assert_called_once()
+        assert "allow_dirty" not in create_pr_mock.call_args.kwargs
+
     def test_neighbour_edit_upstream_is_base_changed(self, tmp_path: Path):
         bare, clone = self._repo(tmp_path)
         self._push_from_other(tmp_path, bare, lambda t: t.replace("Run grep over", "Run ripgrep over"))
@@ -369,17 +405,18 @@ class TestCreatePr:
         assert gate["deploy_target"]["refused"] is True
 
     def test_pr_keeps_unknown_keys_and_touches_only_target(self, tmp_path: Path):
-        _, clone = self._repo(tmp_path)
+        bare, clone = self._repo(tmp_path)
         run_dir = tmp_path / "run"
 
         self._run_pr(clone / "tools.json", run_dir)
 
         gate = _gate(run_dir)
         assert gate["pr_created"]["status"] == "created"
+        branch = gate["pr_created"]["branch"]
         check = gate["deploy_target"]["checks"][0]
         assert (check["writer"], check["result"]) == ("create_pr", "matched")
         assert check["found_sha256"] == gate["deploy_target"]["read_sha256"]
-        diff = self._git(clone, "diff", "origin/main", "HEAD", "--", "tools.json")
+        diff = self._git(bare, "diff", "main", branch, "--", "tools.json")
         changed = [
             ln for ln in diff.splitlines()
             if ln[:1] in "+-" and not ln.startswith(("+++", "---"))
@@ -388,7 +425,7 @@ class TestCreatePr:
         assert changed[0].startswith("-") and changed[1].startswith("+")
         assert all('"description"' in ln for ln in changed)
         assert EVOLVED_DESCRIPTION in changed[1]
-        head = self._git(clone, "show", "HEAD:tools.json")
+        head = self._git(bare, "show", f"{branch}:tools.json")
         assert '"annotations"' in head and '"server"' in head
 
     def test_schema_only_upstream_edit_still_creates_pr(self, tmp_path: Path):
@@ -398,8 +435,9 @@ class TestCreatePr:
 
         self._run_pr(clone / "tools.json", run_dir)
 
-        assert _gate(run_dir)["pr_created"]["status"] == "created"
-        head = self._git(clone, "show", "HEAD:tools.json")
+        pr_created = _gate(run_dir)["pr_created"]
+        assert pr_created["status"] == "created"
+        head = self._git(bare, "show", f"{pr_created['branch']}:tools.json")
         assert "Glob pattern" in head
         assert EVOLVED_DESCRIPTION in head
 
@@ -457,20 +495,22 @@ class TestCreatePr:
             '\t\t\t"description": "Find things. caf\u00e9",\n'
             '\t\t\t"inputSchema": {"type": "object", "properties": {}}\n\t\t}\n\t]\n}\n'
         )
-        _, clone = self._repo(tmp_path, text, attributes="*.json text eol=crlf\n")
+        bare, clone = self._repo(tmp_path, text, attributes="*.json text eol=crlf\n")
         run_dir = tmp_path / "run"
 
         self._run_pr(clone / "tools.json", run_dir)
 
-        assert _gate(run_dir)["pr_created"]["status"] == "created"
-        diff = self._git(clone, "diff", "origin/main", "HEAD", "--", "tools.json")
+        pr_created = _gate(run_dir)["pr_created"]
+        assert pr_created["status"] == "created"
+        branch = pr_created["branch"]
+        diff = self._git(bare, "diff", "main", branch, "--", "tools.json")
         changed = [
             ln for ln in diff.splitlines()
             if ln[:1] in "+-" and not ln.startswith(("+++", "---"))
         ]
         assert len(changed) == 2 and all('"description"' in ln for ln in changed)
-        blob = self._git(clone, "show", "HEAD:tools.json")
-        base = self._git(clone, "show", "origin/main:tools.json")
+        blob = self._git(bare, "show", f"{branch}:tools.json")
+        base = self._git(bare, "show", "main:tools.json")
         assert blob == base.replace(
             '"Find things. caf\u00e9"', json.dumps(EVOLVED_DESCRIPTION, ensure_ascii=False)
         )

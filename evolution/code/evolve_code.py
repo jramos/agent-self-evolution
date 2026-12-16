@@ -454,7 +454,6 @@ def _open_pr(env, tool_relpath, final_source, base_source, decision, output_dir,
         base_branch=pr_base_branch,
         branch_prefix=pr_branch_prefix,
         draft=pr_draft,
-        allow_dirty=True,  # the worktree's dirty change IS the repair
         console=console,
         labels=[pr_label] if pr_label else None,
         body_override=body,

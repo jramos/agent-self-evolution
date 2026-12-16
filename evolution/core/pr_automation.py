@@ -1,24 +1,40 @@
 """Open a PR against the source repository after a successful evolve run.
 
-Promoting an evolution to the source repo is otherwise a manual
-edit-branch-commit-push-PR dance; this helper collapses those steps into one
-function.
-
-Opt-in only: the CLI flag that wires this in defaults to ``False``. The
-helper is intentionally artifact-agnostic — it takes the artifact's relative
-path and a renderer that produces the committed bytes from
-``origin/<base>``'s copy of that file, not a skill/tool type discriminator.
+Opt-in only: the CLI flag that wires this in defaults to ``False``. The helper
+is artifact-agnostic: it takes the artifact's relative path and a renderer that
+produces the committed bytes from the base copy of that file. ``create_pr``
+fetches ``origin/<base>``, pins it to one commit, and builds the PR commit in a
+detached temporary worktree at that commit: no checkout hook runs, the user's
+sparse checkout is overridden for that worktree only, and the target is written
+as a fresh file through directory fds with the mode taken from the base tree.
+The commit is verified (one parent, exactly the target path, the rendered blob,
+the expected mode) before its sha is pushed to the new branch, and the worktree
+is removed afterwards. In the user's repository it changes no ref, index or
+checkout state other than ``refs/remotes/origin/<base>`` and ``FETCH_HEAD``
+(the fetch), ``refs/remotes/origin/<branch>`` for the branch it pushes (as any
+``git push origin`` does), and its own transient worktree entry; the fetch and
+the commit also add objects. Programs git runs from the user's config (hooks,
+filters, signing programs, credential helpers) run as on any commit the user
+makes and are outside that guarantee, so a cheap fingerprint of HEAD, the
+current branch, the index, local branches and the stash taken before and after
+warns when one of them changed.
 """
 
+import errno
+import functools
 import hashlib
+import logging
 import os
 import re
 import secrets
+import shutil
+import stat
 import subprocess
 import tempfile
+import warnings
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Literal, Optional
 
 from rich.console import Console
@@ -32,10 +48,18 @@ from evolution.core.deletion_report import (
 )
 from evolution.core.deploy_target import DeployTargetChanged
 
+logger = logging.getLogger(__name__)
+
+_INTERNAL_ERROR_PREFIX = "internal error:"
+
 _STDERR_TAIL_BYTES = 1024
 _GIT_TIMEOUT_SECONDS = 60
 _GH_TIMEOUT_SECONDS = 120
 _BRANCH_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SUPPORTED_BASE_MODES = (None, "100644", "100755")
+_IN_WORKTREE = ["-c", "core.sparseCheckout=false"]
+
+PushState = Literal["yes", "no", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -47,6 +71,17 @@ class PRResult:
     url: Optional[str] = None
     base_sha256: Optional[str] = None
     refusal: Optional[DeployTargetChanged] = None
+    pushed: PushState = "no"
+
+
+@dataclass
+class _Progress:
+    """How far ``create_pr`` got, so a late failure still reports it."""
+
+    branch: str
+    commit_sha: str | None = None
+    pushed: PushState = "no"
+    wt: Path | None = None
 
 
 def disabled_pr_block() -> dict[str, Any]:
@@ -93,66 +128,315 @@ def _tail(text: Optional[str]) -> str:
     return text[-_STDERR_TAIL_BYTES:]
 
 
+def _failure_output(result: subprocess.CompletedProcess) -> str:
+    """The tail of stderr, else of stdout (git prints "nothing to commit" there)."""
+    for stream in (result.stderr, result.stdout):
+        if isinstance(stream, bytes):
+            stream = stream.decode("utf-8", errors="replace")
+        if stream and stream.strip():
+            return _tail(stream).strip()
+    return "no output"
+
+
 def _run_git(
     args: list[str],
     *,
     cwd: Path,
+    in_worktree: bool = False,
+    input: bytes | None = None,
+    text: bool = True,
 ) -> tuple[bool, str | subprocess.CompletedProcess]:
     """Run a git command. Returns ``(True, completed)`` on success
     (returncode==0), or ``(False, formatted_reason)`` on any failure mode
-    (timeout, missing git binary, non-zero exit). Centralizing the reason
-    formatting keeps every callsite to a one-line ``return PRResult(... reason=res)``.
+    (timeout, missing git binary, an OS error starting it, non-zero exit), so
+    every callsite can turn a failure into a result in one line.
+
+    ``in_worktree`` prefixes ``-c core.sparseCheckout=false`` for commands run
+    in the temporary worktree, which ``git worktree add`` gives the user's
+    sparse-checkout settings.
     """
     cmd_name = args[0] if args else "git"
+    prefix = _IN_WORKTREE if in_worktree else []
     try:
         result = subprocess.run(
-            ["git", *args],
+            ["git", *prefix, *args],
             cwd=str(cwd),
             capture_output=True,
-            text=True,
+            text=text,
+            input=input,
             timeout=_GIT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return False, f"git {cmd_name} timed out after {_GIT_TIMEOUT_SECONDS}s"
-    except FileNotFoundError:
-        return False, "git not found on PATH"
+    except FileNotFoundError as exc:
+        # A missing cwd also raises FileNotFoundError, naming the directory.
+        if exc.filename in (None, "git"):
+            return False, "git not found on PATH"
+        return False, f"git {cmd_name} could not run: {type(exc).__name__}: {exc}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"git {cmd_name} could not run: {type(exc).__name__}: {exc}"
     if result.returncode != 0:
-        return False, f"git {cmd_name} failed: {_tail(result.stderr)}"
+        return False, f"git {cmd_name} failed (exit {result.returncode}): {_failure_output(result)}"
     return True, result
 
 
-def _read_base_bytes(
-    repo_root: Path, base_branch: str, relpath: str
-) -> tuple[bool, bytes | None | str]:
-    """Read ``relpath`` from ``origin/<base>`` in its checkout form.
-
-    Returns ``(True, None)`` when the path is absent, ``(True, data)`` when
-    present, and ``(False, reason)`` on any git failure. ``--filters`` applies
-    the same smudge and eol conversion a checkout would, so the bytes decode
-    like ``Path.read_text()``.
-    """
-    ref = f"origin/{base_branch}"
-    ok, res = _run_git(["ls-tree", ref, "--", relpath], cwd=repo_root)
-    if not ok:
-        return False, res  # type: ignore[return-value]
-    if not res.stdout.strip():  # type: ignore[union-attr]
-        return True, None
+def _run_gh(args: list[str], *, cwd: Path) -> tuple[bool, str | subprocess.CompletedProcess]:
+    """Run ``gh <args>`` with the same result convention as ``_run_git``."""
+    cmd_name = " ".join(["gh", *args[:2]])
     try:
+        # gh runs `git status` in the user's checkout, which would otherwise
+        # refresh and rewrite its index.
         result = subprocess.run(
-            ["git", "cat-file", "--filters", f"{ref}:{relpath}"],
-            cwd=str(repo_root),
+            ["gh", *args],
+            cwd=str(cwd),
             capture_output=True,
-            text=False,
-            timeout=_GIT_TIMEOUT_SECONDS,
+            text=True,
+            timeout=_GH_TIMEOUT_SECONDS,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except subprocess.TimeoutExpired:
-        return False, f"git cat-file timed out after {_GIT_TIMEOUT_SECONDS}s"
-    except FileNotFoundError:
-        return False, "git not found on PATH"
+        return False, f"{cmd_name} timed out after {_GH_TIMEOUT_SECONDS}s"
+    except FileNotFoundError as exc:
+        if exc.filename in (None, "gh"):
+            return False, "gh not found on PATH"
+        return False, f"{cmd_name} could not run: {type(exc).__name__}: {exc}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"{cmd_name} could not run: {type(exc).__name__}: {exc}"
     if result.returncode != 0:
-        stderr = result.stderr.decode("utf-8", errors="replace")
-        return False, f"git cat-file failed: {_tail(stderr)}"
-    return True, result.stdout
+        return False, f"{cmd_name} failed (exit {result.returncode}): {_failure_output(result)}"
+    return True, result
+
+
+def _safe_relpath(relpath: str) -> bool:
+    """A relative, normalised POSIX path with no ``.``/``..`` part and no control character."""
+    if not relpath or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in relpath):
+        return False
+    path = PurePosixPath(relpath)
+    return (
+        not path.is_absolute()
+        and str(path) == relpath
+        and not any(part in (".", "..") for part in path.parts)
+    )
+
+
+def _read_base(
+    repo_root: Path, base_sha: str, relpath: str
+) -> tuple[bool, tuple[str | None, bytes | None] | str]:
+    """Read ``relpath`` from the commit ``base_sha`` in its checkout form.
+
+    Returns ``(True, (mode, data))`` for a regular file, ``(True, (mode,
+    None))`` for any other tree entry (the caller refuses it), ``(True, (None,
+    None))`` when the path is absent, and ``(False, reason)`` on a git failure.
+    ``--filters`` applies the same smudge and eol conversion a checkout would,
+    so the bytes decode like ``Path.read_text()``.
+    """
+    ok, res = _run_git(["ls-tree", "-z", base_sha, "--", relpath], cwd=repo_root)
+    if not ok:
+        return False, res  # type: ignore[return-value]
+    record = res.stdout.split("\0", 1)[0]  # type: ignore[union-attr]
+    if not record:
+        return True, (None, None)
+    meta, _, path = record.partition("\t")
+    if path != relpath:
+        return False, f"git ls-tree listed {path!r}, expected {relpath!r}"
+    mode = meta.split()[0]
+    if mode not in ("100644", "100755"):
+        return True, (mode, None)
+    ok, res = _run_git(
+        ["cat-file", "--filters", f"{base_sha}:{relpath}"], cwd=repo_root, text=False
+    )
+    if not ok:
+        return False, res  # type: ignore[return-value]
+    return True, (mode, res.stdout)  # type: ignore[union-attr]
+
+
+def _write_confined(wt: Path, relpath: str, data: bytes, mode: int) -> None:
+    """Write ``data`` to ``wt/relpath`` as a fresh file with ``mode``.
+
+    Every path component is opened through the previous directory's fd with
+    ``O_NOFOLLOW``, so a symlink anywhere on the way (planted before or during
+    the walk) fails instead of redirecting the write. An existing target is
+    unlinked and recreated with ``O_EXCL``, so a hardlink or symlink there is
+    never written through. Raises ``OSError`` on any violation.
+    """
+    *parents, name = relpath.split("/")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(wt, flags)
+    try:
+        for part in parents:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                raise IsADirectoryError(errno.EISDIR, "not a regular file or symlink", relpath)
+            os.unlink(name, dir_fd=fd)
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            os.fchmod(out, mode)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(out, view):]
+        finally:
+            os.close(out)
+    finally:
+        os.close(fd)
+
+
+def _verify_commit(
+    wt: Path, *, base_sha: str, sha: str, relpath: str, expected_mode: str, rendered: bytes
+) -> str | None:
+    """Return the first way commit ``sha`` differs from the rendered artifact on
+    top of ``base_sha``, or ``None`` when it holds exactly that."""
+    ok, res = _run_git(["rev-list", "--parents", "-n1", sha], cwd=wt, in_worktree=True)
+    if not ok:
+        return res  # type: ignore[return-value]
+    split = res.stdout.split()  # type: ignore[union-attr]
+    if split != [sha, base_sha]:
+        return f"parents {split[1:]!r}, expected [{base_sha!r}]"
+
+    ok, res = _run_git(
+        ["diff-tree", "-z", "--no-commit-id", "-r", "--name-only", base_sha, sha],
+        cwd=wt, in_worktree=True,
+    )
+    if not ok:
+        return res  # type: ignore[return-value]
+    paths = [p for p in res.stdout.split("\0") if p]  # type: ignore[union-attr]
+    if paths != [relpath]:
+        return f"changed paths {paths!r}, expected [{relpath!r}]"
+
+    ok, res = _run_git(["ls-tree", "-z", sha, "--", relpath], cwd=wt, in_worktree=True)
+    if not ok:
+        return res  # type: ignore[return-value]
+    fields = res.stdout.split("\0", 1)[0].partition("\t")[0].split()  # type: ignore[union-attr]
+    if len(fields) < 2:
+        return f"no entry for {relpath!r}, expected blob at {expected_mode}"
+    mode, kind = fields[0], fields[1]
+    if (mode, kind) != (expected_mode, "blob"):
+        return f"{kind} at mode {mode}, expected blob at {expected_mode}"
+
+    ok, res = _run_git(["rev-parse", "--verify", f"{sha}:{relpath}"], cwd=wt, in_worktree=True)
+    if not ok:
+        return res  # type: ignore[return-value]
+    committed = res.stdout.strip()  # type: ignore[union-attr]
+    ok, res = _run_git(
+        ["hash-object", f"--path={relpath}", "--stdin"],
+        cwd=wt, in_worktree=True, input=rendered, text=False,
+    )
+    if not ok:
+        return res  # type: ignore[return-value]
+    if committed != res.stdout.decode("utf-8", errors="replace").strip():  # type: ignore[union-attr]
+        return "the committed blob is not the rendered bytes"
+    return None
+
+
+def _settle_push(repo_root: Path, branch: str, sha: str) -> PushState:
+    """After a push that did not report success, ask the remote whether
+    ``refs/heads/<branch>`` exists, since it can accept the ref and the client
+    still fail."""
+    ref = f"refs/heads/{branch}"
+    try:
+        result = subprocess.run(
+            ["git", "ls-remote", "--exit-code", "origin", ref],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("could not settle the push of %s with ls-remote: %s: %s", branch, type(exc).__name__, exc)
+        return "unknown"
+    if result.returncode == 2:
+        return "no"
+    if result.returncode != 0:
+        logger.warning(
+            "could not settle the push of %s with ls-remote (exit %s): %s",
+            branch, result.returncode, _failure_output(result),
+        )
+        return "unknown"
+    # ls-remote matches a pattern by its tail, so refs/heads/x/<branch> also lists.
+    shas = [
+        line.split("\t", 1)[0]
+        for line in result.stdout.splitlines()
+        if line.partition("\t")[2] == ref
+    ]
+    if not shas:
+        return "no"
+    return "yes" if shas == [sha] else "unknown"
+
+
+def _checkout_fingerprint(repo_root: Path) -> dict[str, str] | None:
+    """HEAD, the current branch, the index file's hash, and the local branches
+    and stash of ``repo_root``, or ``None`` when any of them cannot be read.
+
+    The index is hashed from the file, never through ``git status``, which
+    would refresh and rewrite it.
+    """
+    def git(*args: str, accept: tuple[int, ...] = (0,)) -> str:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+        if result.returncode not in accept:
+            raise RuntimeError(f"git {args[0]} exited {result.returncode}")
+        return result.stdout.strip()
+
+    try:
+        index_path = repo_root / git("rev-parse", "--git-path", "index")
+        head = git("rev-parse", "--verify", "-q", "HEAD", accept=(0, 1))
+        branch = git("symbolic-ref", "-q", "HEAD", accept=(0, 1))
+        local_branches = git("for-each-ref", "refs/heads", "refs/stash")
+        try:
+            index = hashlib.sha256(index_path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            index = ""
+    except Exception as exc:
+        logger.warning("checkout fingerprint of %s skipped, so the checkout change check is off: %s: %s", repo_root, type(exc).__name__, exc)
+        return None
+    return {"HEAD": head, "branch": branch, "index": index, "local branches": local_branches}
+
+
+def _fingerprint_changes(
+    before: dict[str, str] | None, after: dict[str, str] | None
+) -> list[str]:
+    """The fingerprint keys that differ; empty when either snapshot is missing."""
+    if before is None or after is None:
+        return []
+    return [key for key in before if before[key] != after.get(key)]
+
+
+def _discard_worktree(repo_root: Path, tmp: Path, wt: Path | None, console: Console) -> None:
+    """Remove this run's worktree registration and temporary directory.
+
+    Never prunes repo-wide (that would drop a user's worktree on an unmounted
+    volume) and never raises: a failed remove prints the scoped command.
+    """
+    try:
+        if wt is not None:
+            ok, reason = _run_git(["worktree", "remove", "--force", str(wt)], cwd=repo_root)
+            if not ok:
+                console.print(
+                    f"Could not remove the temporary worktree {wt} ({reason}). "
+                    f"Remove it with: git -C {repo_root} worktree remove --force {wt}\n"
+                    "If the directory is already gone, git worktree prune is safe only when "
+                    "no other worktree of this repository is on a missing volume.",
+                    style="yellow", markup=False,
+                )
+    except Exception:
+        logger.warning("removing the temporary worktree %s failed", wt, exc_info=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _branch_name(prefix: str, artifact_name: str, timestamp: datetime) -> str:
@@ -160,16 +444,6 @@ def _branch_name(prefix: str, artifact_name: str, timestamp: datetime) -> str:
     ts = timestamp.strftime("%Y%m%d-%H%M%S")
     suffix = secrets.token_hex(2)
     return f"{prefix}{sanitized}-{ts}-{suffix}"
-
-
-def _atomic_write_bytes(dst: Path, data: bytes) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        delete=False, dir=str(dst.parent), prefix=".pr_atomic_"
-    ) as tmp:
-        tmp.write(data)
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, dst)
 
 
 def _bootstrap_interval_lines(bootstrap: dict[str, Any], gate_decision: dict[str, Any]) -> list[str]:
@@ -321,6 +595,20 @@ def _commit_message(artifact_name: str, metrics: dict[str, Any], signal: str, ga
     return f"evolve({artifact_name}): {summary}"
 
 
+def _logs_failed_result(fn: Callable[..., PRResult]) -> Callable[..., PRResult]:
+    """Log each ``failed`` result's reason once; an internal error already logged its traceback."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> PRResult:
+        result = fn(*args, **kwargs)
+        if result.status == "failed" and not result.reason.startswith(_INTERNAL_ERROR_PREFIX):
+            logger.warning("--create-pr failed: %s", result.reason)
+        return result
+
+    return wrapper
+
+
+@_logs_failed_result
 def create_pr(
     *,
     source_repo_root: Optional[Path],
@@ -331,51 +619,77 @@ def create_pr(
     base_branch: str,
     branch_prefix: str,
     draft: bool,
-    allow_dirty: bool,
     console: Console,
     labels: Optional[list[str]] = None,
     body_override: Optional[str] = None,
     render_artifact: Callable[[Optional[bytes]], bytes],
+    allow_dirty: bool = False,
 ) -> PRResult:
-    """Branch from ``origin/<base>``, write the rendered artifact, commit, push,
-    and open a PR. ``body_override`` replaces the default GEPA-shaped body (used
-    by code evolution to carry its own anti-gaming evidence); ``labels`` are
-    passed through to ``gh pr create`` (e.g. a ``human-review`` label).
+    """Open a PR that changes exactly ``source_artifact_relpath`` on top of
+    ``origin/<base>``, without touching the user's checkout.
 
-    ``render_artifact`` receives ``origin/<base>``'s file bytes (``None`` when
-    absent) and returns the bytes to commit; it raises ``DeployTargetChanged``
-    when that file is not the one the run scored, which yields a ``skipped``
-    result before any branch exists. Any other renderer exception yields a
-    ``failed`` result, also before any branch exists.
+    Steps: check the path; fetch and pin ``origin/<base>`` to one sha; read the
+    target's mode and checkout bytes at that sha and render; build the title,
+    body and branch name; then, in a detached temporary worktree at the pinned
+    sha (``worktree add --no-checkout`` plus ``reset --hard``), write the target,
+    ``add`` and ``commit`` (the user's commit hooks run), verify the commit,
+    push its sha to ``refs/heads/<branch>``, run ``gh pr create --head
+    <branch>``, and remove the worktree. In the user's repository this
+    changes no ref, index or checkout state other than
+    ``refs/remotes/origin/<base>`` and ``FETCH_HEAD`` (the fetch),
+    ``refs/remotes/origin/<branch>`` for the pushed branch, and the transient
+    worktree entry (the fetch and the commit also add objects); hooks and
+    filters from the user's config are outside that, and a fingerprint of HEAD,
+    the current branch, the index, local branches and the stash warns when one
+    of them changed.
+
+    ``render_artifact`` receives the base's file bytes (``None`` when absent)
+    and returns the bytes to commit; it raises ``DeployTargetChanged`` when
+    that file is not the one the run scored, which yields a ``skipped`` result
+    before anything is written. Any other renderer exception yields ``failed``.
+    ``body_override`` replaces the default GEPA-shaped body (code evolution
+    carries its own evidence); ``labels`` are passed to ``gh pr create``.
+
+    ``pushed`` on the result is ``"yes"`` when the branch is on the remote,
+    ``"no"`` when nothing was pushed, and ``"unknown"`` when a failed push
+    could not be settled with ``ls-remote``. Once its temporary directory
+    exists this never raises: an unexpected exception is logged with its traceback
+    and returned as ``failed`` with what was done so far. ``allow_dirty`` is
+    deprecated and ignored, since the user's working tree is never read.
     """
+    if allow_dirty:
+        warnings.warn(
+            "create_pr(allow_dirty=...) is deprecated and has no effect: the PR is built in a "
+            "temporary worktree, so the working tree is never read",
+            DeprecationWarning,
+            stacklevel=3,
+        )
     if source_repo_root is None:
         return PRResult(
             status="skipped",
             reason="source repo not git-backed (e.g., Claude Code plugin cache)",
         )
+    rel = source_artifact_relpath
+    if not _safe_relpath(rel):
+        return PRResult(status="failed", reason=f"unsafe artifact path: {rel!r}")
+    root = source_repo_root
 
-    # 1. Dirty-tree check
-    ok, res = _run_git(["status", "--porcelain"], cwd=source_repo_root)
+    ok, res = _run_git(["fetch", "origin", base_branch], cwd=root)
     if not ok:
         return PRResult(status="failed", reason=res)  # type: ignore[arg-type]
-    if res.stdout.strip() and not allow_dirty:
-        console.print("[yellow]Dirty working tree detected:[/yellow]")
-        console.print(res.stdout.rstrip())
-        return PRResult(
-            status="skipped",
-            reason="dirty working tree (pass --pr-allow-dirty to override)",
-        )
-
-    # 2. Fetch origin
-    ok, res = _run_git(["fetch", "origin", base_branch], cwd=source_repo_root)
+    ok, res = _run_git(
+        ["rev-parse", "--verify", "--end-of-options", f"origin/{base_branch}^{{commit}}"], cwd=root
+    )
     if not ok:
         return PRResult(status="failed", reason=res)  # type: ignore[arg-type]
+    base_sha = res.stdout.strip()  # type: ignore[union-attr]
 
-    # Refuse before branching so a stale base never moves the user's checkout.
-    ok, base = _read_base_bytes(source_repo_root, base_branch, source_artifact_relpath)
+    ok, base = _read_base(root, base_sha, rel)
     if not ok:
         return PRResult(status="failed", reason=base)  # type: ignore[arg-type]
-    base_bytes = base if isinstance(base, bytes) else None
+    base_mode, base_bytes = base  # type: ignore[misc]
+    if base_mode not in _SUPPORTED_BASE_MODES:
+        return PRResult(status="failed", reason=f"unsupported base entry mode: {base_mode}")
     base_sha256 = hashlib.sha256(base_bytes).hexdigest() if base_bytes is not None else None
     try:
         rendered = render_artifact(base_bytes)
@@ -389,100 +703,131 @@ def create_pr(
     except Exception as exc:
         return PRResult(status="failed", reason=f"render failed: {type(exc).__name__}: {exc}")
 
-    # 3. Branch from origin/<base>
-    branch = _branch_name(branch_prefix, artifact_name, datetime.now())
-    ok, res = _run_git(
-        ["checkout", "-b", branch, f"origin/{base_branch}"], cwd=source_repo_root
-    )
-    if not ok:
-        return PRResult(status="failed", reason=res, branch=branch, base_sha256=base_sha256)  # type: ignore[arg-type]
-
-    # 4. Atomic write
-    dst = source_repo_root / source_artifact_relpath
-    try:
-        _atomic_write_bytes(dst, rendered)
-    except OSError as exc:
-        return PRResult(
-            status="failed",
-            reason=f"atomic write failed: {exc}",
-            branch=branch,
-            base_sha256=base_sha256,
-        )
-
-    # 5. Stage + commit
-    ok, res = _run_git(["add", source_artifact_relpath], cwd=source_repo_root)
-    if not ok:
-        return PRResult(status="failed", reason=res, branch=branch, base_sha256=base_sha256)  # type: ignore[arg-type]
-
     signal = gate_decision.get("decision_signal", "synthetic")
     message = _commit_message(artifact_name, metrics, signal, gate_decision)
-    ok, res = _run_git(["commit", "-m", message], cwd=source_repo_root)
-    if not ok:
-        return PRResult(status="failed", reason=res, branch=branch, base_sha256=base_sha256)  # type: ignore[arg-type]
-
-    ok, res = _run_git(["rev-parse", "HEAD"], cwd=source_repo_root)
-    commit_sha: Optional[str] = None
-    if ok and isinstance(res, subprocess.CompletedProcess):
-        commit_sha = res.stdout.strip()
-
-    # 6. Push
-    ok, res = _run_git(["push", "origin", branch], cwd=source_repo_root)
-    if not ok:
-        return PRResult(status="failed", reason=res, branch=branch, commit_sha=commit_sha, base_sha256=base_sha256)  # type: ignore[arg-type]
-
-    # 7. gh pr create
-    title = _commit_message(artifact_name, metrics, signal, gate_decision)
     body = body_override if body_override is not None else _format_pr_body(gate_decision, metrics)
-    gh_args = [
-        "gh", "pr", "create",
-        "--base", base_branch,
-        "--head", branch,
-        "--title", title,
-        "--body", body,
-    ]
+    branch = _branch_name(branch_prefix, artifact_name, datetime.now())
+    gh_args = ["pr", "create", "--base", base_branch, "--head", branch, "--title", message, "--body", body]
     if draft:
         gh_args.append("--draft")
     for label in labels or []:
         gh_args += ["--label", label]
-    try:
-        gh_res = subprocess.run(
-            gh_args,
-            cwd=str(source_repo_root),
-            capture_output=True,
-            text=True,
-            timeout=_GH_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
+
+    progress = _Progress(branch=branch)
+
+    def fail(reason: str) -> PRResult:
         return PRResult(
             status="failed",
-            reason=f"gh pr create timed out after {_GH_TIMEOUT_SECONDS}s",
-            branch=branch,
-            commit_sha=commit_sha,
-            base_sha256=base_sha256,
-        )
-    except FileNotFoundError:
-        return PRResult(
-            status="failed",
-            reason="gh not found on PATH",
-            branch=branch,
-            commit_sha=commit_sha,
-            base_sha256=base_sha256,
-        )
-    if gh_res.returncode != 0:
-        return PRResult(
-            status="failed",
-            reason=f"gh pr create failed: {_tail(gh_res.stderr)}",
-            branch=branch,
-            commit_sha=commit_sha,
+            reason=reason,
+            branch=progress.branch,
+            commit_sha=progress.commit_sha,
+            pushed=progress.pushed,
             base_sha256=base_sha256,
         )
 
-    url = gh_res.stdout.strip().splitlines()[-1] if gh_res.stdout.strip() else ""
+    before = _checkout_fingerprint(root)
+    tmp: Path | None = None
+    try:
+        try:
+            tmp = Path(tempfile.mkdtemp(prefix="evolve_pr_"))
+        except OSError as exc:
+            return fail(f"temporary directory could not be created: {type(exc).__name__}: {exc}")
+        return _build_and_open(
+            root=root,
+            wt=tmp / "wt",
+            rel=rel,
+            rendered=rendered,
+            base_sha=base_sha,
+            expected_mode=base_mode or "100644",
+            message=message,
+            gh_args=gh_args,
+            progress=progress,
+            fail=fail,
+            base_sha256=base_sha256,
+        )
+    except Exception as exc:
+        logger.exception("create_pr stopped after its first side effect")
+        return fail(f"{_INTERNAL_ERROR_PREFIX} {type(exc).__name__}: {exc}")
+    finally:
+        if tmp is not None:
+            _discard_worktree(root, tmp, progress.wt, console)
+        try:
+            changed = _fingerprint_changes(before, _checkout_fingerprint(root))
+            if changed:
+                warning = (
+                    f"Your checkout's {', '.join(changed)} changed while --create-pr ran. "
+                    "The framework does not write there: a git hook or filter you configured, "
+                    "or another git command run meanwhile, did."
+                )
+                logger.warning(warning)
+                console.print(warning, style="yellow", markup=False)
+        except Exception:
+            logger.warning("the checkout change check after --create-pr failed", exc_info=True)
+
+
+def _build_and_open(
+    *,
+    root: Path,
+    wt: Path,
+    rel: str,
+    rendered: bytes,
+    base_sha: str,
+    expected_mode: str,
+    message: str,
+    gh_args: list[str],
+    progress: _Progress,
+    fail: Callable[[str], PRResult],
+    base_sha256: Optional[str],
+) -> PRResult:
+    ok, res = _run_git(["worktree", "add", "--no-checkout", "--detach", str(wt), base_sha], cwd=root)
+    if not ok:
+        return fail(res)  # type: ignore[arg-type]
+    progress.wt = wt
+    ok, res = _run_git(["reset", "-q", "--hard", base_sha], cwd=wt, in_worktree=True)
+    if not ok:
+        return fail(res)  # type: ignore[arg-type]
+
+    try:
+        _write_confined(wt, rel, rendered, 0o755 if expected_mode == "100755" else 0o644)
+    except OSError as exc:
+        return fail(f"unsafe worktree path: {rel!r}: {type(exc).__name__}: {exc}")
+
+    ok, res = _run_git(["add", "--", rel], cwd=wt, in_worktree=True)
+    if not ok:
+        return fail(res)  # type: ignore[arg-type]
+    ok, res = _run_git(["commit", "-m", message], cwd=wt, in_worktree=True)
+    if not ok:
+        return fail(res)  # type: ignore[arg-type]
+    ok, res = _run_git(["rev-parse", "HEAD"], cwd=wt, in_worktree=True)
+    if not ok:
+        return fail(res)  # type: ignore[arg-type]
+    sha = res.stdout.strip()  # type: ignore[union-attr]
+    progress.commit_sha = sha
+
+    problem = _verify_commit(
+        wt, base_sha=base_sha, sha=sha, relpath=rel, expected_mode=expected_mode, rendered=rendered
+    )
+    if problem is not None:
+        return fail(f"commit does not match the rendered artifact: {problem}")
+
+    branch = progress.branch
+    progress.pushed = "unknown"
+    ok, res = _run_git(["push", "origin", f"{sha}:refs/heads/{branch}"], cwd=wt, in_worktree=True)
+    if not ok:
+        progress.pushed = _settle_push(root, branch, sha)
+        return fail(res)  # type: ignore[arg-type]
+    progress.pushed = "yes"
+
+    ok, res = _run_gh(gh_args, cwd=root)
+    if not ok:
+        return fail(res)  # type: ignore[arg-type]
+    stdout = res.stdout.strip()  # type: ignore[union-attr]
     return PRResult(
         status="created",
         reason="",
         branch=branch,
-        commit_sha=commit_sha,
-        url=url,
+        commit_sha=sha,
+        url=stdout.splitlines()[-1] if stdout else "",
         base_sha256=base_sha256,
+        pushed="yes",
     )

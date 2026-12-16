@@ -16,7 +16,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _ALLOWED = {
     "evolution/core/atomic_write.py",
-    "evolution/core/pr_automation.py",
     "evolution/core/split_snapshot.py",
     "evolution/code/_outcome_plugin.py",
 }

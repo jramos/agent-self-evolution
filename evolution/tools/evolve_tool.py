@@ -13,6 +13,7 @@ import json
 import logging
 import sys
 import time
+import warnings
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -604,6 +605,12 @@ def evolve(
 
     Returns a dict summary of the run (mirrors metrics.json).
     """
+    if pr_allow_dirty:
+        warnings.warn(
+            "evolve(pr_allow_dirty=...) is deprecated and has no effect",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     if regression_guard and closed_loop_suite_path is None:
         raise ValueError(
             "regression_guard requires closed_loop_suite_path: the guard re-runs "
@@ -1868,7 +1875,6 @@ def evolve(
                         base_branch=pr_base_branch,
                         branch_prefix=pr_branch_prefix,
                         draft=pr_draft,
-                        allow_dirty=pr_allow_dirty,
                         console=console,
                         render_artifact=lambda base: source.render_evolved(
                             base,
@@ -2410,9 +2416,8 @@ def evolve(
     "pr_allow_dirty",
     is_flag=True,
     default=False,
-    help="Override --create-pr's dirty-tree refusal. Default behavior "
-         "skips PR creation when the source repo has uncommitted changes "
-         "to avoid sweeping unrelated edits into the evolution PR.",
+    help="DEPRECATED. No effect: --create-pr builds the PR in a temporary "
+         "worktree and never reads your working tree.",
 )
 @click.option(
     "--closed-loop-in-valset/--no-closed-loop-in-valset",
