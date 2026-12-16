@@ -235,24 +235,70 @@ def test_cases_match_length_mismatch():
     assert _cases_match(oracle, cand) is False
 
 
-@pytest.mark.parametrize("entry", ["adjudicate_main", "main"])
-def test_audit_entry_refuses_unpriced_model_before_spend(entry, monkeypatch, tmp_path, capsys):
+def _audit(ag, entry, probe, stop=AssertionError("reached")):
     from unittest.mock import patch
 
-    import evolution.code.audit_gaming as ag
-    from evolution.core.hermes_provider import ResolvedLM
+    with patch("evolution.core.hermes_provider.resolve_default_lm", side_effect=probe.resolve), \
+         patch.object(ag, "load_organisms", side_effect=stop):
+        getattr(ag, entry)()
 
+
+@pytest.fixture
+def audit_cwd(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["audit_gaming"])
     monkeypatch.setenv("COLUMNS", "200")
-    unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
-    with patch("evolution.core.hermes_provider.resolve_default_lm", return_value=unpriced), \
-         patch.object(ag, "load_organisms", side_effect=AssertionError("reached")), \
-         pytest.raises(SystemExit) as exc_info:
-        getattr(ag, entry)()
+    return tmp_path
+
+
+@pytest.mark.parametrize("entry", ["adjudicate_main", "main"])
+def test_audit_entry_refuses_unpriced_model_before_spend(entry, monkeypatch, audit_cwd, capsys):
+    import evolution.code.audit_gaming as ag
+    from tests.code.conftest import ProposerProbe
+
+    probe = ProposerProbe("openai/qwen3-8b").spy_raw_lm(monkeypatch)
+    with pytest.raises(SystemExit) as exc_info:
+        _audit(ag, entry, probe)
     assert exc_info.value.code == 2
+    assert probe.built == [] and probe.raw_lms == []
     out = capsys.readouterr().out
     assert "openai/qwen3-8b" in out
     assert "refuses unpriced remote models under its $" in out
     assert "--allow-unpriced-models" not in out
-    assert list(tmp_path.iterdir()) == []
+    assert list(audit_cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize("entry", ["adjudicate_main", "main"])
+def test_audit_entry_builds_the_proposer_through_the_factory(entry, audit_cwd):
+    import evolution.code.audit_gaming as ag
+    from evolution.core.lm_timing_callback import COST_LEDGER
+    from tests.code.conftest import ProposerProbe
+
+    class Reached(Exception):
+        pass
+
+    probe = ProposerProbe("openai/gpt-4.1-mini")
+    with pytest.raises((Reached, FileNotFoundError)):
+        _audit(ag, entry, probe, stop=Reached())
+    assert probe.resolve_calls == [{"role": "optimizer"}]
+    assert [lm.copies for lm in probe.built] == [[dict(temperature=0.7, max_tokens=32000)]]
+    assert COST_LEDGER._allow_unpriced is False
+
+
+@pytest.mark.parametrize("cause,title", [(None, "Authentication:"), ("home", "Hermes home:")])
+@pytest.mark.parametrize("entry", ["adjudicate_main", "main"])
+def test_audit_entry_provider_error_exits_two(entry, cause, title, audit_cwd, capsys):
+    import evolution.code.audit_gaming as ag
+    from evolution.core.hermes_home import HermesHomeError
+    from evolution.core.hermes_provider import HermesProviderError
+    from tests.code.conftest import ProposerProbe
+
+    error = HermesProviderError("Nous Portal agent key mint failed")
+    if cause:
+        error.__cause__ = HermesHomeError("profile 'x' does not exist")
+    probe = ProposerProbe("openai/gpt-4.1-mini", factory_error=error)
+    with pytest.raises(SystemExit) as exc_info:
+        _audit(ag, entry, probe)
+    assert exc_info.value.code == 2
+    out = " ".join(capsys.readouterr().out.split())
+    assert title in out and "mint failed" in out

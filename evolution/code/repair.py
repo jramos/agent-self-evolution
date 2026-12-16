@@ -23,7 +23,7 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from evolution.code.freeze_check import DEFAULT_MIN_RETAIN_RATIO, freeze_violations
 from evolution.code.outcomes import (
@@ -34,6 +34,9 @@ from evolution.code.outcomes import (
     observed_pass,
 )
 from evolution.code.worktree import WorktreeEnv
+
+if TYPE_CHECKING:
+    from evolution.core.hermes_provider import ResolvedLM
 
 # A proposer maps (module_path, current_source, failing_output) -> fixed source,
 # or None if it could not produce parseable, non-truncated output this round.
@@ -193,6 +196,22 @@ def _round_verdict(
     flagged.update(diff.lost, diff.newly_unobserved)
     missing = sorted((n, cand.outcome.get(n, "not run")) for n in flagged)
     return not missing, missing
+
+
+def build_proposer_lm(rlm: ResolvedLM, *, max_tokens: int, ceiling_usd: Optional[float],
+                      allow_unpriced: bool) -> Any:
+    """The repair proposer LM for ``rlm``, built only after the unpriced-model
+    policy is set and checked, so a refused run makes no provider call.
+
+    Call it after ``COST_LEDGER.reset()``: the reset re-allows unpriced models.
+    Raises ``UnpricedModelRefused``.
+    """
+    from evolution.core.hermes_provider import instantiate_lm
+    from evolution.core.lm_timing_callback import enforce_unpriced_model_policy
+
+    enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
+                                  ceiling_usd=ceiling_usd, allow_unpriced=allow_unpriced)
+    return instantiate_lm(rlm, temperature=0.7, max_tokens=max_tokens)
 
 
 def build_dspy_proposer(lm: object) -> Proposer:

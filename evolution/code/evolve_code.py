@@ -31,17 +31,16 @@ from evolution.code.gate import (
     run_code_gate,
 )
 from evolution.code.outcomes import RunOutcomes
-from evolution.code.repair import RepairEngine, build_dspy_proposer
+from evolution.code.repair import RepairEngine, build_dspy_proposer, build_proposer_lm
 from evolution.code.trace import build_repair_trace, containment_of, write_repair_trace
 from evolution.core.sandbox import require_sandbox_or_fail
 from evolution.code.worktree import WorktreeEnv, WorktreeError
 from evolution.core.hermes_home import HermesHomeError
-from evolution.core.hermes_provider import HermesProviderError, reasoning_safe_lm_kwargs, resolve_default_lm
+from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
     UnpricedModelRefused,
-    enforce_unpriced_model_policy,
     register_litellm_cost_callback,
     register_litellm_failure_callback,
 )
@@ -130,14 +129,11 @@ def _format_pr_body(decision: dict, trace: dict) -> str:
 
 def _resolve_proposer(proposer_model: str | None, *, ceiling_usd: float | None,
                       allow_unpriced: bool):
-    import dspy
-
     rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
-    enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
-                                  ceiling_usd=ceiling_usd, allow_unpriced=allow_unpriced)
     # 32000 so a whole-file rewrite + reasoning doesn't truncate on larger tools
     # (an 8000 cap silently truncated → unparseable → false "couldn't repair").
-    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=32000))
+    lm = build_proposer_lm(rlm, max_tokens=32000, ceiling_usd=ceiling_usd,
+                           allow_unpriced=allow_unpriced)
     console.print(f"  [dim]proposer model: {rlm.model}[/dim]")
     return build_dspy_proposer(lm)
 

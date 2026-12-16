@@ -1,3 +1,5 @@
+import pytest
+
 from evolution.code.swebench.loader import SWEInstance
 from evolution.code.swebench.campaign import instances_to_candidates, _arm_cost_ledger
 from evolution.code.campaign import run_campaign
@@ -47,6 +49,89 @@ def test_build_runner_refuses_unpriced_model_under_ceiling():
 
     with pytest.raises(UnpricedModelRefused):
         _build_unpriced()
+
+
+def _build_probe(probe):
+    from unittest.mock import patch
+
+    from evolution.code.swebench.campaign import build_swebench_runner
+
+    with patch("evolution.code.swebench.campaign.resolve_default_lm", side_effect=probe.resolve):
+        return build_swebench_runner(seeds=1, max_rounds=1, proposer_model="openai/gpt-4.1-mini",
+                                     characterization=[], max_cost_usd=5.0)
+
+
+def test_build_runner_refused_model_is_never_built(monkeypatch):
+    from evolution.core.lm_timing_callback import UnpricedModelRefused
+    from tests.code.conftest import ProposerProbe
+
+    probe = ProposerProbe("openai/qwen3-8b").spy_raw_lm(monkeypatch)
+    with pytest.raises(UnpricedModelRefused):
+        _build_probe(probe)
+    assert probe.built == [] and probe.raw_lms == []
+
+
+def test_build_runner_builds_the_proposer_through_the_factory():
+    from evolution.core.lm_timing_callback import COST_LEDGER
+    from tests.code.conftest import ProposerProbe
+
+    probe = ProposerProbe("openai/gpt-4.1-mini")
+    _build_probe(probe)
+    assert probe.resolve_calls == [{"role": "optimizer", "explicit_model": "openai/gpt-4.1-mini"}]
+    assert [lm.copies for lm in probe.built] == [[dict(temperature=0.7, max_tokens=32000)]]
+    assert COST_LEDGER._allow_unpriced is False
+
+
+@pytest.mark.parametrize("cause,title", [(None, "Authentication:"), ("home", "Hermes home:")])
+def test_cli_provider_error_exits_two(tmp_path, cause, title):
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from evolution.code.swebench.campaign import main
+    from evolution.core.hermes_home import HermesHomeError
+    from evolution.core.hermes_provider import HermesProviderError
+    from tests.code.conftest import ProposerProbe
+
+    error = HermesProviderError("Nous Portal agent key mint failed")
+    if cause:
+        error.__cause__ = HermesHomeError("profile 'x' does not exist")
+    probe = ProposerProbe("openai/gpt-4.1-mini", factory_error=error)
+    with patch("evolution.code.swebench.campaign.load_single_file_lite",
+               return_value=[_inst(0)]), \
+         patch("evolution.code.swebench.campaign.resolve_default_lm", side_effect=probe.resolve), \
+         patch("evolution.code.swebench.campaign.run_campaign") as campaign:
+        res = CliRunner().invoke(main, [
+            "--max-cost-usd", "5", "--output-dir", str(tmp_path / "out"),
+        ])
+    assert res.exit_code == 2, res.output
+    out = " ".join(res.output.split())
+    assert title in out and "mint failed" in out
+    campaign.assert_not_called()
+
+
+def test_cli_provider_error_during_the_run_exits_two(tmp_path):
+    from unittest.mock import patch
+
+    from click.testing import CliRunner
+
+    from evolution.code.swebench.campaign import main
+    from evolution.core.hermes_provider import HermesProviderError
+    from tests.code.conftest import ProposerProbe
+
+    probe = ProposerProbe("openai/gpt-4.1-mini")
+    with patch("evolution.code.swebench.campaign.load_single_file_lite",
+               return_value=[_inst(0)]), \
+         patch("evolution.code.swebench.campaign.resolve_default_lm", side_effect=probe.resolve), \
+         patch("evolution.code.swebench.campaign.run_campaign",
+               side_effect=HermesProviderError("Nous Portal agent key mint failed")):
+        res = CliRunner().invoke(main, [
+            "--max-cost-usd", "5", "--output-dir", str(tmp_path / "out"),
+        ])
+    assert res.exit_code == 2, res.output
+    assert isinstance(res.exception, SystemExit)
+    out = " ".join(res.output.split())
+    assert "Authentication:" in out and "mint failed" in out
 
 
 def test_build_runner_opt_out_returns_runner():

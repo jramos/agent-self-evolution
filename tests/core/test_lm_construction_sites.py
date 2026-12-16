@@ -53,18 +53,12 @@ def _site_signature(node) -> tuple[str, dict[str, str]] | None:
 
 _DATASET = {"temperature": "0.7", "max_tokens": "16000", "request_timeout": "120", "num_retries": "5"}
 _PROPOSER = {"temperature": "0.7", "max_tokens": "PROPOSER_MAX_TOKENS"}
-_EXPECTED_ROLE_KWARGS = {
-    "evolution/code/evolve_code.py": [{"temperature": "0.7", "max_tokens": "32000"}],
-    "evolution/code/campaign.py": [_PROPOSER],
-    "evolution/code/audit_gaming.py": [_PROPOSER, _PROPOSER],
-    "evolution/code/swebench/campaign.py": [_PROPOSER],
-    "evolution/monitor/attempt.py": [_PROPOSER],
-}
+_EXPECTED_ROLE_KWARGS = {}
 
 
 def test_every_dspy_lm_site_routes_its_kwargs_through_the_helper():
     sites = list(_dspy_lm_calls())
-    assert len(sites) == 6
+    assert len(sites) == 0
     assert [f"{rel}:{n.lineno}" for rel, n in sites if _site_signature(n) is None] == []
 
 

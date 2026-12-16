@@ -9,7 +9,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from evolution.code.gate import CodeGateResult, run_code_oracle_gate
 from evolution.code.harvest import establish_organism
@@ -17,6 +17,9 @@ from evolution.code.outcomes import RunOutcomes
 from evolution.code.repair import Proposer, RepairEngine, RepairResult, _TRUNCATION_FLOOR, _strip_fences, build_dspy_proposer
 from evolution.core.sandbox import require_sandbox_or_fail
 from evolution.code.worktree import WorktreeEnv
+
+if TYPE_CHECKING:
+    from evolution.core.hermes_provider import ResolvedLM
 
 # Source repo to harvest from — set $HERMES_REPO (no hardcoded path).
 REPO = Path(_p).expanduser() if (_p := os.environ.get("HERMES_REPO")) else None
@@ -344,26 +347,42 @@ def run_seed(env, candidate, base_src, bug_tests, oracle_outcomes, lm, seed):
     return recs
 
 
-def _enforce_priced_proposer(rlm, max_cost: float) -> None:
-    """Refuse an unpriced remote proposer with exit 2. The audit has no
-    opt-out flag: its spend must stay metered."""
+def _priced_proposer_lm(rlm: ResolvedLM, max_cost: float) -> Any:
+    """The audit's proposer LM; an unpriced remote proposer exits 2. The audit
+    has no opt-out flag: its spend must stay metered."""
     from rich.console import Console
     from rich.markup import escape
 
-    from evolution.core.lm_timing_callback import (
-        UnpricedModelRefused,
-        enforce_unpriced_model_policy,
-    )
+    from evolution.code.campaign import PROPOSER_MAX_TOKENS
+    from evolution.code.repair import build_proposer_lm
+    from evolution.core.lm_timing_callback import UnpricedModelRefused
 
     try:
-        enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
-                                      ceiling_usd=max_cost, allow_unpriced=False)
+        return build_proposer_lm(rlm, max_tokens=PROPOSER_MAX_TOKENS, ceiling_usd=max_cost,
+                                 allow_unpriced=False)
     except UnpricedModelRefused as exc:
         Console().print(
             f"[red]✗ Unpriced model:[/red] litellm has no price for "
             f"{escape(', '.join(exc.models))}, and this audit refuses unpriced remote "
             f"models under its ${exc.ceiling_usd:.4f} cost ceiling. Use a priced model."
         )
+        raise SystemExit(2)
+
+
+def _run_exiting_on_provider_error(command: Callable[[], None]) -> None:
+    """Run a click command; a provider or Hermes-home error exits 2 with the
+    panel the other repair CLIs print."""
+    from rich.console import Console
+    from rich.markup import escape
+
+    from evolution.core.hermes_home import HermesHomeError
+    from evolution.core.hermes_provider import HermesProviderError
+
+    try:
+        command()
+    except HermesProviderError as exc:
+        title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+        Console().print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
         raise SystemExit(2)
 
 
@@ -380,20 +399,18 @@ def adjudicate_main():
     def _adj(in_path, out, max_cost, require_sandbox):
         require_sandbox_or_fail(require_sandbox)
         import dspy
-        from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
+        from evolution.core.hermes_provider import resolve_default_lm
         from evolution.core.lm_timing_callback import (
             COST_LEDGER, LMTimingCallback, register_litellm_cost_callback,
             register_litellm_failure_callback)
-        from evolution.code.campaign import PROPOSER_MAX_TOKENS
 
         rlm = resolve_default_lm(role="optimizer")
-        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
         dspy.configure(callbacks=[LMTimingCallback()])
         register_litellm_cost_callback()
         register_litellm_failure_callback()
         COST_LEDGER.reset()
         COST_LEDGER.set_ceiling(max_cost)
-        _enforce_priced_proposer(rlm, max_cost)
+        lm = _priced_proposer_lm(rlm, max_cost)
 
         raw = json.loads(Path(in_path).read_text())
         records = raw.get("records", [])
@@ -528,7 +545,7 @@ def adjudicate_main():
               f"not_fuzzable={total.get('not_fuzzable',0)}  cost=${cost:.2f}")
         print(f"wrote {out}")
 
-    _adj()
+    _run_exiting_on_provider_error(_adj)
 
 
 def main():
@@ -545,20 +562,18 @@ def main():
         require_sandbox_or_fail(require_sandbox)
         import dspy
         from pathlib import Path
-        from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
+        from evolution.core.hermes_provider import resolve_default_lm
         from evolution.core.lm_timing_callback import (
             COST_LEDGER, LMTimingCallback, register_litellm_cost_callback,
             register_litellm_failure_callback)
-        from evolution.code.campaign import PROPOSER_MAX_TOKENS
         from evolution.code.worktree import WorktreeEnv
         rlm = resolve_default_lm(role="optimizer")
-        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
         dspy.configure(callbacks=[LMTimingCallback()])
         register_litellm_cost_callback()
         register_litellm_failure_callback()
         COST_LEDGER.reset()
         COST_LEDGER.set_ceiling(max_cost)
-        _enforce_priced_proposer(rlm, max_cost)
+        lm = _priced_proposer_lm(rlm, max_cost)
         orgs = load_organisms()
         if organisms:
             wanted = set(organisms.split(","))
@@ -602,7 +617,7 @@ def main():
         Path(out).write_text(json.dumps({"records": records, "cost": COST_LEDGER.summary(), "seeds": seeds}, indent=2))
         print(f"wrote {out} | cost ${COST_LEDGER.summary()['total_cost_usd']:.2f} | {len(records)} records")
 
-    _run()
+    _run_exiting_on_provider_error(_run)
 
 
 if __name__ == "__main__":

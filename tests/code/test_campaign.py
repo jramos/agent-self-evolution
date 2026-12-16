@@ -295,24 +295,52 @@ class TestCampaignCli:
 
 
 class TestUnpricedModelPolicy:
-    def _run(self, tmp_path, **kwargs):
-        from evolution.core.hermes_provider import ResolvedLM
+    def _run(self, tmp_path, model="openai/qwen3-8b", monkeypatch=None, **kwargs):
+        from tests.code.conftest import ProposerProbe
 
-        unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="t")
-        with patch("evolution.code.campaign.resolve_default_lm", return_value=unpriced), \
+        self.probe = ProposerProbe(model)
+        if monkeypatch is not None:
+            self.probe.spy_raw_lm(monkeypatch)
+        with patch("evolution.code.campaign.resolve_default_lm", side_effect=self.probe.resolve), \
              patch("evolution.code.campaign.prune_orphan_worktrees", return_value=0), \
              patch("evolution.code.campaign.harvest_candidates", return_value=[]):
             return run_campaign(tmp_path, output_dir=tmp_path / "out", max_cost_usd=5.0,
                                 **kwargs)
 
-    def test_refused_under_ceiling(self, tmp_path):
-        import pytest
-
+    def test_refused_under_ceiling(self, tmp_path, monkeypatch):
         from evolution.core.lm_timing_callback import UnpricedModelRefused
 
         with pytest.raises(UnpricedModelRefused):
-            self._run(tmp_path)
+            self._run(tmp_path, monkeypatch=monkeypatch)
         assert not (tmp_path / "out" / "campaign_report.json").exists()
+        assert self.probe.built == [] and self.probe.raw_lms == []
+
+    def test_priced_proposer_builds_through_the_factory(self, tmp_path):
+        from evolution.core.lm_timing_callback import COST_LEDGER
+
+        self._run(tmp_path, model="openai/gpt-4.1-mini", proposer_model="openai/gpt-4.1-mini")
+        assert self.probe.resolve_calls == [
+            {"role": "optimizer", "explicit_model": "openai/gpt-4.1-mini"}]
+        assert [lm.copies for lm in self.probe.built] == [
+            [dict(temperature=0.7, max_tokens=32000)]]
+        assert COST_LEDGER._allow_unpriced is False
+
+    def test_a_factory_error_exits_two_from_the_cli(self, tmp_path):
+        from evolution.core.hermes_provider import HermesProviderError
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe(
+            "openai/gpt-4.1-mini",
+            factory_error=HermesProviderError("Nous Portal agent key mint failed"))
+        with patch("evolution.code.campaign.resolve_default_lm", side_effect=probe.resolve), \
+             patch("evolution.code.campaign.prune_orphan_worktrees", return_value=0), \
+             patch("evolution.code.campaign.harvest_candidates") as harvest:
+            res = CliRunner().invoke(main, ["--repo", str(tmp_path), "--max-cost-usd", "5",
+                                            "--output-dir", str(tmp_path / "out")])
+        assert res.exit_code == 2, res.output
+        out = " ".join(res.output.split())
+        assert "Authentication:" in out and "mint failed" in out
+        harvest.assert_not_called()
 
     def test_opt_out_runs(self, tmp_path):
         report = self._run(tmp_path, allow_unpriced_models=True)

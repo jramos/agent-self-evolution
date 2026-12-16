@@ -106,6 +106,47 @@ class TestUnpricedModelPolicy:
             _build_runner(proposer_model=None, base_python=None, seeds=1, max_rounds=1,
                           max_cost_usd=1.0)
 
+    def _build(self, probe, **kwargs):
+        from unittest.mock import patch
+
+        from evolution.monitor.attempt import _build_runner
+
+        with patch("evolution.core.hermes_provider.resolve_default_lm",
+                   side_effect=probe.resolve):
+            return _build_runner(proposer_model="openai/gpt-4.1-mini", base_python=None,
+                                 seeds=1, max_rounds=1, max_cost_usd=1.0, **kwargs)
+
+    def test_refused_model_is_never_built(self, monkeypatch):
+        import pytest
+
+        from evolution.core.lm_timing_callback import UnpricedModelRefused
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe("openai/qwen3-8b").spy_raw_lm(monkeypatch)
+        with pytest.raises(UnpricedModelRefused):
+            self._build(probe)
+        assert probe.built == [] and probe.raw_lms == []
+
+    def test_builds_the_proposer_through_the_factory(self):
+        from evolution.core.lm_timing_callback import COST_LEDGER
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe("openai/gpt-4.1-mini")
+        self._build(probe)
+        assert probe.resolve_calls == [
+            {"role": "optimizer", "explicit_model": "openai/gpt-4.1-mini"}]
+        assert [lm.copies for lm in probe.built] == [[dict(temperature=0.7, max_tokens=32000)]]
+        assert COST_LEDGER._allow_unpriced is False
+
+    def test_opt_out_builds_the_unpriced_proposer(self):
+        from evolution.core.lm_timing_callback import COST_LEDGER
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe("openai/qwen3-8b")
+        self._build(probe, allow_unpriced_models=True)
+        assert len(probe.built) == 1
+        assert COST_LEDGER._allow_unpriced is True
+
     def test_attempt_unpriced_model_exits_two(self, tmp_path):
         from unittest.mock import patch
 

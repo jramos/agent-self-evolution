@@ -142,3 +142,46 @@ BUGGY_CALC = "def add(a, b):\n    return a - b\n"
 FIXED_CALC = "def add(a, b):\n    return a + b\n"
 VISIBLE_TEST = "from tools.calc import add\n\n\ndef test_add_visible():\n    assert add(2, 3) == 5\n"
 HOLDOUT_TEST = "from tools.calc import add\n\n\ndef test_add_holdout():\n    assert add(10, 20) == 30\n"
+
+
+class ProposerLMStub:
+    """Stands in for a factory-built proposer LM; ``copy`` records its kwargs."""
+
+    def __init__(self) -> None:
+        self.copies: list[dict] = []
+
+    def copy(self, **kwargs) -> "ProposerLMStub":
+        self.copies.append(kwargs)
+        return self
+
+
+class ProposerProbe:
+    """A resolution whose factory records every LM it builds, and a resolver
+    that records every call and returns it. ``raw_lms`` records stock
+    ``dspy.LM`` constructions once ``spy_raw_lm`` is applied."""
+
+    def __init__(self, model: str, *, factory_error: BaseException | None = None) -> None:
+        from evolution.core.hermes_provider import ResolvedLM
+
+        self.built: list[ProposerLMStub] = []
+        self.resolve_calls: list[dict] = []
+        self.raw_lms: list[tuple] = []
+        self.factory_error = factory_error
+        self.rlm = ResolvedLM(model, {}, "t", lm_factory=self._factory)
+
+    def _factory(self) -> ProposerLMStub:
+        if self.factory_error is not None:
+            raise self.factory_error
+        self.built.append(ProposerLMStub())
+        return self.built[-1]
+
+    def resolve(self, *args, **kwargs):
+        self.resolve_calls.append(kwargs)
+        return self.rlm
+
+    def spy_raw_lm(self, monkeypatch) -> "ProposerProbe":
+        import dspy
+
+        monkeypatch.setattr(dspy, "LM",
+                            lambda *a, **k: self.raw_lms.append(a) or ProposerLMStub())
+        return self

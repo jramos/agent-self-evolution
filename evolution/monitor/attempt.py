@@ -27,26 +27,24 @@ def _build_runner(*, proposer_model, base_python, seeds, max_rounds, max_cost_us
     import dspy
 
     from evolution.code.campaign import PROPOSER_MAX_TOKENS
-    from evolution.code.repair import RepairEngine, build_dspy_proposer
-    from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
+    from evolution.code.repair import RepairEngine, build_dspy_proposer, build_proposer_lm
+    from evolution.core.hermes_provider import resolve_default_lm
     from evolution.core.lm_timing_callback import (
         COST_LEDGER,
         LMTimingCallback,
-        enforce_unpriced_model_policy,
         register_litellm_cost_callback,
         register_litellm_failure_callback,
     )
 
     rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
-    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
     dspy.configure(callbacks=[LMTimingCallback()])
     register_litellm_cost_callback()
     register_litellm_failure_callback()
     COST_LEDGER.reset()
     if max_cost_usd is not None:
         COST_LEDGER.set_ceiling(max_cost_usd)
-    enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
-                                  ceiling_usd=max_cost_usd, allow_unpriced=allow_unpriced_models)
+    lm = build_proposer_lm(rlm, max_tokens=PROPOSER_MAX_TOKENS, ceiling_usd=max_cost_usd,
+                           allow_unpriced=allow_unpriced_models)
     engine = RepairEngine(build_dspy_proposer(lm), max_rounds=max_rounds)
 
     def _run(repo: Path, c: Candidate):
