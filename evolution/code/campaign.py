@@ -31,7 +31,7 @@ from evolution.code.harvest import (
     harvest_candidates,
     stratify,
 )
-from evolution.code.repair import RepairEngine, build_dspy_proposer
+from evolution.code.repair import RepairEngine, build_dspy_proposer, build_proposer_lm
 from evolution.core.sandbox import require_sandbox_or_fail, sandbox_available
 from evolution.code.worktree import (
     ContainmentError,
@@ -41,7 +41,7 @@ from evolution.code.worktree import (
     prune_orphan_worktrees,
 )
 from evolution.core.hermes_home import HermesHomeError
-from evolution.core.hermes_provider import HermesProviderError, reasoning_safe_lm_kwargs, resolve_default_lm
+from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
 
 console = Console()
 
@@ -219,13 +219,11 @@ def run_campaign(
         import dspy  # noqa: PLC0415
         from evolution.core.lm_timing_callback import (  # noqa: PLC0415
             LMTimingCallback,
-            enforce_unpriced_model_policy,
             register_litellm_cost_callback,
             register_litellm_failure_callback,
         )
 
         rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
-        lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
         dspy.configure(callbacks=[LMTimingCallback()])
         # Record per-call usage/cost into COST_LEDGER and surface auth aborts —
         # without these the dspy timing callback fires but no cost accrues, so the
@@ -236,9 +234,8 @@ def run_campaign(
         COST_LEDGER.reset()
         if max_cost_usd is not None:
             COST_LEDGER.set_ceiling(max_cost_usd)
-        enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
-                                      ceiling_usd=max_cost_usd,
-                                      allow_unpriced=allow_unpriced_models)
+        lm = build_proposer_lm(rlm, max_tokens=PROPOSER_MAX_TOKENS, ceiling_usd=max_cost_usd,
+                               allow_unpriced=allow_unpriced_models)
         engine = RepairEngine(build_dspy_proposer(lm), max_rounds=max_rounds)
         cost_summary = COST_LEDGER.summary
         orphans = prune_orphan_worktrees(repo)  # self-heal leaks from hard-killed runs

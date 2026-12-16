@@ -441,3 +441,35 @@ class TestRefusal:
         res = RepairResult(fixed=False, fixed_round=None, final_source=None, rounds=rounds)
 
         assert res.refusal is None
+
+
+class TestBuildProposerLM:
+    def test_priced_model_is_built_through_the_factory(self):
+        from evolution.code.repair import build_proposer_lm
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe("openai/gpt-4.1-mini")
+        lm = build_proposer_lm(probe.rlm, max_tokens=32000, ceiling_usd=5.0,
+                               allow_unpriced=False)
+        assert probe.built == [lm]
+        assert lm.copies == [dict(temperature=0.7, max_tokens=32000)]
+
+    def test_refused_unpriced_model_is_never_built(self, monkeypatch):
+        from evolution.code.repair import build_proposer_lm
+        from evolution.core.lm_timing_callback import UnpricedModelRefused
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe("openai/qwen3-8b").spy_raw_lm(monkeypatch)
+        with pytest.raises(UnpricedModelRefused):
+            build_proposer_lm(probe.rlm, max_tokens=32000, ceiling_usd=5.0,
+                              allow_unpriced=False)
+        assert probe.built == [] and probe.raw_lms == []
+
+    def test_sets_the_run_time_unpriced_policy(self):
+        from evolution.code.repair import build_proposer_lm
+        from evolution.core.lm_timing_callback import COST_LEDGER
+        from tests.code.conftest import ProposerProbe
+
+        build_proposer_lm(ProposerProbe("openai/gpt-4.1-mini").rlm, max_tokens=32000,
+                          ceiling_usd=5.0, allow_unpriced=False)
+        assert COST_LEDGER._allow_unpriced is False

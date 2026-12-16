@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
-from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
+from evolution.core.hermes_provider import instantiate_lm
 from evolution.core.lm_integrity import lm_role
 
 logger = logging.getLogger(__name__)
@@ -93,17 +93,8 @@ class LLMJudge:
         # request_timeout=60 ≈ 6x P99 of the slowest observed gpt-4.1-mini
         # call. TimeoutError after retries propagates to GEPA's fallback path.
         _lm = self.config.get_lm("eval")
-        lm = dspy.LM(
-            _lm.model,
-            **_lm.lm_kwargs,
-            **reasoning_safe_lm_kwargs(
-                _lm.model,
-                temperature=0.0,
-                max_tokens=4000,
-                request_timeout=60,
-                num_retries=5,
-            ),
-        )
+        lm = instantiate_lm(_lm, temperature=0.0, max_tokens=4000, request_timeout=60,
+                            num_retries=5)
 
         with dspy.context(lm=lm), lm_role("judge") as scope:
             result = self.judge(

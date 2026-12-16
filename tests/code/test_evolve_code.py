@@ -82,7 +82,7 @@ def _spend_two_dollars(*_args, **_kwargs):
 
 
 def _run(tmp_path, fake_repair, *extra, resolved=_PRICED, gate_side_effect=_reject_gate,
-         read_tool=None):
+         read_tool=None, resolver=None):
     env = MagicMock(unsafe=True)
     if read_tool is not None:
         env.read_tool.side_effect = read_tool
@@ -91,7 +91,8 @@ def _run(tmp_path, fake_repair, *extra, resolved=_PRICED, gate_side_effect=_reje
         outcomes=make_outcomes(1, {"tests/test_t.py::test_x": "failed"}),
     )
     with patch("evolution.code.evolve_code.WorktreeEnv.create", return_value=env), \
-         patch("evolution.code.evolve_code.resolve_default_lm", return_value=resolved), \
+         patch("evolution.code.evolve_code.resolve_default_lm", return_value=resolved,
+               side_effect=resolver), \
          patch("evolution.code.evolve_code.RepairEngine") as engine, \
          patch("evolution.code.evolve_code.run_code_gate",
                side_effect=gate_side_effect) as gate, \
@@ -228,6 +229,38 @@ class TestUnpricedProposer:
         run.engine.assert_not_called()
         run.env.destroy.assert_called_once()
         assert not (tmp_path / "out" / "gate_decision.json").exists()
+
+    def test_refused_proposer_is_never_built(self, tmp_path, monkeypatch):
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe("openai/qwen3-8b").spy_raw_lm(monkeypatch)
+        run = _run(tmp_path, _spend_two_dollars, "--max-cost-usd", "5", resolver=probe.resolve)
+        assert run.res.exit_code == 2, run.res.output
+        assert probe.built == [] and probe.raw_lms == []
+
+    def test_proposer_builds_through_the_factory(self, tmp_path):
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe("openai/gpt-4.1-mini")
+        _run(tmp_path, _spend_two_dollars, "--max-cost-usd", "5",
+             "--proposer-model", "openai/gpt-4.1-mini", resolver=probe.resolve)
+        assert probe.resolve_calls == [
+            {"role": "optimizer", "explicit_model": "openai/gpt-4.1-mini"}]
+        assert [lm.copies for lm in probe.built] == [[dict(temperature=0.7, max_tokens=32000)]]
+        assert COST_LEDGER._allow_unpriced is False
+
+    def test_a_factory_error_exits_through_the_auth_handler(self, tmp_path):
+        from evolution.core.hermes_provider import HermesProviderError
+        from tests.code.conftest import ProposerProbe
+
+        probe = ProposerProbe(
+            "openai/gpt-4.1-mini",
+            factory_error=HermesProviderError("Nous Portal agent key mint failed"))
+        run = _run(tmp_path, _spend_two_dollars, "--max-cost-usd", "5", resolver=probe.resolve)
+        assert run.res.exit_code == 2, run.res.output
+        out = " ".join(run.res.output.split())
+        assert "Authentication:" in out and "mint failed" in out
+        run.engine.assert_not_called()
 
     def test_opt_out_runs_unpriced_proposer(self, tmp_path):
         unpriced = ResolvedLM(model="openai/qwen3-8b", lm_kwargs={}, source="test")

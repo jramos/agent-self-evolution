@@ -23,7 +23,7 @@ from evolution.core.fitness import (
     _clamp_to_unit,
     _score_behavioral_example,
 )
-from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
+from evolution.core.hermes_provider import instantiate_lm
 from evolution.core.lm_integrity import lm_role
 from evolution.tools.tool_source import ToolManifest
 
@@ -88,16 +88,8 @@ class ToolJudge:
         """Score a tool-selection decision using LLM-as-judge."""
 
         _lm = self.config.get_lm("eval")
-        lm = dspy.LM(
-            _lm.model,
-            **_lm.lm_kwargs,
-            **reasoning_safe_lm_kwargs(
-                _lm.model,
-                temperature=0.0,
-                max_tokens=4000,
-                request_timeout=60,
-                num_retries=5,
-            ),
+        lm = instantiate_lm(
+            _lm, temperature=0.0, max_tokens=4000, request_timeout=60, num_retries=5
         )
 
         with dspy.context(lm=lm), lm_role("judge") as scope:

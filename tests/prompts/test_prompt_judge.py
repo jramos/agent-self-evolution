@@ -9,10 +9,12 @@ import pytest
 
 import evolution.core.lm_timing_callback as ltc
 from evolution.core.config import EvolutionConfig
+from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.lm_integrity import LMOutputTruncated
 from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.prompts.prompt_judge import SaveCallJudge, ScoreResult, judge_save_calls
 from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_factory_routing import FakeLM, recording_config
 from tests.core.test_lm_integrity_seam import _body
 
 
@@ -341,8 +343,9 @@ def _save_judge_config(finish_reason: str):
         "[[ ## feedback ## ]]\nok"
     )
     config = EvolutionConfig()
-    config.get_lm = lambda role: SimpleNamespace(
+    config.get_lm = lambda role: ResolvedLM(
         model="openai/gpt-4.1",
+        source="test",
         lm_kwargs={
             "api_key": "sk-fake",
             "cache": False,
@@ -363,3 +366,20 @@ def test_truncated_save_judgement_raises():
 def test_complete_save_judgement_scores():
     judge = SaveCallJudge(_save_judge_config("stop"))
     assert judge.score(task="t", expected_content="e", saved_content="s") == 0.9
+
+
+def test_save_call_judge_builds_through_the_factory():
+    import dspy
+
+    fake = FakeLM()
+    config, roles, built = recording_config(fake)
+    judge = SaveCallJudge(config)
+    seen: list = []
+    judge.judge = lambda **kw: seen.append(dspy.settings.lm) or SimpleNamespace(
+        quality="0.9", feedback=""
+    )
+    judge.score_with_feedback(task="t", expected_content="e", saved_content="s")
+    assert roles == ["eval"] and built == [1] and seen == [fake]
+    assert fake.copies == [
+        dict(temperature=0.0, max_tokens=1000, request_timeout=60, num_retries=5)
+    ]

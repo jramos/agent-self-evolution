@@ -26,11 +26,12 @@ from evolution.code.campaign import (
 from evolution.code.harvest import stratify
 from evolution.code.campaign_report import OrganismResult
 from evolution.code.gate import run_code_oracle_gate
-from evolution.code.repair import RepairEngine, build_dspy_proposer
+from evolution.code.repair import RepairEngine, build_dspy_proposer, build_proposer_lm
 from evolution.code.swebench.env import SWEbenchEnv
 from evolution.code.swebench.loader import load_single_file_lite
 from evolution.code.swebench.validity import Drop, Organism, validate_instance
-from evolution.core.hermes_provider import reasoning_safe_lm_kwargs, resolve_default_lm
+from evolution.core.hermes_home import HermesHomeError
+from evolution.core.hermes_provider import HermesProviderError, resolve_default_lm
 
 console = Console()
 log = logging.getLogger(__name__)
@@ -67,13 +68,10 @@ def _arm_cost_ledger(max_cost_usd: Optional[float]) -> None:
 def build_swebench_runner(*, seeds: int, max_rounds: int, proposer_model: Optional[str],
                           characterization: list, max_cost_usd: Optional[float],
                           allow_unpriced_models: bool = False):
-    import dspy  # noqa: PLC0415
-    from evolution.core.lm_timing_callback import enforce_unpriced_model_policy  # noqa: PLC0415
     _arm_cost_ledger(max_cost_usd)
     rlm = resolve_default_lm(role="optimizer", explicit_model=proposer_model)
-    enforce_unpriced_model_policy([(rlm.model, rlm.effective_api_base)],
-                                  ceiling_usd=max_cost_usd, allow_unpriced=allow_unpriced_models)
-    lm = dspy.LM(rlm.model, **rlm.lm_kwargs, **reasoning_safe_lm_kwargs(rlm.model, temperature=0.7, max_tokens=PROPOSER_MAX_TOKENS))
+    lm = build_proposer_lm(rlm, max_tokens=PROPOSER_MAX_TOKENS, ceiling_usd=max_cost_usd,
+                           allow_unpriced=allow_unpriced_models)
     engine = RepairEngine(build_dspy_proposer(lm), max_rounds=max_rounds)
 
     def runner(c: _Cand):
@@ -153,13 +151,17 @@ def main(max_organisms, stages, seeds, repair_rounds, max_cost_usd, allow_unpric
                                        characterization=characterization,
                                        max_cost_usd=max_cost_usd,
                                        allow_unpriced_models=allow_unpriced_models)
+        run_campaign(output_dir, output_dir=output_dir, max_organisms=max_organisms,
+                     stages=tuple(int(s) for s in stages.split(",")), seeds=seeds,
+                     max_rounds=repair_rounds, max_cost_usd=max_cost_usd, candidates=candidates,
+                     organism_runner=runner)
+    except HermesProviderError as exc:
+        title = "Hermes home" if isinstance(exc.__cause__, HermesHomeError) else "Authentication"
+        console.print(f"[red]✗ {title}:[/red] {escape(str(exc))}")
+        raise SystemExit(2)
     except UnpricedModelRefused as exc:
         console.print(f"[red]✗ Unpriced model:[/red] {escape(str(exc))}")
         raise SystemExit(2)
-    run_campaign(output_dir, output_dir=output_dir, max_organisms=max_organisms,
-                 stages=tuple(int(s) for s in stages.split(",")), seeds=seeds, max_rounds=repair_rounds,
-                 max_cost_usd=max_cost_usd, candidates=candidates,
-                 organism_runner=runner)
     from evolution.core.lm_timing_callback import COST_LEDGER  # noqa: PLC0415
     (output_dir / "cost.json").write_text(json.dumps(COST_LEDGER.summary(), indent=2))
     (output_dir / "characterization.json").write_text(json.dumps(characterization, indent=2))

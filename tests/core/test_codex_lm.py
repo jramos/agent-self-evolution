@@ -410,3 +410,81 @@ class TestFormatRefreshError:
         msg = _format_refresh_error(resp)
         assert "rate_limited" in msg
         assert "slow down" in msg
+
+
+class TestRequestTimeout:
+    """litellm.responses reads only ``timeout``; a role's ``request_timeout``
+    must reach the HTTP client as that."""
+
+    @pytest.fixture
+    def wire(self, monkeypatch):
+        import dspy
+        import litellm
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+
+        from tests.conftest import _ORIGINAL_LM_APIS
+
+        monkeypatch.setattr(litellm, "responses", _ORIGINAL_LM_APIS["responses"])
+        monkeypatch.setattr(litellm, "aresponses", _ORIGINAL_LM_APIS["aresponses"])
+        sent: list[dict] = []
+
+        class Sent(Exception):
+            pass
+
+        def post(self, url, data=None, json=None, params=None, headers=None, stream=False,
+                 timeout=None, **kw):
+            sent.append({"timeout": timeout, "body": json})
+            raise Sent
+
+        async def apost(self, url, data=None, json=None, params=None, headers=None,
+                        stream=False, timeout=None, **kw):
+            return post(self, url, data, json, params, headers, stream, timeout)
+
+        monkeypatch.setattr(HTTPHandler, "post", post)
+        monkeypatch.setattr(AsyncHTTPHandler, "post", apost)
+        monkeypatch.setattr(dspy, "cache", dspy.cache)
+        dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+        return sent
+
+    def _lm(self, **kwargs):
+        return CodexLM(
+            model="openai/gpt-5-codex",
+            access_token=_jwt_with_account("acct-1"),
+            refresh_token="rt",
+            expires_at=time.time() + 3600,
+            num_retries=0,
+        ).copy(**kwargs)
+
+    def _call(self, lm, **kwargs):
+        with pytest.raises(BaseException):
+            lm(messages=[{"role": "user", "content": "x"}], **kwargs)
+
+    def test_request_timeout_becomes_the_http_timeout(self, wire):
+        self._call(self._lm(request_timeout=60))
+        assert wire[-1]["timeout"] == 60
+        assert sorted(wire[-1]["body"]) == ["input", "model", "temperature"]
+
+    def test_explicit_timeout_wins(self, wire):
+        self._call(self._lm(request_timeout=60), timeout=7)
+        assert wire[-1]["timeout"] == 7
+
+    def test_call_request_timeout_becomes_the_http_timeout(self, wire):
+        self._call(self._lm(request_timeout=60), request_timeout=5)
+        assert wire[-1]["timeout"] == 5
+
+    def test_an_instance_timeout_wins(self, wire):
+        self._call(self._lm(request_timeout=60, timeout=9))
+        assert wire[-1]["timeout"] == 9
+
+    def test_no_request_timeout_keeps_litellm_default(self, wire):
+        import importlib
+
+        self._call(self._lm())
+        default = importlib.import_module("litellm.responses.main").request_timeout
+        assert wire[-1]["timeout"] == default
+
+    def test_async_request_timeout_becomes_the_http_timeout(self, wire):
+        lm = self._lm(request_timeout=60)
+        with pytest.raises(BaseException):
+            asyncio.run(lm.acall(messages=[{"role": "user", "content": "x"}]))
+        assert wire[-1]["timeout"] == 60
