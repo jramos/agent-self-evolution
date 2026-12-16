@@ -63,11 +63,11 @@ The primary user-facing interface.
 |---|---|---|
 | `--apply` | off | On a deploy decision, copy `evolved_skill.md` over the source `SKILL.md` in place. No git operations — leaves workflow to the user. No-op (with warning) when the skill source is read-only (Claude Code plugin cache under `~/.claude/plugins/cache`). Writes only when the source `SKILL.md` still holds the text the run scored: if it changed since the run read it, nothing is written and the run exits 4 (see Exit conditions). A symlinked `SKILL.md` is written through to its target. Mutually exclusive with `--create-pr`. |
 | `--patch` | off | On a deploy decision, emit a unified diff of (baseline → evolved) to stdout, labelled with the source path. Pipe to `patch`, `git apply`, or a code-review tool. |
-| `--create-pr / --no-create-pr` | off | On a deploy decision, branch the source repo, atomically copy the evolved artifact in, commit, push, and open a GitHub PR via `gh pr create`. Skips cleanly when the source isn't git-backed (e.g. Claude Code plugin cache). Skips when the working tree is dirty unless `--pr-allow-dirty` is also set. Skips (`pr_created.reason` starts `base_changed:`, no branch created, nothing pushed) when `origin/<base>`'s `SKILL.md` differs from the baseline the run scored, so a PR never reverts upstream edits. Mutually exclusive with `--apply` (usage error, exit 2). Requires `gh` on `$PATH`. |
+| `--create-pr / --no-create-pr` | off | On a deploy decision, commit the evolved artifact in a temporary worktree at `origin/<base>`, verify the commit, push it to a new branch, and open a GitHub PR via `gh pr create`. The framework does not write your checkout, index or local branches (your hooks and filters still run). Uncommitted changes in your checkout are ignored. Skips cleanly when the source isn't git-backed (e.g. Claude Code plugin cache). Skips (`pr_created.reason` starts `base_changed:`, no worktree created, nothing pushed) when `origin/<base>`'s `SKILL.md` differs from the baseline the run scored, so a PR never reverts upstream edits. A PR that `create_pr` reports as failed exits 5 (see below). Mutually exclusive with `--apply` (usage error, exit 2). Requires `gh` on `$PATH`. |
 | `--pr-base-branch <name>` | `main` | Target branch for the PR opened by `--create-pr`. The PR's head branch is created from `origin/<base>`. |
 | `--pr-branch-prefix <prefix>` | `evolve/` | Prefix for the PR's head branch under `--create-pr`. Branch names become `{prefix}{artifact}-{timestamp}-{hex}`. |
 | `--pr-draft` | off | Open the `--create-pr` PR as a draft. Recommended for personal automation pipelines that want a human review gate before merge. |
-| `--pr-allow-dirty` | off | Override `--create-pr`'s dirty-tree refusal. Default behavior skips PR creation when the source repo has uncommitted changes, to avoid sweeping unrelated edits into the evolution PR. |
+| `--pr-allow-dirty` | off | Deprecated; no effect. |
 
 `--apply`, `--patch`, and `--create-pr` are all no-ops on a reject decision and emit a one-line stderr notice in that case. All three default off; they only fire when the user opts in.
 
@@ -93,7 +93,10 @@ The primary user-facing interface.
 - `sys.exit(1)` if `sessiondb` finds no relevant examples.
 - `sys.exit(1)` if holdout split has fewer than `min_holdout_size` (default 10) examples.
 - Returns normally (rejection path) if static or growth-quality gate fails — `evolved_FAILED.md` + `gate_decision.json` are written.
-- `sys.exit(4)` when `--apply` is refused because the source `SKILL.md` changed after the run read it, or `--create-pr` is skipped with `base_changed` because `origin/<base>` differs from the scored baseline. The decision stays `deploy`; `gate_decision.json` records `deploy_target.refused: true`, and `evolved_skill.md` and `baseline_skill.md` are kept for a hand merge. Exit codes across the CLIs: 0 success, 1 run failure or reject, 2 usage/auth/home/unpriced-model error, 3 non-interactive denial, 4 refused deploy write.
+- `sys.exit(4)` when `--apply` is refused because the source `SKILL.md` changed after the run read it, or `--create-pr` is skipped with `base_changed` because `origin/<base>` differs from the scored baseline. The decision stays `deploy`; `gate_decision.json` records `deploy_target.refused: true`, and `evolved_skill.md` and `baseline_skill.md` are kept for a hand merge.
+- `sys.exit(5)` when `create_pr` returns a failed PR (a hook, the commit check, the push or `gh pr create`). The decision stays `deploy`, `gate_decision.json` records `pr_created.status: "failed"` and an `error` check, and the run artifacts are kept. An exception raised by or around `create_pr` is recorded the same way and then re-raised, so the CLI exits 1 with a traceback. A PR skipped with `base_changed` exits 4; a PR skipped for a non-drift reason (no git root, plugin cache) still exits 0.
+
+Exit codes across the CLIs: 0 success, 1 run failure or reject, 2 usage/auth/home/unpriced-model error, 3 non-interactive denial, 4 refused deploy write, 5 failed PR.
 
 ## CLI: `python -m evolution.tools.evolve_tool`
 
@@ -116,11 +119,11 @@ Evolves one tool's top-level `description` field inside an MCP-shape manifest. T
 | `--gepa-acceptance {strict-improvement,improvement-or-equal}` | `improvement-or-equal` | Same meaning as the skill-path flag. `improvement-or-equal` (default) lets plateau-equal candidates through GEPA's acceptance gate. `strict-improvement` is the legacy `gepa<0.1.2` default; pass it only to reproduce strict-acceptance behavior for comparison runs. |
 | `--apply` | off | Rewrite the source manifest file in place with the evolved description on a deploy decision. Preserves every non-target tool's description, `inputSchema`, and any `_evolution_metadata` block; every byte outside the target description is untouched (a symlinked manifest is written through to its target). No-op (with stderr notice) when the manifest is under `~/.claude/plugins/cache`. Writes only when the **selector surface** (the sorted name and description of every tool, which is all the selector prompt varies on) still matches the one the run scored; schema-only edits, metadata edits and reorderings pass, while a changed description, an added, removed or renamed tool, or a malformed manifest refuses and exits 4. A Python `*_SCHEMA` source is re-parsed and spliced at fresh offsets under the validator's lock on the tools directory. Mutually exclusive with `--patch` and `--create-pr`. |
 | `--patch` | off | Emit a unified diff of (baseline → evolved) manifest JSON to stdout. Mutually exclusive with `--apply`. |
-| `--create-pr / --no-create-pr` | off | On a deploy decision, branch the source repo, splice the evolved description into `origin/<base>`'s copy of the manifest (so the PR carries only that description change), commit, push, and open a GitHub PR via `gh pr create`. Skips cleanly when the source isn't git-backed. Skips when the working tree is dirty unless `--pr-allow-dirty` is also set. Skips with `base_changed:` when `origin/<base>`'s selector surface differs from the scored one. Skips with `pr_unsupported_source:` for a Python `*_SCHEMA` source, whose tools span several files: use `--apply` and open the PR by hand. Mutually exclusive with `--apply` (usage error, exit 2). Requires `gh` on `$PATH`. |
+| `--create-pr / --no-create-pr` | off | On a deploy decision, splice the evolved description into `origin/<base>`'s copy of the manifest (so the PR carries only that description change), commit it in a temporary worktree, verify the commit, push, and open a GitHub PR via `gh pr create`. The framework does not write your checkout, index or local branches (your hooks and filters still run). Uncommitted changes in your checkout are ignored. Skips cleanly when the source isn't git-backed. Skips with `base_changed:` when `origin/<base>`'s selector surface differs from the scored one. Skips with `pr_unsupported_source:` for a Python `*_SCHEMA` source, whose tools span several files: use `--apply` and open the PR by hand. A PR that `create_pr` reports as failed exits 5. Mutually exclusive with `--apply` (usage error, exit 2). Requires `gh` on `$PATH`. |
 | `--pr-base-branch <name>` | `main` | Target branch for the PR opened by `--create-pr`. |
 | `--pr-branch-prefix <prefix>` | `evolve/` | Prefix for the PR's head branch. Branch names become `{prefix}{tool}-{timestamp}-{hex}`. |
 | `--pr-draft` | off | Open the `--create-pr` PR as a draft. |
-| `--pr-allow-dirty` | off | Override `--create-pr`'s dirty-tree refusal. |
+| `--pr-allow-dirty` | off | Deprecated; no effect. |
 | `--seed <int>` | `42` | RNG seed for dataset splitting. |
 | `--eval-source {synthetic,sessiondb}` | `synthetic` | Where the eval dataset comes from. `synthetic` runs the three-bucket generator (50%/30%/20% target-correct / confusable-neighbor / regression-detection). `sessiondb` mines Hermes sessions for `(task, invoked_tool)` pairs and re-judges them against the current manifest; misselections at judge confidence ≥0.85 become flipped-label training examples. Claude Code and Copilot logs aren't mined (no tool-call data). |
 | `--accept-split-drift` | off | `sessiondb` only. A mined rebuild exits 1, saving nothing, when it would move a prompt recorded in `mined_split.json` across the holdout boundary (for example after changing `--seed`), when that record is unreadable or for another version/miner/assignment, or when it first adopts an existing unrecorded mined dataset. This flag accepts the new assignment and records it (`dataset.rebuild_drift` in `gate_decision.json`). |
@@ -150,6 +153,7 @@ Evolves one tool's top-level `description` field inside an MCP-shape manifest. T
 - `sys.exit(1)` if the holdout split has fewer than `min_holdout_size` (default 10) examples.
 - Returns normally (rejection path) if static or growth-quality gate fails — `evolved_FAILED.json` + `gate_decision.json` are written.
 - `sys.exit(4)` when `--apply` is refused (the selector surface changed after the run read it, the manifest is malformed, a Hermes source's tools directory no longer yields any tool, or it is locked by a running validator), or `--create-pr` is skipped with `base_changed`. The decision stays `deploy` and `deploy_target.refused` is `true`.
+- `sys.exit(5)` when `create_pr` returns a failed PR. The decision stays `deploy`, `pr_created.status` is `"failed"` and `deploy_target` records an `error` check. An exception raised by or around `create_pr` is recorded the same way and then re-raised (exit 1 with a traceback). A PR skipped for a non-drift reason (not git-backed, `pr_unsupported_source`) still exits 0; a `base_changed` skip exits 4.
 
 ## CLI: `python -m evolution.prompts.evolve_prompt_section`
 
@@ -288,7 +292,7 @@ Repairs one broken tool from a failing test in a throwaway worktree, behind the 
 - `--floor-path <path>` (repeatable) — regression-floor test path(s) (default `tests/tools`).
 - `--min-retain-ratio <f>` — reject a rewrite shrinking below this fraction (default 0.8).
 - `--benchmark-cmd <cmd>` — full-suite floor run once at deploy (receives `WORKTREE_PATH`, `EVOLVED_PATH`, `RUN_DIR`, `TARGET_NAME`, `ARTIFACT_TYPE`). Runs under `bash -o pipefail` (or `/bin/sh` without bash); the `full_suite` block records the `shell`.
-- `--create-pr` / `--pr-base-branch` / `--pr-draft` — open an opt-in **draft** human-review PR on deploy (never auto-merges). The PR file is rendered from the gated base's tool file; when `origin/<base>`'s copy differs from it, no branch is created, `pr_created.reason` starts `base_changed:`, and the run exits 4.
+- `--create-pr` / `--pr-base-branch` / `--pr-draft` — open an opt-in **draft** human-review PR on deploy (never auto-merges). The PR file is rendered from the gated base's tool file; when `origin/<base>`'s copy differs from it, no worktree is created, `pr_created.reason` starts `base_changed:`, and the run exits 4. The PR is built in a temporary worktree, so the framework does not write your checkout (your hooks and filters still run); a PR that `create_pr` reports as failed exits 5, and an exception raised by or around it is recorded and re-raised (exit 1).
 - `--require-sandbox` / `--allow-unconfined` — refuse to run tests unless the OS can confine writes to the run dir (default: allow). Also on `campaign` and the gaming audit.
 - `--output-dir <path>` — default `output/code/<tool-stem>/<timestamp>`.
 - `--max-cost-usd <usd>` (alias `--max-total-cost-usd`) — best-effort cap on the repair loop's LM spend; overshoot is at most one in-flight call. On overrun, including a ceiling crossed by the last proposer call, the run writes an aborted gate (`reason: "cost_ceiling_exceeded"`) before the gate or any PR runs, and exits 1. Off by default. Every gate decision carries a `cost_summary`.
@@ -313,6 +317,15 @@ Scans a repo's recent git stream for repair candidates, ranks them, and writes a
 - `--proposer-model`, `--output-dir` (default `output/monitor/<timestamp>`).
 
 Two-step model: the **scan** is free (pure git, no LLM, safe to schedule); the **attempt** is the only step that spends and stays manual. Outputs `triage_queue.json` + `triage_report.md`. See [`operating_the_sentinel.md`](operating_the_sentinel.md).
+
+## CLI: `python -m evolution.orchestrator`
+
+Runs the per-phase evolvers from one YAML run-spec, each as a subprocess, and writes `run_history.jsonl`, `summary.json` and `summary.md` under the run root (see [data_models.md](data_models.md#orchestrator-run_historyjsonl--summaryjson)).
+
+- `--spec <path>` — the run-spec (required); `--only <phase>` — run only these phases (repeatable).
+- `--resume` — skip phases already recorded in the run root's `run_history.jsonl`: passed and denied phases, and phases whose PR failed (listed under "PR not opened"; retry those by hand from the run dir, since a re-run would replace the run dir and spend a new evolution). Every other failed or aborted phase, and every dry-run row, re-runs.
+- `--stop-on-error` / `--continue-on-error` — halt on a failed or aborted phase (default: continue). A phase whose deploy write or PR failed is `failed`.
+- `--base-output <dir>`, `--phase-timeout <seconds>`, `--dry-run`, and `--allow-pr` (honour `create_pr` in the spec; without it every phase runs without a PR).
 
 ## Python API: `evolve()`
 

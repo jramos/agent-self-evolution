@@ -1331,7 +1331,30 @@ below lands.
   are now recorded in `gate_decision.json`, written once after the PR step. Best-effort drift detection, not a
   compare-and-swap: an edit inside the millisecond read-to-replace window is still lost. Left out: multi-file PRs for
   Hermes `*_SCHEMA` tools (skipped with `pr_unsupported_source`), a section-scoped prompt PR, `create_pr` leaving the
-  checkout on the PR branch, and other PR failures still exiting 0.
+  checkout on the PR branch, and other PR failures still exiting 0 (**done**, see the next entry).
+- **2026-12-15** — `--create-pr` isolation and failed-PR exit **done**. Two defects: `create_pr` switched the user's
+  checkout to the PR branch, committed there and left it behind (a dirty tree was refused to limit the damage), and
+  every PR failure after the gate still exited 0, so a pipeline saw success with no PR. The commit is now built in a
+  detached temporary worktree at the pinned `origin/<base>` sha, populated with `--no-checkout` plus `reset --hard`
+  so no checkout hook runs and the user's sparse checkout is overridden for that worktree only. The target is written
+  as a fresh file through directory fds, the mode comes from the base tree entry (so a script keeps its exec bit),
+  and the commit is verified (one parent, exactly one path, the rendered blob, the mode) before its sha is pushed;
+  a hook that stages or re-modes anything fails the PR before the push. `create_pr` and `WorktreeEnv.destroy` never
+  run a repo-wide `git worktree prune`, because it would also drop the user's own worktrees on an unmounted volume;
+  cleanup removes only the `evolve_pr_*/wt` entry the run made. The guarantee is precise: `create_pr` changes no ref,
+  index or checkout state other than `refs/remotes/origin/<base>` and `FETCH_HEAD`, `refs/remotes/origin/<branch>`
+  for the branch it pushes, and its own transient worktree entry, and `gh pr create` runs with
+  `GIT_OPTIONAL_LOCKS=0`; hooks, filters, signing programs and credential helpers still run with the user's
+  privileges, so a before-and-after fingerprint of HEAD, the current branch, the index, local branches and the stash
+  warns when one changed. The dirty-tree check is gone and `--pr-allow-dirty` is deprecated with no effect. A failed
+  PR that `create_pr` returns exits 5 on the skill, tool and code CLIs, keeps `decision: deploy` and the run
+  artifacts, records an `error` check, and reports `pushed` as `yes`, `no` or `unknown` (settled by `ls-remote`);
+  the panel prints the `gh pr create` command to open the PR by hand only when the branch was or may have been
+  pushed, and otherwise says nothing was pushed. An exception raised by or around `create_pr` is recorded the same
+  way and re-raised (exit 1). The orchestrator marks the phase `failed`, lists it under `pr_not_opened`, and
+  `--resume` does not re-run it. A PR skipped for a non-drift reason (not git-backed, `pr_unsupported_source`, a
+  deferred prompt-section PR) still exits 0; a `base_changed` skip exits 4. Left out: narrowing `prune_orphan_worktrees`, which still runs a repo-wide prune at the start of a campaign or monitor attempt, and a
+  `--retry-pr` flag (the PR is retried by hand from the run dir).
 - **2026-12-15** — small hardening batch (upstream NousResearch/hermes-agent-self-evolution#262, #242, #252, #243, #275
   and #269's ideas, rebuilt) **done**. Six defects. o-series and gpt-5+ models reject a custom `temperature` and need a
   larger token budget, so a Hermes default of that family could not run the judge, dataset or relevance roles:

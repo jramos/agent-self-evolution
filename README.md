@@ -85,6 +85,11 @@ Under a ceiling, `evolve_code` and the other LM-driven commands refuse a remote 
 
 **Migration notes.**
 - An orchestrator spec that sets `create_pr` with `--allow-pr` on a code phase now needs `max_cost_usd` or `max_total_cost_usd` (in the phase's args or the spec defaults); the run-spec check names the missing key.
+- `--create-pr` no longer switches your checkout or creates a local `evolve/...` branch: the commit is built in a temporary worktree and pushed from there. To amend a PR, `git fetch origin <branch>`.
+- A dirty working tree no longer skips `--create-pr`, and `--pr-allow-dirty` has no effect.
+- A `--create-pr` that `create_pr` reports as failed exits 5 (the gate's `deploy` decision and the run artifacts stay); an exception raised by or around `create_pr` is recorded the same way and re-raised (exit 1). In the orchestrator the phase is `failed`, `--resume` does not re-run it, and you retry the PR by hand from the run dir.
+- A git hook that stages, rewrites or re-modes anything in the PR commit fails the PR before the push.
+- `evolve(create_pr_flag=True)` raises `PRFailed` when `create_pr` reports a failed PR, after the run artifacts are written; an unexpected exception from it propagates as itself.
 - Prompt-section runs, which always carry the default $150 ceiling, now need `--allow-unpriced-models` against a remote unpriced provider: Nous Portal (`Hermes-4-*`) and any custom OpenAI-compatible gateway.
 
 Full usage guide for every target (tools, prompts, session-history evals, tuning, shipping) → **[docs/usage.md](docs/usage.md)** · all CLI flags → **[docs/interfaces.md](docs/interfaces.md)** · or run `--help` on any command.
@@ -113,7 +118,7 @@ python -m evolution.orchestrator --spec examples/orchestrator/sample_run.yaml --
 python -m evolution.orchestrator --spec examples/orchestrator/sample_run.yaml --only skills --only tools
 ```
 
-See [`examples/orchestrator/sample_run.yaml`](examples/orchestrator/sample_run.yaml) for the spec format.
+See [`examples/orchestrator/sample_run.yaml`](examples/orchestrator/sample_run.yaml) for the spec format. A phase whose PR failed is listed under "PR not opened" and is not re-run by `--resume`.
 
 ## Use the Gate Without Evolution
 
