@@ -6,13 +6,13 @@ import itertools
 import json
 import logging
 from fractions import Fraction
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import litellm
 import pytest
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
 from evolution.prompts.prompt_judge import SaveCallJudge, judge_save_calls
 from evolution.validation.agent_runner import AgentRunResult
@@ -1167,8 +1167,9 @@ class TestLayer2Incomplete:
         error surfaces as the truncation, so the rep abstains."""
         monkeypatch.setattr(litellm, "completion", _mock_only)
         config = EvolutionConfig()
-        config.get_lm = lambda role: SimpleNamespace(
+        config.get_lm = lambda role: ResolvedLM(
             model="openai/gpt-4.1",
+            source="test",
             lm_kwargs={
                 "api_key": "sk-fake",
                 "cache": False,

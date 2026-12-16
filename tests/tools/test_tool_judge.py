@@ -11,6 +11,7 @@ import pytest
 import evolution.core.lm_timing_callback as ltc
 from evolution.core.config import EvolutionConfig
 from evolution.core.fitness import FitnessScore
+from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
 from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.tools.tool_judge import (
@@ -22,6 +23,7 @@ from evolution.tools.tool_judge import (
 )
 from evolution.tools.tool_source import ToolManifest
 from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_factory_routing import FakeLM, recording_config
 from tests.core.test_lm_integrity_seam import _body
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "tool_manifests"
@@ -237,8 +239,8 @@ class TestToolJudge:
         config = MagicMock()
         config.fitness_profile = "balanced"
         config.eval_model = "openai/gpt-4.1-mini"
-        config.get_lm.return_value = SimpleNamespace(
-            model="openai/gpt-4.1-mini", lm_kwargs={}, source="test"
+        config.get_lm.return_value = ResolvedLM(
+            model="openai/gpt-4.1-mini", source="test", lm_kwargs={}
         )
         judge = ToolJudge(config)
 
@@ -272,8 +274,8 @@ class TestToolJudge:
         config = MagicMock()
         config.fitness_profile = "balanced"
         config.eval_model = "openai/gpt-4.1-mini"
-        config.get_lm.return_value = SimpleNamespace(
-            model="openai/gpt-4.1-mini", lm_kwargs={}, source="test"
+        config.get_lm.return_value = ResolvedLM(
+            model="openai/gpt-4.1-mini", source="test", lm_kwargs={}
         )
         judge = ToolJudge(config)
         judge.judge = MagicMock(
@@ -324,8 +326,9 @@ JUDGE_CONTENT = (
 
 def _judge_config(finish_reason: str):
     config = EvolutionConfig()
-    config.get_lm = lambda role: SimpleNamespace(
+    config.get_lm = lambda role: ResolvedLM(
         model="openai/gpt-4.1",
+        source="test",
         lm_kwargs={
             "api_key": "sk-fake",
             "cache": False,
@@ -350,3 +353,19 @@ class TestToolJudgeIntegrity:
 
     def test_complete_judge_scores(self):
         assert ToolJudge(_judge_config("stop")).score("t", "a", "b", "r").correctness == 0.9
+
+
+class TestToolJudgeLM:
+    def test_builds_through_the_factory(self):
+        fake = FakeLM()
+        config, roles, built = recording_config(fake)
+        judge = ToolJudge(config)
+        seen: list = []
+        judge.judge = lambda **kw: seen.append(dspy.settings.lm) or SimpleNamespace(
+            correctness="1", procedure_following="1", conciseness="1", feedback=""
+        )
+        judge.score(task="t", expected_tool="a", chosen_tool="a", agent_reasoning="r")
+        assert roles == ["eval"] and built == [1] and seen == [fake]
+        assert fake.copies == [
+            dict(temperature=0.0, max_tokens=4000, request_timeout=60, num_retries=5)
+        ]
