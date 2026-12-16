@@ -18,6 +18,8 @@ from typing import Any, Callable, Literal, Mapping, Sequence, TypeAlias, get_arg
 import dspy
 from dspy.utils.parallelizer import ParallelExecutor
 
+from evolution.core.lm_integrity import arm_for_label, judge_arm
+
 logger = logging.getLogger(__name__)
 
 
@@ -110,13 +112,16 @@ def _score_row(
     label: str | None,
     detail: Callable[[Any, Any], Any] | None = None,
 ) -> Callable[[tuple[int, Any]], _Scored | _Unscored]:
+    arm = arm_for_label(label)
+
     def score(item: tuple[int, Any]) -> _Scored | _Unscored:
         index, example = item
         try:
-            prediction = module(**example.inputs())
-            result = metric(example, prediction)
-            value = float(getattr(result, "score", result))
-            extra = detail(example, prediction) if detail is not None else None
+            with judge_arm(arm):
+                prediction = module(**example.inputs())
+                result = metric(example, prediction)
+                value = float(getattr(result, "score", result))
+                extra = detail(example, prediction) if detail is not None else None
         except Exception as exc:
             return _unscored(index, type(exc).__name__, str(exc), label=label, exc=exc)
         if not math.isfinite(value):

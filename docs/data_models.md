@@ -516,7 +516,7 @@ Skill and tool runs log `Run stopped: <message>` to `run.log`. Prompt-section ru
 
 ### Holdout-incomplete-abort variant (skill and tool paths)
 
-Written when a holdout arm has rows that could not be scored: the forward pass or the metric raised, or the metric returned a non-finite value (for example, a judge call that raised `AdapterParseError`; a malformed score string still degrades to 0.5 via `_clamp_to_unit`). A mean over a partly-scored arm is not comparable to the other arm, so the run stops without a verdict rather than scoring those rows 0.0.
+Written when a holdout arm has rows that could not be scored: the forward pass or the metric raised, or the metric returned a non-finite value (for example, a judge call that raised `AdapterParseError`; a malformed score string still gets a value from `_clamp_to_unit` (0.5, 0.0 or 1.0), is not unscored, and is counted in the `judge_scores` block). A mean over a partly-scored arm is not comparable to the other arm, so the run stops without a verdict rather than scoring those rows 0.0.
 
 ```json
 {
@@ -808,6 +808,44 @@ Written by `write_gate_decision` from `COST_LEDGER.integrity_summary()` unless t
 ```
 
 `cost_status` counts metered calls; a cache hit is not metered. A Tier 4 repair LM runs unscoped, so its effective cap appears under `by_role.unscoped`, not in `run_inputs`. The cost-ceiling-abort variant carries it too.
+
+### `judge_scores` block (every gate decision)
+
+Written by `write_gate_decision` from `COST_LEDGER.judge_score_summary()` unless the caller supplies a well-formed one, immediately before `lm_integrity`, on every outcome of the skill, tool, prompt-section and code paths, aborts included. It is always present on a written decision; a skill or tool dry-run writes none, while the prompt-section dry run writes one with zero counts after its ledger reset. Code-path decisions carry zero counts because that path has no judge. Additive: no `schema_version` changes (the code path is at `"2"`). An absent key means the decision was written by an older version; zero counts mean a run whose judges produced no off-format string.
+
+```jsonc
+"judge_scores": {
+  "n_scores": 120,                    // score strings parsed
+  "n_off_format": 3,                  // n_scores minus by_class.clean
+  "by_class": {"clean": 117, "clamped": 0, "suspected_scale": 3, "non_finite": 0, "unparseable": 0},
+  "by_judge": {                       // judges and arms sorted; only those that parsed a string
+    "skill_judge": {
+      "holdout/baseline": {"n_scores": 60, "clean": 58, "clamped": 0, "suspected_scale": 2, "non_finite": 0, "unparseable": 0},
+      "search": {"n_scores": 60, "clean": 59, "clamped": 0, "suspected_scale": 1, "non_finite": 0, "unparseable": 0}
+    }
+  }
+}
+```
+
+Each string is classified, and `_clamp_to_unit` returns:
+
+| Class | Meaning | Value returned |
+|---|---|---|
+| `clean` | a finite number in `[0, 1]` | the number |
+| `clamped` | a finite number below 0 or above 100 | 0.0 or 1.0 |
+| `suspected_scale` | a number above 1 up to 100 (a 0-10 or 0-100 scale), or a fraction, percent or "out of" form such as `8/10`, `80%` | 1.0 for a number above 1; 0.5 for a fraction or percent form |
+| `non_finite` | NaN or an infinity | NaN and -inf give 0.0, +inf gives 1.0 |
+| `unparseable` | any other string `float()` cannot parse | 0.5 |
+
+The neutral 0.5 comes only from strings `float()` cannot parse. The counts report the policy; they do not change it: no gate reads them and no row becomes unscored.
+
+The unit is the score string parsed, not the judged example. A resubmitted straggler or a cache-hit re-parse counts again, so `n_scores` can exceed the number of judged rows.
+
+Judges are the closed set `skill_judge`, `tool_judge`, `save_call_judge`. Arms are the closed set `search`, `holdout/baseline`, `holdout/evolved`, `holdout/preflight baseline`, `holdout/band`, `holdout/unlabelled`, `holdout/other`. `search` means outside any holdout pass, so GEPA's baseline-versus-candidate scoring is not separable there; the prompt-section closed-loop gate's and floor probe's memory-save judge calls also count under `search`, since only `score_holdout_rows` passes set an arm. A holdout pass takes its arm from its label; a label that is none of the named ones is `holdout/band` for a band re-evaluation, `holdout/unlabelled` for none, and `holdout/other` otherwise.
+
+Invariants, enforced by `validate_judge_scores_block` on a supplied block: exact key sets, non-negative integer counts, each row's `n_scores` equal to the sum of its classes, `n_scores` equal to the sum of the rows, each `by_class` total equal to the sum of the rows, and `n_off_format` equal to `n_scores` minus `clean`.
+
+The judge-score counts and their warnings store and log no raw judge text: a warning for an off-format string carries the judge, class, arm and string length only, and is capped at the first three per judge and class across arms, reset with the ledger.
 
 ### `reflection_proposals` and `reflection_incomplete`
 

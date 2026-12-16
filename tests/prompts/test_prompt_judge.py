@@ -1,6 +1,7 @@
 """Tests for the SaveCallJudge — scores memory-save args against MEMORY_GUIDANCE rules."""
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -10,10 +11,19 @@ import pytest
 import evolution.core.lm_timing_callback as ltc
 from evolution.core.config import EvolutionConfig
 from evolution.core.hermes_provider import ResolvedLM
-from evolution.core.lm_integrity import LMOutputTruncated
+from evolution.core.lm_integrity import SCORE_CLASSES, LMOutputTruncated
 from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.prompts.prompt_judge import SaveCallJudge, ScoreResult, judge_save_calls
+from tests.core.test_fitness import (
+    ALL_HIGH,
+    assert_reset_dropped_the_record,
+    _leaks,
+    judge_counts,
+    resetting_judge,
+)
 from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity import _main_clamp
+from tests.core.test_lm_integrity_roles import mock_config, reply
 from tests.core.test_lm_factory_routing import FakeLM, recording_config
 from tests.core.test_lm_integrity_seam import _body
 
@@ -383,3 +393,45 @@ def test_save_call_judge_builds_through_the_factory():
     assert fake.copies == [
         dict(temperature=0.0, max_tokens=1000, request_timeout=60, num_retries=5)
     ]
+
+
+def test_unparseable_quality_logs_no_raw_value(caplog):
+    caplog.set_level(logging.DEBUG)
+    judge = SaveCallJudge(mock_config(reply("stop", "")))
+    judge.judge = lambda **_kwargs: SimpleNamespace(quality="sk-SECRET-123", feedback="f")
+    result = judge.score_with_feedback(task="t", expected_content="e", saved_content="s")
+    assert result.score == 0.5
+    for record in caplog.records:
+        assert not _leaks(record, "SECRET")
+
+
+SAVE_STRING_PER_CLASS = [
+    ("0.8", "clean"), ("-0.2", "clamped"), ("3", "suspected_scale"),
+    ("nan", "non_finite"), ("High", "unparseable"),
+]
+
+
+@pytest.mark.usefixtures("lm_seam")
+class TestSaveCallJudgeScoreCounts:
+    @pytest.mark.parametrize(("raw", "cls"), SAVE_STRING_PER_CLASS)
+    def test_quality_is_counted_under_the_save_call_judge(self, raw, cls):
+        content = f"[[ ## reasoning ## ]]\nr\n\n[[ ## quality ## ]]\n{raw}\n\n[[ ## feedback ## ]]\nok"
+        judge = SaveCallJudge(mock_config(reply("stop", content)))
+        result = judge.score_with_feedback(task="t", expected_content="e", saved_content="s")
+        assert result.score == _main_clamp(raw)
+        assert judge_counts("save_call_judge") == {
+            **dict.fromkeys(SCORE_CLASSES, 0), "n_scores": 1, cls: 1,
+        }
+
+    def test_a_reset_during_the_judge_call_drops_the_record(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        judge = SaveCallJudge(mock_config(reply("stop", "")))
+        judge.judge = resetting_judge
+        judge.score_with_feedback(task="t", expected_content="e", saved_content="s")
+        assert_reset_dropped_the_record(caplog)
+
+    def test_without_a_reset_the_judge_call_is_counted(self):
+        judge = SaveCallJudge(mock_config(reply("stop", "")))
+        judge.judge = lambda **_kwargs: ALL_HIGH
+        judge.score_with_feedback(task="t", expected_content="e", saved_content="s")
+        assert judge_counts("save_call_judge")["unparseable"] == 1

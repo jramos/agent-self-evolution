@@ -1,5 +1,7 @@
 """Tests for evolution.tools.tool_judge — tool-flavored judge + metric."""
 
+import logging
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -12,7 +14,7 @@ import evolution.core.lm_timing_callback as ltc
 from evolution.core.config import EvolutionConfig
 from evolution.core.fitness import FitnessScore
 from evolution.core.hermes_provider import ResolvedLM
-from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.core.lm_integrity import SCORE_CLASSES, LMOutputTruncated, LMOutputUnverified
 from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.tools.tool_judge import (
     ToolJudge,
@@ -22,7 +24,15 @@ from evolution.tools.tool_judge import (
     _parse_chosen_tool,
 )
 from evolution.tools.tool_source import ToolManifest
+from tests.core.test_fitness import (
+    ALL_HIGH,
+    assert_reset_dropped_the_record,
+    judge_counts,
+    resetting_judge,
+)
 from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity import _main_clamp
+from tests.core.test_lm_integrity_roles import mock_config, reply
 from tests.core.test_lm_factory_routing import FakeLM, recording_config
 from tests.core.test_lm_integrity_seam import _body
 
@@ -369,3 +379,52 @@ class TestToolJudgeLM:
         assert fake.copies == [
             dict(temperature=0.0, max_tokens=4000, request_timeout=60, num_retries=5)
         ]
+
+
+ONE_STRING_PER_CLASS = [
+    ("0.8", "clean"), ("-0.2", "clamped"), ("3", "suspected_scale"),
+    ("nan", "non_finite"), ("High", "unparseable"),
+]
+
+
+def _tool_judge_content(raw: str) -> str:
+    return (
+        f"[[ ## reasoning ## ]]\nr\n\n[[ ## correctness ## ]]\n{raw}\n\n"
+        f"[[ ## procedure_following ## ]]\n{raw}\n\n"
+        f"[[ ## conciseness ## ]]\n{raw}\n\n[[ ## feedback ## ]]\nok"
+    )
+
+
+@pytest.mark.usefixtures("lm_seam")
+class TestToolJudgeScoreCounts:
+    @pytest.mark.parametrize(("raw", "cls"), ONE_STRING_PER_CLASS)
+    def test_each_field_is_counted_under_the_tool_judge(self, raw, cls):
+        judge = ToolJudge(mock_config(reply("stop", _tool_judge_content(raw))))
+        score = judge.score("t", "a", "b", "r")
+        expected = FitnessScore(
+            correctness=_main_clamp(raw),
+            procedure_following=_main_clamp(raw),
+            conciseness=_main_clamp(raw),
+            profile=judge.profile,
+        )
+        assert score.composite == expected.composite
+        for name in ("correctness", "procedure_following", "conciseness"):
+            assert struct.pack("<d", getattr(score, name)) == struct.pack(
+                "<d", _main_clamp(raw)
+            ), name
+        assert judge_counts("tool_judge") == {
+            **dict.fromkeys(SCORE_CLASSES, 0), "n_scores": 3, cls: 3,
+        }
+
+    def test_a_reset_during_the_judge_call_drops_the_record(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        judge = ToolJudge(mock_config(reply("stop", "")))
+        judge.judge = resetting_judge
+        judge.score("t", "a", "b", "r")
+        assert_reset_dropped_the_record(caplog)
+
+    def test_without_a_reset_the_judge_call_is_counted(self):
+        judge = ToolJudge(mock_config(reply("stop", "")))
+        judge.judge = lambda **_kwargs: ALL_HIGH
+        judge.score("t", "a", "b", "r")
+        assert judge_counts("tool_judge")["unparseable"] == 3

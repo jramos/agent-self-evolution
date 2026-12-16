@@ -1,6 +1,8 @@
 """Tests for the skill fitness metric."""
 
 import inspect
+import logging
+import struct
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,15 +14,23 @@ import evolution.core.lm_timing_callback as ltc
 from evolution.core.config import EvolutionConfig
 from evolution.core.fitness import (
     FitnessScore,
+    JudgeScoreReader,
     LLMJudge,
     _augment_feedback_with_pred_trace,
     _clamp_to_unit,
     make_skill_fitness_metric,
 )
 from evolution.core.hermes_provider import ResolvedLM
-from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
+from evolution.core.lm_integrity import (
+    SCORE_CLASSES,
+    LMOutputTruncated,
+    LMOutputUnverified,
+    judge_arm,
+)
 from evolution.core.lm_timing_callback import COST_LEDGER
 from tests.core.test_lm_cost_seam import _amock_only, _mock_only
+from tests.core.test_lm_integrity import CLASS_CASES, _main_clamp
+from tests.core.test_lm_integrity_roles import mock_config, reply
 from tests.core.test_lm_integrity_seam import _body
 
 
@@ -402,3 +412,152 @@ class TestLLMJudgeIntegrity:
         score = LLMJudge(_judge_config("stop")).score("t", "e", "a")
         assert score.correctness == 0.9
         assert COST_LEDGER.integrity_summary()["by_role"]["judge"]["gpt-4.1"]["responses"] == 1
+
+
+EMPTY_JUDGE_SCORES = {
+    "n_scores": 0,
+    "n_off_format": 0,
+    "by_class": dict.fromkeys(SCORE_CLASSES, 0),
+    "by_judge": {},
+}
+
+ALL_HIGH = SimpleNamespace(
+    correctness="High", procedure_following="High", conciseness="High",
+    quality="High", feedback="f",
+)
+
+
+def judge_counts(judge: str, arm: str = "search") -> dict[str, int]:
+    return COST_LEDGER.judge_score_summary()["by_judge"][judge][arm]
+
+
+def resetting_judge(**_kwargs):
+    COST_LEDGER.reset()
+    return ALL_HIGH
+
+
+def assert_reset_dropped_the_record(caplog) -> None:
+    assert COST_LEDGER.judge_score_summary() == EMPTY_JUDGE_SCORES
+    assert any(
+        r.levelno == logging.DEBUG and "earlier run" in r.getMessage() for r in caplog.records
+    )
+
+
+def _leaks(record: logging.LogRecord, needle: str) -> bool:
+    parts = (record.getMessage(), record.exc_text, record.exc_info, record.args)
+    return any(needle in str(part) for part in parts if part is not None)
+
+
+class TestJudgeScoreReader:
+    CORPUS = [raw for raw, _cls in CLASS_CASES] + ["0.7", "  0.42  ", "99", "-0.3"]
+
+    def test_scores_are_bit_identical_to_the_frozen_parser(self):
+        for raw in self.CORPUS:
+            got = JudgeScoreReader("skill_judge").read(raw)
+            assert struct.pack("<d", got) == struct.pack("<d", _main_clamp(raw)), raw
+
+    def test_reader_read_takes_only_the_raw_string(self):
+        assert list(inspect.signature(JudgeScoreReader.read).parameters)[1:] == ["raw"]
+
+    def test_one_class_per_call_under_the_search_arm(self):
+        reader = JudgeScoreReader("skill_judge")
+        reader.read("0.8")
+        reader.read("High")
+        counts = judge_counts("skill_judge")
+        assert counts["n_scores"] == 2
+        assert counts["clean"] == 1 and counts["unparseable"] == 1
+
+    def test_counts_under_the_active_holdout_arm(self):
+        reader = JudgeScoreReader("tool_judge")
+        with judge_arm("holdout/evolved"):
+            reader.read("-0.2")
+        assert COST_LEDGER.judge_score_summary()["by_judge"] == {
+            "tool_judge": {"holdout/evolved": {**dict.fromkeys(SCORE_CLASSES, 0),
+                                               "n_scores": 1, "clamped": 1}},
+        }
+
+    def test_unknown_judge_name_is_refused(self):
+        with pytest.raises(ValueError):
+            JudgeScoreReader("relevance_judge")
+
+    def test_recording_failure_keeps_the_score_and_logs_no_raw_text(self, monkeypatch, caplog):
+        def boom(**_kwargs):
+            raise RuntimeError("bad sk-SECRET-123")
+
+        monkeypatch.setattr(COST_LEDGER, "record_judge_score", boom)
+        caplog.set_level(logging.DEBUG)
+        reader = JudgeScoreReader("skill_judge")
+        assert reader.read("sk-SECRET-123") == 0.5
+        assert reader.read("0.8") == 0.8
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 2
+        for record, cls, length in zip(warnings, ("unparseable", "clean"), (13, 3)):
+            message = record.getMessage()
+            assert "RuntimeError" in message
+            assert "skill_judge" in message and cls in message and "search" in message
+            assert f"length={length}" in message
+            assert record.exc_info is None
+        for record in caplog.records:
+            assert not _leaks(record, "SECRET")
+            assert not _leaks(record, "sk-")
+
+    def test_classifier_failure_keeps_the_score_and_logs_no_raw_text(self, monkeypatch, caplog):
+        import evolution.core.fitness as fitness
+
+        def boom(_raw):
+            raise RuntimeError("bad sk-SECRET-123")
+
+        monkeypatch.setattr(fitness, "classify_score_string", boom)
+        caplog.set_level(logging.DEBUG)
+        assert JudgeScoreReader("skill_judge").read("sk-SECRET-123") == 0.5
+        assert COST_LEDGER.judge_score_summary() == EMPTY_JUDGE_SCORES
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "RuntimeError" in warnings[0].getMessage()
+        assert "length=13" in warnings[0].getMessage()
+        for record in caplog.records:
+            assert not _leaks(record, "SECRET")
+
+    def test_same_example_scored_twice_counts_twice(self):
+        reader = JudgeScoreReader("skill_judge")
+        reader.read("3")
+        reader.read("3")
+        counts = judge_counts("skill_judge")
+        assert counts["n_scores"] == 2
+        assert counts["suspected_scale"] == 2
+
+
+def _skill_judge_content(correctness: str, procedure: str, conciseness: str) -> str:
+    return (
+        f"[[ ## reasoning ## ]]\nr\n\n[[ ## correctness ## ]]\n{correctness}\n\n"
+        f"[[ ## procedure_following ## ]]\n{procedure}\n\n"
+        f"[[ ## conciseness ## ]]\n{conciseness}\n\n[[ ## feedback ## ]]\nok"
+    )
+
+
+@pytest.mark.usefixtures("lm_seam")
+class TestLLMJudgeScoreCounts:
+    def test_each_field_is_counted_by_class(self):
+        content = _skill_judge_content("0.8", "3", "High")
+        score = LLMJudge(mock_config(reply("stop", content))).score("t", "e", "a")
+        assert (score.correctness, score.procedure_following, score.conciseness) == (
+            0.8, 1.0, 0.5,
+        )
+        assert judge_counts("skill_judge") == {
+            **dict.fromkeys(SCORE_CLASSES, 0),
+            "n_scores": 3, "clean": 1, "suspected_scale": 1, "unparseable": 1,
+        }
+
+    def test_a_reset_during_the_judge_call_drops_the_record(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        judge = LLMJudge(mock_config(reply("stop", "")))
+        judge.judge = resetting_judge
+        judge.score("t", "e", "a")
+        assert_reset_dropped_the_record(caplog)
+
+    def test_without_a_reset_the_judge_call_is_counted(self):
+        judge = LLMJudge(mock_config(reply("stop", "")))
+        judge.judge = lambda **_kwargs: ALL_HIGH
+        judge.score("t", "e", "a")
+        assert judge_counts("skill_judge")["unparseable"] == 3

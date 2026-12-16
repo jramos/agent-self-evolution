@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
-from evolution.core.fitness import _clamp_to_unit
+from evolution.core.fitness import JudgeScoreReader
 from evolution.core.hermes_provider import instantiate_lm
 from evolution.core.lm_integrity import lm_role
 
@@ -71,6 +71,7 @@ class SaveCallJudge:
     def score_with_feedback(
         self, *, task: str, expected_content: str, saved_content: str
     ) -> ScoreResult:
+        reader = JudgeScoreReader("save_call_judge")
         _lm = self.config.get_lm("eval")
         lm = instantiate_lm(
             _lm, temperature=0.0, max_tokens=1000, request_timeout=60, num_retries=5
@@ -82,19 +83,8 @@ class SaveCallJudge:
                 saved_content=saved_content,
             )
         scope.raise_if_incomplete()
-        # _clamp_to_unit returns a neutral 0.5 on unparseable output. A 0.5 is
-        # below the default 0.7 threshold, so a garbled judge response silently
-        # fails an otherwise-good save — log the raw value so that's debuggable
-        # rather than indistinguishable from a real mediocre score.
-        try:
-            float(str(result.quality).strip())
-        except (ValueError, TypeError):
-            logger.warning(
-                "SaveCallJudge: unparseable quality %r from judge LM; "
-                "falling back to neutral 0.5", result.quality,
-            )
         return ScoreResult(
-            score=_clamp_to_unit(result.quality),
+            score=reader.read(result.quality),
             feedback=str(result.feedback) if result.feedback else "",
         )
 

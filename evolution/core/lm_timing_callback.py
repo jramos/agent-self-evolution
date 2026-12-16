@@ -47,8 +47,11 @@ import litellm
 from dspy.utils.callback import BaseCallback
 
 from evolution.core.lm_integrity import (
+    ARMS,
     COST_STATUSES,
+    JUDGE_NAMES,
     ROLE_CONSEQUENCES,
+    SCORE_CLASSES,
     UNREPORTED,
     UNSCOPED,
     CostStatus,
@@ -355,6 +358,17 @@ class _IntegrityRow:
         }
 
 
+JUDGE_SCORE_WARN_CAP = 3
+
+
+@dataclass
+class _JudgeScoreRow:
+    counts: dict[str, int] = field(default_factory=lambda: dict.fromkeys(SCORE_CLASSES, 0))
+
+    def to_dict(self) -> dict[str, int]:
+        return {"n_scores": sum(self.counts.values()), **self.counts}
+
+
 class CostLedger:
     """Per-model token + cost aggregator, fed by the ``BaseLM`` guard (dspy LM
     calls) and the litellm success callback (direct litellm calls).
@@ -394,6 +408,8 @@ class CostLedger:
         self._integrity: dict[str, dict[str, _IntegrityRow]] = {}
         self._warned_incomplete: set[tuple[str, str, str]] = set()
         self._warned_mismatch: set[tuple[str, str]] = set()
+        self._judge_scores: dict[str, dict[str, _JudgeScoreRow]] = {}
+        self._warned_judge_scores: dict[tuple[str, str], int] = {}
 
     @property
     def generation(self) -> int:
@@ -435,6 +451,8 @@ class CostLedger:
             self._integrity.clear()
             self._warned_incomplete.clear()
             self._warned_mismatch.clear()
+            self._judge_scores.clear()
+            self._warned_judge_scores.clear()
             self._generation += 1
             inflight = self._inflight
         if inflight > 0:
@@ -719,6 +737,77 @@ class CostLedger:
             "n_unknown_completion": sum(row["unknown_completion"] for row in rows),
             "n_served_model_mismatch": sum(row["served_model_mismatch"] for row in rows),
             "by_role": by_role,
+        }
+
+    def record_judge_score(
+        self,
+        *,
+        judge: str,
+        arm: str,
+        cls: str,
+        length: int,
+        generation: int | None,
+    ) -> None:
+        """Count one judge score string of class ``cls`` under ``judge`` and
+        ``arm``. Only the string's ``length`` is passed, so the string itself
+        can reach neither the summary nor a log line.
+
+        The first ``JUDGE_SCORE_WARN_CAP`` off-format strings per judge and
+        class log a warning. A record from an earlier ``generation`` is
+        dropped. An unknown judge, arm or class, or a ``length`` that is not a
+        non-negative int, raises ``ValueError``.
+        """
+        if judge not in JUDGE_NAMES:
+            raise ValueError(f"unknown judge; expected one of {JUDGE_NAMES}")
+        if arm not in ARMS:
+            raise ValueError(f"unknown judge arm; expected one of {ARMS}")
+        if cls not in SCORE_CLASSES:
+            raise ValueError(f"unknown score class; expected one of {SCORE_CLASSES}")
+        if type(length) is not int or length < 0:
+            raise ValueError("judge score length must be a non-negative int")
+        with self._lock:
+            stale = generation is not None and generation != self._generation
+            warn = False
+            if not stale:
+                row = self._judge_scores.setdefault(judge, {}).setdefault(
+                    arm, _JudgeScoreRow()
+                )
+                self._bump_judge_score(row, cls)
+                if cls != "clean":
+                    warned = self._warned_judge_scores.get((judge, cls), 0)
+                    warn = warned < JUDGE_SCORE_WARN_CAP
+                    if warn:
+                        self._warned_judge_scores[(judge, cls)] = warned + 1
+        if stale:
+            logger.debug("dropped a judge score record from an earlier run (judge=%s)", judge)
+            return
+        if warn:
+            logger.warning(
+                "judge score off-format: judge=%s class=%s arm=%s length=%d; "
+                "counted in judge_scores",
+                judge, cls, arm, length,
+            )
+
+    def _bump_judge_score(self, row: _JudgeScoreRow, cls: str) -> None:
+        """Add one to ``row``'s ``cls`` count. The caller holds ``_lock``."""
+        row.counts[cls] += 1
+
+    def judge_score_summary(self) -> dict[str, Any]:
+        """Judge score string counts per judge, arm and class, judges and
+        arms sorted, with their totals."""
+        with self._lock:
+            by_judge = {
+                judge: {arm: arms[arm].to_dict() for arm in sorted(arms)}
+                for judge, arms in sorted(self._judge_scores.items())
+            }
+        rows = [row for arms in by_judge.values() for row in arms.values()]
+        by_class = {cls: sum(row[cls] for row in rows) for cls in SCORE_CLASSES}
+        n_scores = sum(row["n_scores"] for row in rows)
+        return {
+            "n_scores": n_scores,
+            "n_off_format": n_scores - by_class["clean"],
+            "by_class": by_class,
+            "by_judge": by_judge,
         }
 
     def record_agent_cost(self, usd: Optional[float], *, partial: bool = False) -> None:

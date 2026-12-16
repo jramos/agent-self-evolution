@@ -23,7 +23,7 @@ from rich.console import Console
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutArm, HoldoutIncomplete
-from evolution.core.lm_integrity import validate_integrity_block
+from evolution.core.lm_integrity import validate_integrity_block, validate_judge_scores_block
 from evolution.core.lm_timing_callback import (
     COST_LEDGER,
     CostCeilingExceeded,
@@ -408,14 +408,26 @@ def write_gate_decision(output_dir: Path, decision: dict[str, Any]) -> Path:
     Each run writes one of these regardless of outcome (deploy or reject).
     Recalibrating the curve is then `jq -s '...' output/*/*/gate_decision.json`
     rather than parsing free-form failure notes.
+
+    A supplied ``judge_scores`` or ``lm_integrity`` block is validated, else
+    built from the cost ledger; either way the two blocks are written last,
+    ``judge_scores`` then ``lm_integrity``. ``decision`` is not modified.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "gate_decision.json"
     payload = dict(decision)
-    if "lm_integrity" in payload:
-        validate_integrity_block(payload["lm_integrity"])
+    if "judge_scores" in payload:
+        judge_scores = payload.pop("judge_scores")
+        validate_judge_scores_block(judge_scores)
     else:
-        payload["lm_integrity"] = COST_LEDGER.integrity_summary()
+        judge_scores = COST_LEDGER.judge_score_summary()
+    if "lm_integrity" in payload:
+        integrity = payload.pop("lm_integrity")
+        validate_integrity_block(integrity)
+    else:
+        integrity = COST_LEDGER.integrity_summary()
+    payload["judge_scores"] = judge_scores
+    payload["lm_integrity"] = integrity
     path.write_text(json.dumps(payload, indent=2))
     return path
 

@@ -1079,9 +1079,17 @@ class TestGuardedRunBlock:
         )
 
     def test_provider_setup_is_inside_the_guarded_try_and_callbacks_outside(self):
+        import ast
+
         fn = self._fn()
         run_try = self._run_try(fn)
-        outside = [n for n in fn.body if n is not run_try]
+        # The dry-run branch returns before any provider setup; its ledger
+        # reset only clears an earlier run's counts.
+        dry_run = next(
+            n for n in fn.body
+            if isinstance(n, ast.If) and isinstance(n.test, ast.Name) and n.test.id == "dry_run"
+        )
+        outside = [n for n in fn.body if n is not run_try and n is not dry_run]
         assert {
             "reset", "resolve_default_lm", "enforce_unpriced_model_policy", "instantiate_lm",
         } <= self._calls(run_try.body)
@@ -1089,6 +1097,7 @@ class TestGuardedRunBlock:
             "register_litellm_failure_callback", "register_litellm_cost_callback",
         } <= self._calls(outside)
         assert not ({"reset", "resolve_default_lm", "instantiate_lm"} & self._calls(outside))
+        assert not ({"resolve_default_lm", "instantiate_lm"} & self._calls(dry_run.body))
 
     def test_state_read_by_the_handlers_is_initialised_before_the_try(self):
         import ast

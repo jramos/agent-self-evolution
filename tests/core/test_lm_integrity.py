@@ -18,16 +18,23 @@ from litellm.types.utils import Choices, ModelResponse
 
 import evolution.core.lm_integrity as lm_integrity
 from evolution.core.lm_integrity import (
+    ARMS,
     UNREPORTED,
     LMOutputIncomplete,
     LMOutputTruncated,
     LMOutputUnverified,
+    SCORE_CLASSES,
     ResponseFacts,
     active_scope,
+    arm_for_label,
+    classify_score_string,
+    current_judge_arm,
+    judge_arm,
     lm_role,
     normalize_model_id,
     response_facts,
     same_model,
+    validate_judge_scores_block,
 )
 from evolution.core.lm_timing_callback import CostLedger
 
@@ -509,3 +516,253 @@ class TestLedgerIntegrity:
     def test_response_facts_unreported_served_model(self, served):
         response = SimpleNamespace(model=served, choices=[_choice("stop")])
         assert response_facts(response).served_model is None
+
+
+_REFERENCE_FALLBACK = 0.5
+
+
+def _main_clamp(value):  # frozen copy of the shipped parser, for parity checks
+    try:
+        return min(1.0, max(0.0, float(str(value).strip())))
+    except (ValueError, TypeError):
+        return _REFERENCE_FALLBACK
+
+
+CLASS_CASES = [
+    ("0.8", "clean"), (" 0.8\n", "clean"), ("1e-1", "clean"), ("0", "clean"), ("1", "clean"),
+    ("1.0", "clean"), ("0.5 ", "clean"),
+    ("-1", "clamped"), ("-0.2", "clamped"), ("150", "clamped"), ("100.0001", "clamped"),
+    ("1.0000001", "suspected_scale"), ("1.5", "suspected_scale"), ("3", "suspected_scale"),
+    ("8", "suspected_scale"), ("80", "suspected_scale"), ("100", "suspected_scale"),
+    ("0_8", "suspected_scale"),
+    ("8/10", "suspected_scale"), ("80%", "suspected_scale"), ("8 out of 10", "suspected_scale"),
+    ("nan", "non_finite"), ("inf", "non_finite"), ("-inf", "non_finite"),
+    ("Infinity", "non_finite"), ("1e400", "non_finite"),
+    ("", "unparseable"), ("High", "unparseable"), ("0.8 (good)", "unparseable"),
+    ("None", "unparseable"), (None, "unparseable"), (True, "unparseable"),
+    ([0.8], "unparseable"),
+]
+
+
+class TestClassifyScoreString:
+    @pytest.mark.parametrize(("raw", "expected"), CLASS_CASES)
+    def test_class_of_each_string(self, raw, expected):
+        assert classify_score_string(raw) == expected
+
+    def test_class_names_are_the_closed_set(self):
+        assert SCORE_CLASSES == ("clean", "clamped", "suspected_scale", "non_finite", "unparseable")
+
+    def test_unparseable_strings_are_exactly_those_the_parser_makes_neutral(self):
+        for raw, expected in CLASS_CASES:
+            if expected == "unparseable":
+                assert _main_clamp(raw) == _REFERENCE_FALLBACK
+
+    def test_non_string_inputs_follow_clamp_semantics(self):
+        assert classify_score_string(0.8) == "clean"
+        assert classify_score_string(8) == "suspected_scale"
+        assert classify_score_string(float("nan")) == "non_finite"
+
+
+class TestArms:
+    @pytest.mark.parametrize(("label", "arm"), [
+        (None, "holdout/unlabelled"), ("baseline", "holdout/baseline"),
+        ("evolved", "holdout/evolved"), ("preflight baseline", "holdout/preflight baseline"),
+        ("band[0]", "holdout/band"), ("band[12]", "holdout/band"),
+        ("sk-SECRET", "holdout/other"), ("", "holdout/other"),
+    ])
+    def test_arm_for_label(self, label, arm):
+        assert arm_for_label(label) == arm
+        assert arm in ARMS
+
+    def test_arm_is_search_outside_a_pass(self):
+        assert current_judge_arm() == "search"
+
+    def test_arm_is_set_inside_the_block_and_restored_after(self):
+        with judge_arm("holdout/evolved"):
+            assert current_judge_arm() == "holdout/evolved"
+        assert current_judge_arm() == "search"
+
+    def test_arm_is_restored_after_an_exception(self):
+        with pytest.raises(RuntimeError):
+            with judge_arm("holdout/baseline"):
+                raise RuntimeError("boom")
+        assert current_judge_arm() == "search"
+
+    def test_unknown_arm_is_refused(self):
+        with pytest.raises(ValueError):
+            with judge_arm("evolved"):
+                pass
+        assert current_judge_arm() == "search"
+
+
+def _good_judge_scores() -> dict:
+    return {
+        "n_scores": 3,
+        "n_off_format": 1,
+        "by_class": {
+            "clean": 2, "clamped": 0, "suspected_scale": 1, "non_finite": 0, "unparseable": 0,
+        },
+        "by_judge": {
+            "skill_judge": {
+                "search": {
+                    "n_scores": 3, "clean": 2, "clamped": 0, "suspected_scale": 1,
+                    "non_finite": 0, "unparseable": 0,
+                },
+            },
+        },
+    }
+
+
+_TOP_MSG = (
+    "judge_scores must be a mapping with exactly n_scores, n_off_format, by_class and by_judge"
+)
+_CLASS_MSG = (
+    r"judge_scores\.by_class must have exactly the classes clean, clamped, "
+    r"suspected_scale, non_finite, unparseable"
+)
+_BY_JUDGE_MSG = r"judge_scores\.by_judge must be a mapping of judge to arm to row"
+_ROW_MSG = (
+    r"judge_scores row skill_judge/search must be a mapping with exactly n_scores "
+    r"and the five classes"
+)
+
+
+class TestValidateJudgeScoresBlock:
+    def test_good_block_passes(self):
+        validate_judge_scores_block(_good_judge_scores())
+
+    def test_all_zero_block_passes(self):
+        validate_judge_scores_block({
+            "n_scores": 0,
+            "n_off_format": 0,
+            "by_class": dict.fromkeys(SCORE_CLASSES, 0),
+            "by_judge": {},
+        })
+
+    def test_not_a_mapping(self):
+        with pytest.raises(ValueError, match=_TOP_MSG):
+            validate_judge_scores_block([("n_scores", 0)])
+
+    def test_extra_top_level_key(self):
+        block = _good_judge_scores()
+        block["samples"] = {}
+        with pytest.raises(ValueError, match=_TOP_MSG):
+            validate_judge_scores_block(block)
+
+    def test_missing_top_level_key(self):
+        block = _good_judge_scores()
+        del block["n_off_format"]
+        with pytest.raises(ValueError, match=_TOP_MSG):
+            validate_judge_scores_block(block)
+
+    def test_extra_row_key(self):
+        block = _good_judge_scores()
+        block["by_judge"]["skill_judge"]["search"]["samples"] = {}
+        with pytest.raises(ValueError, match=_ROW_MSG):
+            validate_judge_scores_block(block)
+
+    def test_extra_by_class_key(self):
+        block = _good_judge_scores()
+        block["by_class"]["weird"] = 0
+        with pytest.raises(ValueError, match=_CLASS_MSG):
+            validate_judge_scores_block(block)
+
+    def test_missing_class_in_a_row(self):
+        block = _good_judge_scores()
+        del block["by_judge"]["skill_judge"]["search"]["clamped"]
+        with pytest.raises(ValueError, match=_ROW_MSG):
+            validate_judge_scores_block(block)
+
+    def test_unknown_arm(self):
+        block = _good_judge_scores()
+        rows = block["by_judge"]["skill_judge"]
+        rows["holdout"] = rows.pop("search")
+        with pytest.raises(
+            ValueError, match=r"judge_scores\.by_judge\.skill_judge has unknown arm 'holdout'"
+        ):
+            validate_judge_scores_block(block)
+
+    def test_unknown_judge(self):
+        block = _good_judge_scores()
+        block["by_judge"]["relevance_judge"] = block["by_judge"].pop("skill_judge")
+        with pytest.raises(
+            ValueError, match=r"judge_scores\.by_judge has unknown judge 'relevance_judge'"
+        ):
+            validate_judge_scores_block(block)
+
+    def test_unknown_judge_name_is_cut_to_forty_characters(self):
+        name = "j" * 100
+        block = _good_judge_scores()
+        block["by_judge"][name] = block["by_judge"].pop("skill_judge")
+        with pytest.raises(ValueError) as info:
+            validate_judge_scores_block(block)
+        message = str(info.value)
+        assert message.startswith("judge_scores.by_judge has unknown judge ")
+        shown = message.removeprefix("judge_scores.by_judge has unknown judge ")
+        assert len(shown) == 40
+        assert shown == repr(name)[:40]
+
+    def test_by_judge_a_list(self):
+        block = _good_judge_scores()
+        block["by_judge"] = [block["by_judge"]]
+        with pytest.raises(ValueError, match=_BY_JUDGE_MSG):
+            validate_judge_scores_block(block)
+
+    def test_row_a_string(self):
+        block = _good_judge_scores()
+        block["by_judge"]["skill_judge"]["search"] = "n_scores=3"
+        with pytest.raises(ValueError, match=_ROW_MSG):
+            validate_judge_scores_block(block)
+
+    @pytest.mark.parametrize("bad", [2.0, True, -1])
+    def test_bad_row_count(self, bad):
+        block = _good_judge_scores()
+        block["by_judge"]["skill_judge"]["search"]["clean"] = bad
+        with pytest.raises(
+            ValueError,
+            match=r"judge_scores count by_judge\.skill_judge\.search\.clean "
+            r"must be a non-negative int",
+        ):
+            validate_judge_scores_block(block)
+
+    @pytest.mark.parametrize("bad", [2.0, True, -1])
+    def test_bad_top_level_count(self, bad):
+        block = _good_judge_scores()
+        block["n_off_format"] = bad
+        with pytest.raises(
+            ValueError, match=r"judge_scores count n_off_format must be a non-negative int"
+        ):
+            validate_judge_scores_block(block)
+
+    def test_bad_count_is_not_echoed(self):
+        block = _good_judge_scores()
+        block["by_class"]["clean"] = "sk-SECRET"
+        with pytest.raises(ValueError) as info:
+            validate_judge_scores_block(block)
+        assert "SECRET" not in str(info.value)
+
+    def test_row_n_scores_not_the_sum_of_its_classes(self):
+        block = _good_judge_scores()
+        block["by_judge"]["skill_judge"]["search"]["n_scores"] = 4
+        with pytest.raises(ValueError, match=r"judge_scores invariant failed: row_n_scores"):
+            validate_judge_scores_block(block)
+
+    def test_top_level_n_scores_not_the_sum_of_rows(self):
+        block = _good_judge_scores()
+        block["n_scores"] = 4
+        block["n_off_format"] = 2
+        with pytest.raises(ValueError, match=r"judge_scores invariant failed: n_scores"):
+            validate_judge_scores_block(block)
+
+    def test_by_class_not_the_sum_over_rows(self):
+        block = _good_judge_scores()
+        block["by_class"]["clean"] = 1
+        block["by_class"]["clamped"] = 1
+        with pytest.raises(ValueError, match=r"judge_scores invariant failed: by_class"):
+            validate_judge_scores_block(block)
+
+    def test_n_off_format_not_n_scores_minus_clean(self):
+        block = _good_judge_scores()
+        block["n_off_format"] = 0
+        with pytest.raises(ValueError, match=r"judge_scores invariant failed: n_off_format"):
+            validate_judge_scores_block(block)

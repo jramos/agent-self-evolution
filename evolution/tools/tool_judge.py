@@ -17,10 +17,10 @@ import dspy
 from evolution.core.config import EvolutionConfig
 from evolution.core.fitness import (
     FitnessScore,
+    JudgeScoreReader,
     _PROFILE_WEIGHTS,
     _augment_feedback_with_closed_loop,
     _augment_feedback_with_pred_trace,
-    _clamp_to_unit,
     _score_behavioral_example,
 )
 from evolution.core.hermes_provider import instantiate_lm
@@ -86,7 +86,7 @@ class ToolJudge:
         agent_reasoning: str,
     ) -> FitnessScore:
         """Score a tool-selection decision using LLM-as-judge."""
-
+        reader = JudgeScoreReader("tool_judge")
         _lm = self.config.get_lm("eval")
         lm = instantiate_lm(
             _lm, temperature=0.0, max_tokens=4000, request_timeout=60, num_retries=5
@@ -102,9 +102,9 @@ class ToolJudge:
         scope.raise_if_incomplete()
 
         return FitnessScore(
-            correctness=_clamp_to_unit(result.correctness),
-            procedure_following=_clamp_to_unit(result.procedure_following),
-            conciseness=_clamp_to_unit(result.conciseness),
+            correctness=reader.read(result.correctness),
+            procedure_following=reader.read(result.procedure_following),
+            conciseness=reader.read(result.conciseness),
             feedback=str(result.feedback),
             profile=self.profile,
         )

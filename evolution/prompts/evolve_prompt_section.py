@@ -657,6 +657,7 @@ def evolve_prompt_section(
     }
 
     if dry_run:
+        COST_LEDGER.reset()
         console.print("[yellow]Dry run — skipping all LM/agent work.[/yellow]")
         # Exercise the module + proposer wiring without spending money.
         _ = PromptModule(section_name, baseline_text)

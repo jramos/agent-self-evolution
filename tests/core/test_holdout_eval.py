@@ -4,6 +4,7 @@ import math
 import random
 import threading
 import time
+import typing
 from types import SimpleNamespace
 from typing import Callable
 
@@ -16,6 +17,7 @@ from dspy.utils.parallelizer import ParallelExecutor
 import evolution.core.lm_timing_callback as ltc
 from evolution.core import holdout_eval
 from evolution.core.holdout_eval import HoldoutIncomplete, score_holdout, score_holdout_rows
+from evolution.core.lm_integrity import arm_for_label, current_judge_arm
 from evolution.skills.skill_module import SkillModule
 from tests.core.test_lm_cost_seam import _mock_only
 from tests.core.test_lm_integrity_seam import _body
@@ -655,3 +657,67 @@ class TestTruncationIsUnscored:
     def test_complete_rows_score(self, monkeypatch):
         mean, per_example = self._run(monkeypatch, 4, set())
         assert per_example == [1.0] * 4
+
+
+class TestJudgeArmTagging:
+    @pytest.mark.parametrize(("label", "arm"), [
+        (None, "holdout/unlabelled"), ("baseline", "holdout/baseline"),
+        ("band[3]", "holdout/band"),
+    ])
+    def test_every_row_of_a_pass_sees_the_pass_arm(self, label, arm):
+        seen = []
+
+        def metric(example, prediction):
+            seen.append(current_judge_arm())
+            return 1.0
+
+        score_holdout_rows(Echo(), examples(40), metric, lm=None,
+                           on_unscored="raise", num_threads=4, label=label)
+        assert seen == [arm] * 40
+        assert current_judge_arm() == "search"
+
+    def test_every_pass_label_maps_to_a_named_arm(self):
+        for member in typing.get_args(holdout_eval.HoldoutArm):
+            assert arm_for_label(member) == f"holdout/{member}"
+        assert arm_for_label("preflight baseline") == "holdout/preflight baseline"
+        assert arm_for_label("band[0]") == "holdout/band"
+
+    def test_arm_resets_in_the_worker_after_a_row_raised(self):
+        arms = []
+
+        class Module:
+            def __call__(self, **kw):
+                arms.append((kw["q"], current_judge_arm()))
+                return dspy.Prediction(a=kw["q"])
+
+        def metric(example, prediction):
+            if example.q == "0":
+                raise RuntimeError("judge down")
+            return 1.0
+
+        score_holdout_rows(Module(), examples(3), metric, lm=None,
+                           on_unscored="score_zero", num_threads=1, label="evolved")
+        assert arms == [("0", "holdout/evolved"), ("1", "holdout/evolved"), ("2", "holdout/evolved")]
+        assert current_judge_arm() == "search"
+
+    def test_score_row_callable_resets_its_context_directly(self):
+        row = holdout_eval._score_row(Echo(), lambda e, p: 1 / 0, "evolved")
+        row((0, examples(1)[0]))
+        assert current_judge_arm() == "search"
+
+    def test_parse_before_a_raise_keeps_its_arm(self):
+        ltc.COST_LEDGER.reset()
+
+        def metric(example, prediction):
+            ltc.COST_LEDGER.record_judge_score(
+                judge="skill_judge", arm=current_judge_arm(), cls="clean",
+                length=3, generation=None,
+            )
+            raise RuntimeError("after parse")
+
+        score_holdout_rows(Echo(), examples(1), metric, lm=None,
+                           on_unscored="score_zero", num_threads=1, label="evolved")
+        arms = ltc.COST_LEDGER.judge_score_summary()["by_judge"]["skill_judge"]
+        assert arms["holdout/evolved"]["n_scores"] == 1
+        assert "search" not in arms
+        ltc.COST_LEDGER.reset()

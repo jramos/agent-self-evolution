@@ -12,7 +12,13 @@ import dspy
 
 from evolution.core.config import EvolutionConfig
 from evolution.core.hermes_provider import instantiate_lm
-from evolution.core.lm_integrity import lm_role
+from evolution.core.lm_integrity import (
+    JUDGE_NAMES,
+    classify_score_string,
+    current_judge_arm,
+    lm_role,
+)
+from evolution.core.lm_timing_callback import COST_LEDGER
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +51,47 @@ class FitnessScore:
         return max(0.0, raw)
 
 
+class JudgeScoreReader:
+    """Parses one judge's score strings and counts each string's class.
+
+    Built before the judge call so that a ledger reset during the call (a new
+    run) drops the record instead of counting it into the new run.
+    """
+
+    def __init__(self, judge: str):
+        if judge not in JUDGE_NAMES:
+            raise ValueError(f"unknown judge; expected one of {JUDGE_NAMES}")
+        self._judge = judge
+        self._generation = COST_LEDGER.generation
+
+    def read(self, raw: object) -> float:
+        """Return ``_clamp_to_unit(raw)`` and count ``raw``'s class under the
+        current judge arm. A telemetry failure is logged, never raised."""
+        value = _clamp_to_unit(raw)
+        cls = "<unclassified>"
+        arm = "<unknown>"
+        length = 0
+        try:
+            try:
+                length = len(str(raw))
+            except Exception:
+                length = 0
+            arm = current_judge_arm()
+            cls = classify_score_string(raw)
+            COST_LEDGER.record_judge_score(
+                judge=self._judge, arm=arm, cls=cls, length=length,
+                generation=self._generation,
+            )
+        except Exception as exc:
+            # The exception and its message may carry the raw judge text.
+            logger.warning(
+                "judge score telemetry failed: judge=%s class=%s arm=%s length=%d "
+                "error_type=%s",
+                self._judge, cls, arm, length, type(exc).__name__,
+            )
+        return value
+
+
 class LLMJudge:
     """LLM-as-judge scorer with rubric-based evaluation.
 
@@ -66,7 +113,7 @@ class LLMJudge:
         expected_behavior: str = dspy.InputField(desc="Rubric describing what a good response looks like")
         agent_output: str = dspy.InputField(desc="The agent's actual response")
         # Typed `str` (not `float`) because LLMs sometimes emit explanatory
-        # text or confidence ranges; _clamp_to_unit parses + clamps in score().
+        # text or confidence ranges; JudgeScoreReader parses and clamps them in score().
         correctness: str = dspy.OutputField(desc="Score 0.0-1.0: Did the response correctly address the task?")
         procedure_following: str = dspy.OutputField(desc="Score 0.0-1.0: Did it follow the expected procedure?")
         conciseness: str = dspy.OutputField(desc="Score 0.0-1.0: Appropriately concise?")
@@ -89,6 +136,7 @@ class LLMJudge:
         agent_output: str,
     ) -> FitnessScore:
         """Score an agent output using LLM-as-judge."""
+        reader = JudgeScoreReader("skill_judge")
 
         # request_timeout=60 ≈ 6x P99 of the slowest observed gpt-4.1-mini
         # call. TimeoutError after retries propagates to GEPA's fallback path.
@@ -104,9 +152,9 @@ class LLMJudge:
             )
         scope.raise_if_incomplete()
 
-        correctness = _clamp_to_unit(result.correctness)
-        procedure_following = _clamp_to_unit(result.procedure_following)
-        conciseness = _clamp_to_unit(result.conciseness)
+        correctness = reader.read(result.correctness)
+        procedure_following = reader.read(result.procedure_following)
+        conciseness = reader.read(result.conciseness)
 
         return FitnessScore(
             correctness=correctness,
@@ -363,7 +411,8 @@ def _augment_feedback_with_closed_loop(
 def _clamp_to_unit(value: str) -> float:
     """Parse an LLM-emitted score string and clamp it to [0, 1].
 
-    Returns the neutral 0.5 on malformed input rather than raising — a single
+    A string ``float()`` cannot parse (including ``8/10`` and ``80%``) gives
+    the neutral 0.5; NaN gives 0.0 and +inf gives 1.0. Never raises — a single
     noisy judge call shouldn't crash a whole optimization run.
     """
     try:

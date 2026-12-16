@@ -14,6 +14,8 @@ import fcntl
 
 import pytest
 
+from evolution.core.lm_integrity import ResponseFacts
+from evolution.core.lm_timing_callback import COST_LEDGER
 from evolution.prompts.evolve_prompt_section import (
     _BACKUP_SUFFIX,
     _LOCK_FILENAME,
@@ -29,6 +31,7 @@ from evolution.prompts.prompt_judge import ScoreResult
 from evolution.prompts.prompt_module import PromptModule
 from evolution.validation.agent_runner import AgentRunResult, TaskRunContext
 from evolution.validation.task import Task
+from tests.core.test_quality_gate import _EMPTY_JUDGE_SCORES
 
 
 def _task(task_id: str, rubric: str | None = None) -> Task:
@@ -295,6 +298,28 @@ def test_dry_run_writes_gate_decision(tmp_path):
     assert "Save durable facts about the user." in (
         repo / "agent" / "prompt_builder.py"
     ).read_text()
+
+
+def test_dry_run_gate_decision_has_no_stale_counts(tmp_path):
+    COST_LEDGER.record_judge_score(
+        judge="save_call_judge", arm="search", cls="unparseable", length=4, generation=None,
+    )
+    COST_LEDGER.record_response_facts(
+        role="judge", model="gpt-4.1",
+        facts=ResponseFacts(state="complete", reason="stop", served_model="gpt-4.1"),
+        max_output_tokens=4000, cache_hit=False, local_endpoint=False,
+        generation=None, cost_status="priced",
+    )
+    out = tmp_path / "out"
+    evolve_prompt_section(
+        section_name="MEMORY_GUIDANCE", hermes_repo=_fake_repo(tmp_path),
+        tasks_path=_suite(tmp_path), dry_run=True, output_dir=out,
+    )
+    gate = json.loads((out / "gate_decision.json").read_text())
+    assert gate["schema_version"] == "5"
+    assert gate["judge_scores"] == _EMPTY_JUDGE_SCORES
+    assert gate["lm_integrity"]["by_role"] == {}
+    assert list(gate)[-2:] == ["judge_scores", "lm_integrity"]
 
 
 def test_baseline_override_file_replaces_live_section(tmp_path):
