@@ -411,7 +411,8 @@ def _augment_feedback_with_closed_loop(
 def _clamp_to_unit(value: str) -> float:
     """Parse an LLM-emitted score string and clamp it to [0, 1].
 
-    Returns the neutral 0.5 on malformed input rather than raising — a single
+    A string ``float()`` cannot parse (including ``8/10`` and ``80%``) gives
+    the neutral 0.5; NaN gives 0.0 and +inf gives 1.0. Never raises — a single
     noisy judge call shouldn't crash a whole optimization run.
     """
     try:
