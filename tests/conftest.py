@@ -18,6 +18,8 @@ These autouse fixtures:
 3. Blocks live LM calls (see ``_block_live_lm_calls``).
 4. Isolates the Hermes home (see ``_isolate_hermes_env``).
 5. Isolates the process-wide cost ledger (see ``_isolate_cost_ledger``).
+6. Gives every rich console a fixed, colourless, non-terminal view (see
+   ``_console_without_terminal``).
 
 Tests that explicitly need the no-credentials path or want to exercise
 preflight clear env vars / patch preflight in their own fixtures.
@@ -29,11 +31,20 @@ out below.
 
 from __future__ import annotations
 
+import errno
 import os
 import threading
 import traceback
 from collections.abc import Iterator
 from pathlib import Path
+
+# Rich fixes a console's width, height and colour when the Console is built, and
+# the CLI modules build theirs at import, so the developer's terminal settings
+# must go before any test module imports them. TTY_COMPATIBLE needs rich >= 14;
+# on 13 a `pytest -s` run in a real terminal can still colour.
+for _var in ("COLUMNS", "LINES", "FORCE_COLOR"):
+    os.environ.pop(_var, None)
+os.environ["TTY_COMPATIBLE"] = "0"
 
 import litellm
 import pytest
@@ -180,6 +191,23 @@ def _isolate_hermes_env(
     monkeypatch.setattr(_hermes_home_mod, "_blank_env_warned", False)
     monkeypatch.setattr(_hermes_home_mod, "_unreadable_warned", False)
     return decoy
+
+
+def _no_terminal(fd: int = 1) -> os.terminal_size:
+    raise OSError(errno.ENOTTY, "tests run without a terminal")
+
+
+@pytest.fixture(autouse=True)
+def _console_without_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Size every rich console at 80 columns unless the test sets ``COLUMNS``,
+    including under ``pytest -s`` in a real terminal. Pinning ``COLUMNS=80``
+    instead would freeze any console first built inside a test at 80.
+    """
+    monkeypatch.delenv("COLUMNS", raising=False)
+    monkeypatch.delenv("LINES", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("TTY_COMPATIBLE", "0")
+    monkeypatch.setattr(os, "get_terminal_size", _no_terminal)
 
 
 @pytest.fixture(autouse=True)

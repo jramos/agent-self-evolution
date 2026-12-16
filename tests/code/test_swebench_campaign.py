@@ -96,6 +96,6 @@ def test_cli_legacy_ledger_exits_two_before_any_runner(tmp_path):
         res = CliRunner().invoke(main, ["--max-cost-usd", "5", "--output-dir", str(out)],
                                  env={"COLUMNS": "200"})
     assert res.exit_code == 2, res.output
-    assert "gate schema 1" in res.output
+    assert "gate schema 1" in " ".join(res.output.split())
     for m in mocks.values():
         m.assert_not_called()

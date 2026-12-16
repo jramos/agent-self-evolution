@@ -63,6 +63,13 @@ class TestCiIsolatesHome:
         assert 'env HOME="$RUNNER_TEMP/home" pytest tests/ -q' in step["run"]
 
 
+class TestCiRunsUnderAHostileConsole:
+    def test_pytest_step_exports_a_narrow_coloured_terminal(self):
+        wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text())
+        (step,) = [s for s in wf["jobs"]["test"]["steps"] if s.get("name") == "Run pytest"]
+        assert step["env"] == {"COLUMNS": "40", "LINES": "10", "FORCE_COLOR": "1"}
+
+
 class TestCiCheckout:
     def _steps(self, action):
         wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text())
