@@ -673,97 +673,6 @@ def evolve_prompt_section(
 
     register_litellm_failure_callback()
     register_litellm_cost_callback()
-    COST_LEDGER.reset()
-    COST_LEDGER.set_ceiling(max_total_cost_usd)
-    _eval_rlm = resolve_default_lm(role="eval", explicit_model=eval_model)
-    _reflection_rlm = resolve_default_lm(
-        role="reflection", explicit_model=reflection_model or optimizer_model
-    )
-    enforce_unpriced_model_policy(
-        [(r.model, r.effective_api_base) for r in (_eval_rlm, _reflection_rlm)],
-        ceiling_usd=max_total_cost_usd,
-        allow_unpriced=allow_unpriced_models,
-    )
-    if max_total_cost_usd is not None:
-        console.print(f"  Cost ceiling: ${max_total_cost_usd:.2f}")
-    rep_multiplier = max(fitness_reps, gate_reps)
-    if rep_multiplier > 1:
-        console.print(
-            f"  [dim]Each task runs up to {rep_multiplier}× "
-            f"(fitness_reps={fitness_reps}, gate_reps={gate_reps}); "
-            f"scale per-task agent-run cost estimates accordingly.[/dim]"
-        )
-
-    installer = backend.installer
-    runner = backend.runner
-    judge = SaveCallJudge(config)
-    layer2_factory = _make_layer2_factory(judge)
-
-    tasks_by_id = {t.task_id: t for t in suite.tasks}
-    suite_dir = suite.path.parent if suite.path is not None else None
-
-    def install_candidate(candidate_text: str) -> None:
-        # Uniform across backends: install through the installer (whose target_path
-        # the runner reads). For claude this is a throwaway append-prompt file — never
-        # the user's CLAUDE.md, which only --apply writes (backend.deploy).
-        backend.install_candidate(candidate_text)
-
-    score_task_id = _make_score_task_id(
-        backend,
-        tasks_by_id=tasks_by_id,
-        layer2_factory=layer2_factory,
-        layer2_threshold=layer2_threshold,
-        reps=fitness_reps,
-        suite_dir=suite_dir,
-    )
-
-    # One lock serializes splice+run across GEPA's and the holdout scorer's
-    # thread pools — the spliced prompt_builder.py is a single shared mutable file.
-    scorer = make_memoizing_splice_scorer(
-        install_fn=install_candidate,
-        score_fn=score_task_id,
-        lock=threading.Lock(),
-    )
-
-    metric = make_prompt_fitness_metric(
-        baseline_text=baseline_text,
-        max_growth=max_growth,
-        closed_loop_scorer=scorer,
-    )
-
-    eval_lm = instantiate_lm(
-        _eval_rlm,
-        temperature=0.0, request_timeout=120, num_retries=3,
-    )
-    # Set the global default LM so the passthrough predictor resolves an LM
-    # inside GEPA's worker threads (dspy.context only covers the saturation
-    # pre-flight's own eval). Without this, forward()'s passthrough call raises
-    # "No LM is loaded" in GEPA threads → no trajectories → no proposal.
-    dspy.configure(
-        lm=eval_lm,
-        warn_on_type_mismatch=False,
-        callbacks=[LMTimingCallback()],
-    )
-    reflection_lm = instantiate_lm(
-        _reflection_rlm,
-        temperature=1.0, max_tokens=core_config.REFLECTION_MAX_TOKENS, cache=False,
-        request_timeout=300, num_retries=2,
-    )
-
-    baseline_module = PromptModule(section_name, baseline_text)
-    proposer = PromptSectionProposer(
-        section_name, baseline_chars=baseline_chars, max_growth=max_growth
-    )
-    trainset = _behavioral_examples(train_tasks)
-    # Selecting on the train split is deliberate: the holdout is the gate's only
-    # unbiased measurement.
-    valset = _behavioral_examples(train_tasks)
-    _check_selection_sets(
-        [t.task_id for t in train_tasks],
-        [e.closed_loop_task_id for e in valset],
-        [t.task_id for t in holdout_tasks],
-    )
-
     # Derived from the saturation pre-flight's per-example baseline scores (no
     # extra agent runs); stays None when the pre-flight is skipped.
     val_warning: Optional[dict] = None
@@ -773,6 +682,97 @@ def evolve_prompt_section(
     evolved_text: Optional[str] = None
 
     try:
+        COST_LEDGER.reset()
+        COST_LEDGER.set_ceiling(max_total_cost_usd)
+        _eval_rlm = resolve_default_lm(role="eval", explicit_model=eval_model)
+        _reflection_rlm = resolve_default_lm(
+            role="reflection", explicit_model=reflection_model or optimizer_model
+        )
+        enforce_unpriced_model_policy(
+            [(r.model, r.effective_api_base) for r in (_eval_rlm, _reflection_rlm)],
+            ceiling_usd=max_total_cost_usd,
+            allow_unpriced=allow_unpriced_models,
+        )
+        if max_total_cost_usd is not None:
+            console.print(f"  Cost ceiling: ${max_total_cost_usd:.2f}")
+        rep_multiplier = max(fitness_reps, gate_reps)
+        if rep_multiplier > 1:
+            console.print(
+                f"  [dim]Each task runs up to {rep_multiplier}× "
+                f"(fitness_reps={fitness_reps}, gate_reps={gate_reps}); "
+                f"scale per-task agent-run cost estimates accordingly.[/dim]"
+            )
+
+        installer = backend.installer
+        runner = backend.runner
+        judge = SaveCallJudge(config)
+        layer2_factory = _make_layer2_factory(judge)
+
+        tasks_by_id = {t.task_id: t for t in suite.tasks}
+        suite_dir = suite.path.parent if suite.path is not None else None
+
+        def install_candidate(candidate_text: str) -> None:
+            # Uniform across backends: install through the installer (whose target_path
+            # the runner reads). For claude this is a throwaway append-prompt file — never
+            # the user's CLAUDE.md, which only --apply writes (backend.deploy).
+            backend.install_candidate(candidate_text)
+
+        score_task_id = _make_score_task_id(
+            backend,
+            tasks_by_id=tasks_by_id,
+            layer2_factory=layer2_factory,
+            layer2_threshold=layer2_threshold,
+            reps=fitness_reps,
+            suite_dir=suite_dir,
+        )
+
+        # One lock serializes splice+run across GEPA's and the holdout scorer's
+        # thread pools — the spliced prompt_builder.py is a single shared mutable file.
+        scorer = make_memoizing_splice_scorer(
+            install_fn=install_candidate,
+            score_fn=score_task_id,
+            lock=threading.Lock(),
+        )
+
+        metric = make_prompt_fitness_metric(
+            baseline_text=baseline_text,
+            max_growth=max_growth,
+            closed_loop_scorer=scorer,
+        )
+
+        eval_lm = instantiate_lm(
+            _eval_rlm,
+            temperature=0.0, request_timeout=120, num_retries=3,
+        )
+        # Set the global default LM so the passthrough predictor resolves an LM
+        # inside GEPA's worker threads (dspy.context only covers the saturation
+        # pre-flight's own eval). Without this, forward()'s passthrough call raises
+        # "No LM is loaded" in GEPA threads → no trajectories → no proposal.
+        dspy.configure(
+            lm=eval_lm,
+            warn_on_type_mismatch=False,
+            callbacks=[LMTimingCallback()],
+        )
+        reflection_lm = instantiate_lm(
+            _reflection_rlm,
+            temperature=1.0, max_tokens=core_config.REFLECTION_MAX_TOKENS, cache=False,
+            request_timeout=300, num_retries=2,
+        )
+
+        baseline_module = PromptModule(section_name, baseline_text)
+        proposer = PromptSectionProposer(
+            section_name, baseline_chars=baseline_chars, max_growth=max_growth
+        )
+        trainset = _behavioral_examples(train_tasks)
+        # Selecting on the train split is deliberate: the holdout is the gate's only
+        # unbiased measurement.
+        valset = _behavioral_examples(train_tasks)
+        _check_selection_sets(
+            [t.task_id for t in train_tasks],
+            [e.closed_loop_task_id for e in valset],
+            [t.task_id for t in holdout_tasks],
+        )
+
         start_time = time.time()
         with _prompt_builder_guard(installer.target_path):
             # Retained to the post-decision telemetry site below; stays None on

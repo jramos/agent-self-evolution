@@ -1039,3 +1039,61 @@ def test_preserve_candidate_failed_write_names_the_failing_file(
     )
     if failing == "baseline_section.txt":
         assert not (tmp_path / "evolved_section.txt").exists()
+
+
+class TestGuardedRunBlock:
+    def _fn(self):
+        import ast
+        import inspect
+        import textwrap
+
+        return ast.parse(
+            textwrap.dedent(inspect.getsource(evolve_prompt_section_module.evolve_prompt_section))
+        ).body[0]
+
+    @staticmethod
+    def _calls(nodes):
+        import ast
+
+        return {
+            n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+            for node in nodes
+            for n in ast.walk(node)
+            if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))
+        }
+
+    def test_provider_setup_is_inside_the_guarded_try_and_callbacks_outside(self):
+        import ast
+
+        fn = self._fn()
+        run_try = next(
+            n for n in fn.body
+            if isinstance(n, ast.Try)
+            and any(
+                isinstance(h.type, ast.Name) and h.type.id == "CostCeilingExceeded"
+                for h in n.handlers
+            )
+        )
+        outside = [n for n in fn.body if n is not run_try]
+        assert {
+            "reset", "resolve_default_lm", "enforce_unpriced_model_policy", "instantiate_lm",
+        } <= self._calls(run_try.body)
+        assert {
+            "register_litellm_failure_callback", "register_litellm_cost_callback",
+        } <= self._calls(outside)
+        assert not ({"reset", "resolve_default_lm", "instantiate_lm"} & self._calls(outside))
+
+    def test_state_read_by_the_handlers_is_initialised_before_the_try(self):
+        import ast
+
+        fn = self._fn()
+        run_try = next(n for n in fn.body if isinstance(n, ast.Try) and n.handlers)
+        before = fn.body[: fn.body.index(run_try)]
+        assigned = {
+            t.id
+            for n in before
+            if isinstance(n, (ast.Assign, ast.AnnAssign))
+            for t in ([n.target] if isinstance(n, ast.AnnAssign) else n.targets)
+            if isinstance(t, ast.Name)
+        }
+        assert {"val_warning", "preflight_block", "evolved_text"} <= assigned
