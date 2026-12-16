@@ -438,7 +438,7 @@ When `passed=false`, the top-level `decision` is `"reject"` and `reason` is `"be
 
 Written when a cost ceiling is set and either cumulative cost exceeds it (`reason: "cost_ceiling_exceeded"`) or an armed ceiling meets a remote model litellm cannot price (`reason: "unpriced_model"`, with an extra `unpriced_model` field naming the model; `cost_at_abort_usd` is the spend so far). The LM cost guard raises `CostCeilingExceeded` at the start of the next call and each CLI catches it. The ceiling is best-effort: overshoot is at most one in-flight call per worker thread plus one agent run per runner, and `cost_at_abort_usd` shows what was actually spent. The `evolve_code` gate uses the same variant (`artifact_type: "code"`, schema version `"1"`), and every `evolve_code` gate decision, aborted or not, carries `cost_summary`.
 
-When the ceiling trips after the search has produced a candidate, the CLI also writes that candidate, overwriting any earlier file: `evolved_FAILED.md` (skill) or `evolved_FAILED.json` (tool), each with new credentials redacted, or `baseline_section.txt` plus `evolved_section.txt` (prompt section). The decision then carries `candidate_preserved` (true only when this run's write succeeded) and `candidate_sha256` (the hash of the bytes written; the key is absent otherwise). An unchanged candidate, or a trip inside GEPA before any candidate exists, records `candidate_preserved: false` and writes nothing. A save that fails or raises while the candidate is prepared or written is logged at WARNING, naming the file, and the run still writes the abort with `candidate_preserved: false`.
+When the ceiling trips after the search has produced a candidate, the CLI also writes that candidate, overwriting any earlier file: `evolved_FAILED.md` (skill) or `evolved_FAILED.json` (tool), both with new credentials redacted, or `baseline_section.txt` plus `evolved_section.txt` (prompt section, written verbatim). The decision then carries `candidate_preserved` (true only when this run's write succeeded) and `candidate_sha256` (the hash of the bytes written; the key is absent otherwise). An unchanged candidate, or a trip inside GEPA before any candidate exists, records `candidate_preserved: false` and writes nothing. A save that fails or raises while the candidate is prepared or written is logged at WARNING, naming the file, and the run still writes the abort with `candidate_preserved: false`.
 
 ```json
 {
@@ -480,6 +480,39 @@ When the ceiling trips after the search has produced a candidate, the CLI also w
 A call to a model litellm cannot price counts as uncaptured, never as $0: it increments `n_lm_cost_uncaptured` and the model's `cost_uncaptured_calls`, a warning is logged once per model, and the CLIs print a note that the recorded total is a lower bound (`uncaptured_cost_note`). A Codex row's `by_model` key has no provider prefix (for example `gpt-5-codex`, not `openai/gpt-5-codex`). Records are tagged with the run generation they started in; overlapping runs in one process are unsupported, warned about on reset, and their late records are dropped and counted in `n_stale_records_dropped`.
 
 `decision="aborted"` is a third value alongside `"deploy"` and `"reject"` — calibration scripts that group by decision should add it to the dimension. The schema test (`TestGrowthGateDecisionSchema`) doesn't enforce this variant since it only fires on an opt-in cost ceiling and an additive third decision value doesn't break the existing required-field set.
+
+### Provider-abort variant
+
+Written when a provider or credential error stops the run: `HermesProviderError` (and its subclasses) or `HermesHomeError`. `HermesProviderError` is a `BaseException`, so it bypasses the ordinary stage handlers; `HermesHomeError` is a `RuntimeError`, and the same handler catches it explicitly. The handler writes this record and re-raises the same exception, so the exit code stays 2 with the existing error panel. `UnpricedModelRefused` is raised only before the search and writes no record. A bare `HermesHomeError` raised inside holdout or closed-loop scoring is a `RuntimeError` and is absorbed there as an unscored row, so that path aborts as `holdout_incomplete` or `cl_eval_failed`; the regression guard's `except Exception` absorbs it as `regression_guard_failed`. All three already keep the candidate.
+
+The record carries `schema_version "5"`, `decision "aborted"`, `reason "provider_abort"`, `error_type` (the exception class name only; the message is never recorded), `stage`, the cost ledger (`cost_summary` for skill and tool runs, `cost` for prompt sections), `candidate_preserved`, and `candidate_sha256` (only when a candidate was preserved). Every provider-abort record also carries `run_inputs` and `lm_integrity`; tool runs add `artifact_type: "tool_description"` and `target_tool`. Prompt-section runs add `decision_signal: "closed_loop"`, `pr_created`, `artifact_type`, `target_section`, `baseline_chars`, and `saturation_preflight` (only when the pre-flight ran).
+
+`stage` says how far the run got:
+
+| `stage` | Meaning |
+|---|---|
+| `preflight` | Setup, credential preflight, dataset build (skill and tool runs) or saturation pre-flight. Nothing was spent on the search, so an early credential failure still leaves a record. |
+| `optimization` | The error hit during the GEPA compile; no candidate exists. |
+| `post_optimization` | A candidate exists: holdout scoring, the floor probe, the regression guard, closed-loop validation or the gate. |
+
+When the run has a changed candidate, the CLI writes it, overwriting any earlier file: `evolved_FAILED.md` (skill) or `evolved_FAILED.json` (tool), both with new credentials redacted, or `baseline_section.txt` plus `evolved_section.txt` (prompt section, written verbatim). `candidate_preserved` is true only when that write succeeded. Without a changed candidate, `candidate_preserved` is false and a stale file left by an earlier run in a reused output directory is not touched. If the candidate save fails, `candidate_preserved` is false and a WARNING is logged; if the record write (or, for skill and tool runs, building `run_inputs`) fails, a WARNING is logged and no record is written. In every case the original error propagates.
+
+Skill and tool runs log `Run stopped: <message>` to `run.log`. Prompt-section runs have no per-run `run.log`, so the provider message reaches only the CLI panel and the root logger, and failures in `build_backend` or suite loading write no record.
+
+```json
+{
+  "schema_version": "5",
+  "decision": "aborted",
+  "reason": "provider_abort",
+  "error_type": "HermesProviderError",
+  "stage": "post_optimization",
+  "candidate_preserved": true,
+  "candidate_sha256": "9f2c...",
+  "cost_summary": { /* same shape as the cost-ceiling variant */ },
+  "run_inputs": { /* same shape as the deploy/reject variant */ },
+  "lm_integrity": { /* same shape as the deploy/reject variant */ }
+}
+```
 
 ### Holdout-incomplete-abort variant (skill and tool paths)
 
