@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 import dspy
 
 from evolution.core.config import EvolutionConfig
-from evolution.core.hermes_provider import reasoning_safe_lm_kwargs
+from evolution.core.hermes_provider import instantiate_lm
 from evolution.core.lm_integrity import LMCallScope, LMOutputIncomplete, lm_role
 from evolution.core.strict_json import DuplicateKeyError, loads_unique
 
@@ -639,17 +639,8 @@ class SyntheticDatasetBuilder:
         # max_tokens=16000 because at eval_dataset_size=60 the JSON output
         # truncates mid-string at 4000, producing JSONDecodeError → process exit.
         _lm = self.config.get_lm("judge")
-        lm = dspy.LM(
-            _lm.model,
-            **_lm.lm_kwargs,
-            **reasoning_safe_lm_kwargs(
-                _lm.model,
-                temperature=0.7,
-                max_tokens=16000,
-                request_timeout=120,
-                num_retries=5,
-            ),
-        )
+        lm = instantiate_lm(_lm, temperature=0.7, max_tokens=16000, request_timeout=120,
+                            num_retries=5)
 
         with dspy.context(lm=lm), _generation_scope(_SKILL_GEN_HINT):
             result = self.generator(
@@ -866,17 +857,8 @@ class SyntheticDatasetBuilder:
         )
 
         _lm = self.config.get_lm("judge")
-        lm = dspy.LM(
-            _lm.model,
-            **_lm.lm_kwargs,
-            **reasoning_safe_lm_kwargs(
-                _lm.model,
-                temperature=0.7,
-                max_tokens=16000,
-                request_timeout=120,
-                num_retries=5,
-            ),
-        )
+        lm = instantiate_lm(_lm, temperature=0.7, max_tokens=16000, request_timeout=120,
+                            num_retries=5)
         with dspy.context(lm=lm), _generation_scope(_BUCKET_GEN_HINT):
             raw = lm(prompt=prompt)
 

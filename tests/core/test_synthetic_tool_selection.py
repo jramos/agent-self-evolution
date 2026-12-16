@@ -268,8 +268,8 @@ class TestBucketPolicy:
         config = MagicMock()
         config.get_lm.return_value = SimpleNamespace(model="m", lm_kwargs={})
         builder = SyntheticDatasetBuilder(config=config)
-        with patch("evolution.core.dataset_builder.dspy") as mock_dspy:
-            mock_dspy.LM.return_value = MagicMock(return_value=[])
+        with patch("evolution.core.dataset_builder.instantiate_lm",
+                   return_value=MagicMock(return_value=[])):
             with pytest.raises(ValueError, match="Could not parse"):
                 builder._call_lm_for_bucket(
                     manifest=manifest, target_tool="search_files", bucket="target_correct",

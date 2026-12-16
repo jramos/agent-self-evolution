@@ -50,16 +50,19 @@ Role = Literal["optimizer", "reflection", "eval", "judge"]
 
 @dataclass(frozen=True)
 class ResolvedLM:
-    """A resolved (model, kwargs, provenance) triple ready for ``dspy.LM``.
+    """A resolved (model, kwargs, provenance) triple; build its LM only
+    through ``instantiate_lm``.
 
-    ``lm_kwargs`` is splatted into ``dspy.LM(model, **lm_kwargs, ...)`` —
-    typical keys are ``api_base`` and ``api_key``. ``source`` describes
-    where the resolution came from for diagnostic logging.
+    ``lm_kwargs`` is what a stock ``dspy.LM(model, **lm_kwargs, ...)`` is
+    built from — typical keys are ``api_base`` and ``api_key``. ``source``
+    describes where the resolution came from for diagnostic logging.
 
-    ``lm_factory`` is an escape hatch for providers that need a non-stock
-    ``dspy.LM`` (currently only OpenAI Codex, which carries OAuth state and
-    a refresh hook). When set, callers should invoke the factory instead of
-    constructing ``dspy.LM(model, **lm_kwargs)`` directly.
+    ``lm_factory`` is set for providers that need a non-stock ``dspy.LM``
+    (OpenAI Codex and Nous Portal, which carry OAuth state and a refresh
+    hook). Their token and endpoint live only in the factory — ``lm_kwargs``
+    is empty — so an LM built from ``model`` and ``lm_kwargs`` would reach
+    litellm's default endpoint with ambient keys; ``instantiate_lm`` calls
+    the factory whenever one is set.
 
     ``provider_hint`` is the canonical Hermes provider name (e.g.
     ``"openai-codex"``) used to look up the right recovery command in the
@@ -438,6 +441,9 @@ def instantiate_lm(resolved: ResolvedLM, **role_kwargs: Any) -> Any:
 
     Every other provider gets a stock ``dspy.LM`` built from ``lm_kwargs``
     plus ``role_kwargs``.
+
+    On Codex no output cap reaches the wire (the Responses backend drops
+    ``max_tokens``), so a role's ``max_tokens`` is inert there.
 
     The ``dspy`` import is lazy to keep this module lean (it's imported
     early during config load).

@@ -17,6 +17,7 @@ from evolution.core.fitness import (
     _clamp_to_unit,
     make_skill_fitness_metric,
 )
+from evolution.core.hermes_provider import ResolvedLM
 from evolution.core.lm_integrity import LMOutputTruncated, LMOutputUnverified
 from evolution.core.lm_timing_callback import COST_LEDGER
 from tests.core.test_lm_cost_seam import _amock_only, _mock_only
@@ -372,8 +373,9 @@ JUDGE_CONTENT = (
 
 def _judge_config(finish_reason: str):
     config = EvolutionConfig()
-    config.get_lm = lambda role: SimpleNamespace(
+    config.get_lm = lambda role: ResolvedLM(
         model="openai/gpt-4.1",
+        source="test",
         lm_kwargs={
             "api_key": "sk-fake",
             "cache": False,

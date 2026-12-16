@@ -55,10 +55,8 @@ _JUDGE = {"temperature": "0.0", "max_tokens": "4000", "request_timeout": "60", "
 _DATASET = {"temperature": "0.7", "max_tokens": "16000", "request_timeout": "120", "num_retries": "5"}
 _PROPOSER = {"temperature": "0.7", "max_tokens": "PROPOSER_MAX_TOKENS"}
 _EXPECTED_ROLE_KWARGS = {
-    "evolution/core/fitness.py": [_JUDGE],
     "evolution/tools/tool_judge.py": [_JUDGE],
     "evolution/prompts/prompt_judge.py": [{**_JUDGE, "max_tokens": "1000"}],
-    "evolution/core/dataset_builder.py": [_DATASET, _DATASET],
     "evolution/code/evolve_code.py": [{"temperature": "0.7", "max_tokens": "32000"}],
     "evolution/code/campaign.py": [_PROPOSER],
     "evolution/code/audit_gaming.py": [_PROPOSER, _PROPOSER],
@@ -69,7 +67,7 @@ _EXPECTED_ROLE_KWARGS = {
 
 def test_every_dspy_lm_site_routes_its_kwargs_through_the_helper():
     sites = list(_dspy_lm_calls())
-    assert len(sites) == 11
+    assert len(sites) == 8
     assert [f"{rel}:{n.lineno}" for rel, n in sites if _site_signature(n) is None] == []
 
 

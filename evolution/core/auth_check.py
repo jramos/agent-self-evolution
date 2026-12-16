@@ -111,9 +111,10 @@ def preflight(
 
     Dispatches by LM shape:
 
-      * ``lm.lm_factory`` set (Codex) — instantiate the LM via the factory,
-        then call it through DSPy so OAuth refresh + Cloudflare headers
-        exercise on the same path used at evolve time.
+      * ``lm.lm_factory`` set (Codex, Nous Portal) — instantiate the LM via
+        the factory, then call it through DSPy so OAuth refresh and the
+        provider's headers exercise on the same path every role uses at
+        evolve time.
       * ``model_type == "responses"`` in ``lm_kwargs`` — probe via
         ``litellm.responses`` (the OpenAI Responses API endpoint).
       * Otherwise — probe via ``litellm.completion`` (chat completions,
@@ -302,12 +303,12 @@ def _probe_responses(
 
 
 def _probe_via_factory(*, lm: ResolvedLM, timeout: float) -> None:
-    """Probe via the LM's own factory (currently only Codex).
+    """Probe via the LM's own factory (Codex, Nous Portal).
 
-    Calls the LM through its DSPy interface so OAuth refresh, Cloudflare
-    headers, and message-format conversion all exercise on the same code
-    path users hit at evolve time. ``cache=False`` so the probe always
-    reaches the wire.
+    Calls the LM through its DSPy interface so OAuth refresh, the
+    provider's headers, and message-format conversion all exercise on the
+    same ``instantiate_lm`` path every role uses at evolve time.
+    ``cache=False`` so the probe always reaches the wire.
     """
     # Lazy import to avoid pulling dspy into auth_check's module-load path.
     from evolution.core.hermes_provider import instantiate_lm  # noqa: PLC0415
