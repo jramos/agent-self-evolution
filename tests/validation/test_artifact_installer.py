@@ -10,6 +10,7 @@ practice:
 from __future__ import annotations
 
 import json
+import stat
 from pathlib import Path
 
 import pytest
@@ -443,3 +444,24 @@ class TestHermesToolDescriptionInstallerIntegration:
         with pytest.raises(KeyError, match="target tool 'read_file' not in manifest"):
             installer.install(evolved)
         assert live.read_bytes() == before
+
+
+def test_no_public_atomic_write_bytes_in_installer_module():
+    import evolution.validation.artifact_installer as m
+
+    assert not hasattr(m, "atomic_write_bytes")
+
+
+def test_skill_installer_write_keeps_copied_mode(baseline_skill, tmp_path):
+    baseline_skill.chmod(0o755)
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    inst = SkillFileInstaller(
+        skill_source_path=baseline_skill,
+        skill_name="systematic_debugging",
+        workdir=workdir,
+    )
+    cand = tmp_path / "cand.md"
+    cand.write_text("---\nname: systematic_debugging\n---\n\n# Evolved\n")
+    inst.install(cand)
+    assert oct(stat.S_IMODE(inst.target_path.stat().st_mode)) == "0o755"

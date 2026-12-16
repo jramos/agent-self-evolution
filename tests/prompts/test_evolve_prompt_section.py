@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import textwrap
 from unittest.mock import MagicMock
 from pathlib import Path
@@ -345,6 +347,67 @@ class TestPromptBuilderGuard:
         finally:
             fcntl.flock(other.fileno(), fcntl.LOCK_UN)
             other.close()
+
+    @pytest.mark.parametrize("want", [0o644, 0o755])
+    def test_restore_keeps_mode(self, tmp_path, want):
+        target = tmp_path / "pb.py"
+        target.write_text("ORIGINAL = 1\n")
+        target.chmod(want)
+        with _prompt_builder_guard(target):
+            target.write_text("MUTATED = 2\n")
+        assert target.read_bytes() == b"ORIGINAL = 1\n"
+        assert oct(stat.S_IMODE(target.stat().st_mode)) == oct(want)
+
+    def test_restore_undoes_a_mid_run_mode_change(self, tmp_path):
+        target = tmp_path / "pb.py"
+        target.write_text("ORIGINAL = 1\n")
+        target.chmod(0o644)
+        with _prompt_builder_guard(target):
+            target.chmod(0o600)
+        assert oct(stat.S_IMODE(target.stat().st_mode)) == oct(0o644)
+
+    def _symlinked(self, tmp_path):
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        link_dir = tmp_path / "links"
+        link_dir.mkdir()
+        real = real_dir / "pb.py"
+        real.write_text("ORIGINAL = 1\n")
+        real.chmod(0o644)
+        link = link_dir / "pb.py"
+        link.symlink_to(real)
+        return real_dir, link_dir, real, link
+
+    def test_symlinked_target_backs_up_and_locks_next_to_the_real_file(self, tmp_path):
+        real_dir, link_dir, real, link = self._symlinked(tmp_path)
+        with _prompt_builder_guard(link):
+            assert (real_dir / ("pb.py" + _BACKUP_SUFFIX)).exists()
+            assert not (link_dir / ("pb.py" + _BACKUP_SUFFIX)).exists()
+            assert (real_dir / _LOCK_FILENAME).exists()
+            assert not (link_dir / _LOCK_FILENAME).exists()
+            real.write_text("MUTATED = 2\n")
+            real.chmod(0o600)
+        assert link.is_symlink()
+        assert real.read_bytes() == b"ORIGINAL = 1\n"
+        assert oct(stat.S_IMODE(real.stat().st_mode)) == oct(0o644)
+        assert not (real_dir / ("pb.py" + _BACKUP_SUFFIX)).exists()
+
+    def test_symlinked_target_refuses_a_stale_backup_by_the_real_file(self, tmp_path):
+        real_dir, link_dir, real, link = self._symlinked(tmp_path)
+        (real_dir / ("pb.py" + _BACKUP_SUFFIX)).write_text("stale")
+        with pytest.raises(RuntimeError, match="[Ss]tale backup") as exc:
+            with _prompt_builder_guard(link):
+                pass
+        assert f"Restore {os.path.realpath(real)} from it" in str(exc.value)
+
+    def test_backup_of_private_target_is_private(self, tmp_path, set_umask):
+        set_umask(0o022)
+        target = tmp_path / "pb.py"
+        target.write_text("ORIGINAL = 1\n")
+        target.chmod(0o600)
+        backup = target.with_suffix(target.suffix + _BACKUP_SUFFIX)
+        with _prompt_builder_guard(target):
+            assert oct(stat.S_IMODE(backup.stat().st_mode)) == "0o600"
 
 
 def test_rejects_single_task_suite(tmp_path):

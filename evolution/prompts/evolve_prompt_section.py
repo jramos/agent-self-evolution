@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import sys
 import tempfile
 import threading
@@ -38,6 +39,7 @@ from rich.markup import escape
 from rich.panel import Panel
 
 from evolution.core.abstention import abstained_reps, abstained_task_reps
+from evolution.core.atomic_write import atomic_write_bytes
 from evolution.core.config import EvolutionConfig
 from evolution.core import config as core_config
 from evolution.core.deploy_target import (
@@ -104,7 +106,6 @@ from evolution.prompts.prompt_judge import (
 from evolution.prompts.prompt_module import PromptModule, _extract_from_sentinels
 from evolution.prompts.prompt_proposer import PromptSectionProposer
 from evolution.validation.agent_runner import AgentRateLimited, AgentRunner, TaskRunContext
-from evolution.validation.artifact_installer import atomic_write_bytes
 from evolution.validation.report import first_routed_skill, score_task
 from evolution.validation.routing import routing_summary
 from evolution.validation.task import Task, TaskSuite, is_pinned, split_train_holdout
@@ -270,6 +271,7 @@ def _prompt_builder_guard(target_path: Path) -> Iterator[None]:
     mid-flight. Sequenced before the deploy-gate ``ClosedLoopValidator``, which
     acquires the same lock itself — never nested.
     """
+    target_path = Path(os.path.realpath(target_path))
     backup_path = target_path.with_suffix(target_path.suffix + _BACKUP_SUFFIX)
     if backup_path.exists():
         raise RuntimeError(
@@ -285,11 +287,13 @@ def _prompt_builder_guard(target_path: Path) -> Iterator[None]:
                 f"Another harness run holds {target_path.parent / _LOCK_FILENAME}. "
                 f"Wait for it to finish."
             ) from exc
-        atomic_write_bytes(backup_path, target_path.read_bytes())
+        atomic_write_bytes(backup_path, target_path.read_bytes(), mode_from=target_path)
         try:
             yield
         finally:
-            atomic_write_bytes(target_path, backup_path.read_bytes())
+            atomic_write_bytes(
+                target_path, backup_path.read_bytes(), mode_from=backup_path
+            )
             backup_path.unlink(missing_ok=True)
     finally:
         fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
