@@ -42,6 +42,7 @@ graph TD
 evolution/
 ├── __init__.py                          # __version__ = "0.1.0"
 ├── core/                                # framework-agnostic infrastructure
+│   ├── atomic_write.py                  # atomic file replace that keeps mode, group and symlink
 │   ├── behavioral_example.py            # build_behavioral_examples(suite) — dspy.Examples for closed-loop trainset injection
 │   ├── closed_loop_feedback.py          # ClosedLoopFeedbackCache + render_feedback_block
 │   ├── config.py                        # EvolutionConfig dataclass
@@ -131,7 +132,7 @@ evolution/
 | `evolution/validation/hermes_runner.py` | ~205 | hermes -z subprocess with sandboxed HOME |
 | `evolution/tools/tool_proposer.py` | ~200 | sentinel-preserving reflection prompt |
 | `evolution/prompts/prompt_proposer.py` | ~160 | sentinel-preserving GEPA proposer for prompt sections |
-| `evolution/validation/artifact_installer.py` | ~310 | byte-precise splice + atomic restore (tool / prompt-section / skill / Claude-append installers) |
+| `evolution/validation/artifact_installer.py` | ~320 | byte-precise splice + atomic restore (tool / prompt-section / skill / Claude-append installers) |
 | `evolution/validation/task.py` | ~155 | Task (incl. convention + action verdict fields) + TaskSuite.from_jsonl |
 | `evolution/prompts/hermes_prompt_source.py` | ~135 | AST read/write of prompt_builder.py string constants |
 | `evolution/prompts/prompt_module.py` | ~120 | PromptModule passthrough predictor + sentinel parse |
@@ -139,6 +140,7 @@ evolution/
 | `evolution/skills/skill_module.py` | ~125 | wraps SKILL.md as `dspy.Module` |
 | `evolution/prompts/claude_prompt_source.py` | ~95 | ClaudeCodePromptSource — read/write a sentinel region in a CLAUDE.md |
 | `evolution/core/config.py` | ~80 | `EvolutionConfig` dataclass |
+| `evolution/core/atomic_write.py` | ~125 | atomic replace keeping mode/group/symlink (Unix-only) |
 | `evolution/core/stats.py` | ~60 | `paired_bootstrap` helper |
 | `evolution/prompts/prompt_source.py` | ~55 | PromptSource Protocol + SectionDescriptor |
 | `evolution/prompts/backend.py` | ~125 | PromptBackend strategy + build_backend factory (single per-target seam) |
