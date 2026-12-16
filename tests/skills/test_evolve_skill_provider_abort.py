@@ -56,7 +56,7 @@ _SIDE_EFFECTS = (
 
 _PROVIDER_ABORT_KEYS = {
     "schema_version", "decision", "reason", "error_type", "stage",
-    "cost_summary", "run_inputs", "lm_integrity", "candidate_preserved",
+    "cost_summary", "run_inputs", "judge_scores", "lm_integrity", "candidate_preserved",
 }
 
 

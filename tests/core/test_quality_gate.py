@@ -5,8 +5,10 @@ because the helpers are now artifact-agnostic. Skill-pipeline behavior is
 still covered by tests/skills/test_evolve_skill_validation_flow.py.
 """
 
+import copy
 import hashlib
 import io
+import itertools
 import json
 import logging
 from pathlib import Path
@@ -19,7 +21,15 @@ from rich.console import Console
 
 from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutIncomplete
-from evolution.core.lm_timing_callback import CostCeilingExceeded
+from evolution.core.lm_integrity import (
+    ARMS,
+    JUDGE_NAMES,
+    SCORE_CLASSES,
+    validate_integrity_block,
+    validate_judge_scores_block,
+)
+from evolution.core.lm_timing_callback import CostCeilingExceeded, CostLedger
+from evolution.orchestrator.run import read_gate, reconcile
 from evolution.core import quality_gate
 from evolution.core.hermes_home import HermesHomeError
 from evolution.core.hermes_provider import HermesProviderError
@@ -46,6 +56,15 @@ _EMPTY_INTEGRITY = {
     "n_unknown_completion": 0,
     "n_served_model_mismatch": 0,
     "by_role": {},
+}
+
+_EMPTY_JUDGE_SCORES = {
+    "n_scores": 0,
+    "n_off_format": 0,
+    "by_class": dict.fromkeys(
+        ("clean", "clamped", "suspected_scale", "non_finite", "unparseable"), 0
+    ),
+    "by_judge": {},
 }
 
 
@@ -186,18 +205,21 @@ class TestWriteCostCeilingAbort:
             "n_agent_runs": 0, "n_lm_cost_uncaptured": 0,
         }
         ledger.integrity_summary.return_value = _EMPTY_INTEGRITY
+        ledger.judge_score_summary.return_value = _EMPTY_JUDGE_SCORES
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_cost_ceiling_abort(
                 exc, output_dir=tmp_path, run_inputs={"seed": 42}, schema_version="5",
             )
         ledger.integrity_summary.assert_called_once_with()
+        ledger.judge_score_summary.assert_called_once_with()
         return json.loads(path.read_text())
 
     def test_ceiling_payload_unchanged(self, tmp_path: Path, capsys):
         loaded = self._write(tmp_path, CostCeilingExceeded(5.5, 5.0))
         assert list(loaded) == [
             "schema_version", "decision", "reason", "cost_ceiling_usd",
-            "cost_at_abort_usd", "cost_summary", "run_inputs", "lm_integrity",
+            "cost_at_abort_usd", "cost_summary", "run_inputs", "judge_scores",
+            "lm_integrity",
         ]
         assert loaded["reason"] == "cost_ceiling_exceeded"
         assert loaded["cost_ceiling_usd"] == 5.0
@@ -210,7 +232,8 @@ class TestWriteCostCeilingAbort:
         loaded = self._write(tmp_path, exc)
         assert list(loaded) == [
             "schema_version", "decision", "reason", "cost_ceiling_usd",
-            "cost_at_abort_usd", "unpriced_model", "cost_summary", "run_inputs", "lm_integrity",
+            "cost_at_abort_usd", "unpriced_model", "cost_summary", "run_inputs",
+            "judge_scores", "lm_integrity",
         ]
         assert loaded["decision"] == "aborted"
         assert loaded["reason"] == "unpriced_model"
@@ -229,6 +252,7 @@ class TestWriteHoldoutIncompleteAbort:
         ledger = MagicMock()
         ledger.summary.return_value = {"total_usd": 0.25}
         ledger.integrity_summary.return_value = _EMPTY_INTEGRITY
+        ledger.judge_score_summary.return_value = _EMPTY_JUDGE_SCORES
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_holdout_incomplete_abort(
                 exc,
@@ -238,6 +262,7 @@ class TestWriteHoldoutIncompleteAbort:
                 extra_fields={"knee_point": {"applied": False}},
             )
         ledger.integrity_summary.assert_called_once_with()
+        ledger.judge_score_summary.assert_called_once_with()
         return path
 
     def test_payload(self, tmp_path: Path, capsys):
@@ -264,6 +289,7 @@ class TestWriteHoldoutIncompleteAbort:
             "run_inputs": {"seed": 42},
             "cost_summary": {"total_usd": 0.25},
             "knee_point": {"applied": False},
+            "judge_scores": _EMPTY_JUDGE_SCORES,
             "lm_integrity": _EMPTY_INTEGRITY,
         }
         loaded = json.loads(path.read_text())
@@ -309,12 +335,14 @@ class TestWriteClBaselineIncompleteAbort:
         ledger = MagicMock()
         ledger.summary.return_value = {"total_usd": 0.25}
         ledger.integrity_summary.return_value = _EMPTY_INTEGRITY
+        ledger.judge_score_summary.return_value = _EMPTY_JUDGE_SCORES
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_cl_baseline_incomplete_abort(
                 sat, output_dir=tmp_path, run_inputs={"seed": 42},
                 extra_fields={"dataset": {"size_holdout": 10}},
             )
         ledger.integrity_summary.assert_called_once_with()
+        ledger.judge_score_summary.assert_called_once_with()
 
         expected = {
             "schema_version": "5",
@@ -328,6 +356,7 @@ class TestWriteClBaselineIncompleteAbort:
             "run_inputs": {"seed": 42},
             "cost_summary": {"total_usd": 0.25},
             "dataset": {"size_holdout": 10},
+            "judge_scores": _EMPTY_JUDGE_SCORES,
             "lm_integrity": _EMPTY_INTEGRITY,
         }
         loaded = json.loads(path.read_text())
@@ -356,16 +385,243 @@ class TestWriteGateDecisionIntegrity:
 
     def test_supplied_block_skips_ledger(self, tmp_path: Path):
         ledger = MagicMock()
+        ledger.judge_score_summary.return_value = _EMPTY_JUDGE_SCORES
         supplied = {**_EMPTY_INTEGRITY, "n_truncated": 2}
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_gate_decision(tmp_path, {"decision": "reject", "lm_integrity": supplied})
         ledger.integrity_summary.assert_not_called()
+        ledger.judge_score_summary.assert_called_once_with()
         assert json.loads(path.read_text())["lm_integrity"] == supplied
 
     @pytest.mark.parametrize("bad", [None, [], {"n_truncated": 0}])
     def test_invalid_block_rejected(self, tmp_path: Path, bad):
         with pytest.raises(ValueError, match="lm_integrity must be a mapping"):
             write_gate_decision(tmp_path, {"decision": "reject", "lm_integrity": bad})
+
+
+def _judge_block() -> dict:
+    return {
+        "n_scores": 3,
+        "n_off_format": 1,
+        "by_class": {
+            "clean": 2, "clamped": 0, "suspected_scale": 1, "non_finite": 0, "unparseable": 0,
+        },
+        "by_judge": {
+            "skill_judge": {
+                "search": {
+                    "n_scores": 3, "clean": 2, "clamped": 0, "suspected_scale": 1,
+                    "non_finite": 0, "unparseable": 0,
+                },
+            },
+        },
+    }
+
+
+def _search_row(block: dict) -> dict:
+    return block["by_judge"]["skill_judge"]["search"]
+
+
+def _malformed(edit):
+    def build():
+        block = _judge_block()
+        edit(block)
+        return block
+    return build
+
+
+_MALFORMED_JUDGE_BLOCKS = {
+    "none": lambda: None,
+    "not_a_mapping": lambda: [("n_scores", 0)],
+    "extra_top_key": _malformed(lambda b: b.update(samples={})),
+    "missing_top_key": _malformed(lambda b: b.pop("n_off_format")),
+    "extra_row_key": _malformed(lambda b: _search_row(b).update(samples={})),
+    "extra_class_key": _malformed(lambda b: b["by_class"].update(weird=0)),
+    "missing_row_class": _malformed(lambda b: _search_row(b).pop("clamped")),
+    "unknown_arm": _malformed(
+        lambda b: b["by_judge"]["skill_judge"].update(holdout=_search_row(b))
+    ),
+    "unknown_judge": _malformed(
+        lambda b: b["by_judge"].update(relevance_judge=b["by_judge"].pop("skill_judge"))
+    ),
+    "by_judge_a_list": _malformed(lambda b: b.update(by_judge=[b["by_judge"]])),
+    "row_a_string": _malformed(
+        lambda b: b["by_judge"]["skill_judge"].update(search="n_scores=3")
+    ),
+    "float_count": _malformed(lambda b: _search_row(b).update(clean=2.0)),
+    "bool_count": _malformed(lambda b: b.update(n_off_format=True)),
+    "negative_count": _malformed(lambda b: b["by_class"].update(clamped=-1)),
+    "row_n_scores_off": _malformed(lambda b: _search_row(b).update(n_scores=4)),
+    "n_scores_off": _malformed(lambda b: b.update(n_scores=4, n_off_format=2)),
+    "by_class_off": _malformed(lambda b: b["by_class"].update(clean=1, clamped=1)),
+    "n_off_format_off": _malformed(lambda b: b.update(n_off_format=0)),
+}
+
+
+def _ceiling_abort(tmp_path: Path) -> Path:
+    return write_cost_ceiling_abort(
+        CostCeilingExceeded(5.5, 5.0), output_dir=tmp_path, run_inputs={}, schema_version="5",
+    )
+
+
+def _unpriced_abort(tmp_path: Path) -> Path:
+    return write_cost_ceiling_abort(
+        CostCeilingExceeded(0.0, 5.0, reason="unpriced_model", model="m"),
+        output_dir=tmp_path, run_inputs={}, schema_version="5",
+    )
+
+
+def _provider_abort(tmp_path: Path) -> Path:
+    return write_provider_abort(
+        HermesProviderError("x"), stage="preflight", output_dir=tmp_path, run_inputs={},
+    )
+
+
+def _holdout_abort(tmp_path: Path) -> Path:
+    exc = HoldoutIncomplete(n_total=3, failed_indices=[1], exception_types={"RuntimeError": 1})
+    return write_holdout_incomplete_abort(
+        exc, arm="evolved", output_dir=tmp_path, run_inputs={},
+    )
+
+
+def _cl_baseline_abort(tmp_path: Path) -> Path:
+    sat = SimpleNamespace(
+        band="weak_signal", holdout_score=0.96,
+        closed_loop_score=6 / 7, closed_loop_abstained=["t3"],
+    )
+    return write_cl_baseline_incomplete_abort(sat, output_dir=tmp_path, run_inputs={})
+
+
+def _strings(value) -> set[str]:
+    if isinstance(value, dict):
+        return set(value) | {s for v in value.values() for s in _strings(v)}
+    if isinstance(value, list):
+        return {s for v in value for s in _strings(v)}
+    return {value} if isinstance(value, str) else set()
+
+
+class TestWriteGateDecisionJudgeScores:
+    def test_written_from_a_real_ledger(self, tmp_path: Path):
+        ledger = CostLedger()
+        ledger.record_judge_score(
+            judge="skill_judge", arm="search", cls="clean", length=3, generation=None,
+        )
+        ledger.record_judge_score(
+            judge="tool_judge", arm="holdout/evolved", cls="suspected_scale", length=4,
+            generation=None,
+        )
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            path = write_gate_decision(tmp_path, {"decision": "reject"})
+        zero = dict.fromkeys(SCORE_CLASSES, 0)
+        assert json.loads(path.read_text())["judge_scores"] == {
+            "n_scores": 2,
+            "n_off_format": 1,
+            "by_class": {**zero, "clean": 1, "suspected_scale": 1},
+            "by_judge": {
+                "skill_judge": {"search": {"n_scores": 1, **zero, "clean": 1}},
+                "tool_judge": {
+                    "holdout/evolved": {"n_scores": 1, **zero, "suspected_scale": 1},
+                },
+            },
+        }
+
+    def test_supplied_block_is_used_without_the_ledger(self, tmp_path: Path):
+        ledger = MagicMock()
+        ledger.integrity_summary.return_value = _EMPTY_INTEGRITY
+        block = _judge_block()
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            path = write_gate_decision(tmp_path, {"decision": "reject", "judge_scores": block})
+        ledger.judge_score_summary.assert_not_called()
+        ledger.integrity_summary.assert_called_once_with()
+        assert json.loads(path.read_text())["judge_scores"] == _judge_block()
+
+    @pytest.mark.parametrize(
+        "build", _MALFORMED_JUDGE_BLOCKS.values(), ids=_MALFORMED_JUDGE_BLOCKS.keys()
+    )
+    def test_malformed_supplied_block_is_refused(self, tmp_path: Path, build):
+        with pytest.raises(ValueError, match=r"^judge_scores"):
+            write_gate_decision(tmp_path, {"decision": "reject", "judge_scores": build()})
+        assert not (tmp_path / "gate_decision.json").exists()
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda: {"judge_scores": _judge_block(), "decision": "reject"},
+            lambda: {"decision": "reject", "judge_scores": _judge_block()},
+            lambda: {"lm_integrity": dict(_EMPTY_INTEGRITY), "decision": "reject", "x": 1},
+            lambda: {
+                "lm_integrity": dict(_EMPTY_INTEGRITY), "judge_scores": _judge_block(),
+                "decision": "reject",
+            },
+        ],
+        ids=["judge_first", "judge_last", "integrity_first", "both_reversed"],
+    )
+    def test_blocks_are_the_last_two_keys(self, tmp_path: Path, build):
+        payload = build()
+        loaded = json.loads(write_gate_decision(tmp_path, payload).read_text())
+        assert list(loaded)[-2:] == ["judge_scores", "lm_integrity"]
+        assert {k: v for k, v in loaded.items() if k in payload} == payload
+
+    def test_does_not_mutate_the_callers_dict(self, tmp_path: Path):
+        payload = {
+            "judge_scores": _judge_block(), "lm_integrity": dict(_EMPTY_INTEGRITY),
+            "decision": "reject",
+        }
+        snapshot = copy.deepcopy(payload)
+        write_gate_decision(tmp_path, payload)
+        assert payload == snapshot
+        assert list(payload) == list(snapshot)
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            _ceiling_abort, _unpriced_abort, _provider_abort, _holdout_abort,
+            _cl_baseline_abort,
+        ],
+    )
+    def test_every_writer_carries_the_block(self, tmp_path: Path, write):
+        loaded = json.loads(write(tmp_path).read_text())
+        assert loaded["judge_scores"] == _EMPTY_JUDGE_SCORES
+        assert list(loaded)[-2:] == ["judge_scores", "lm_integrity"]
+        assert loaded["schema_version"] == "5"
+
+    def test_block_strings_are_only_judge_arm_and_class_names(self, tmp_path: Path):
+        ledger = CostLedger()
+        for judge, arm, cls in itertools.product(JUDGE_NAMES, ARMS, SCORE_CLASSES):
+            ledger.record_judge_score(judge=judge, arm=arm, cls=cls, length=7, generation=None)
+        with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
+            path = write_gate_decision(tmp_path, {"decision": "reject"})
+        block = json.loads(path.read_text())["judge_scores"]
+        structure = {"n_scores", "n_off_format", "by_class", "by_judge"}
+        assert _strings(block) == structure | set(JUDGE_NAMES) | set(ARMS) | set(SCORE_CLASSES)
+
+    def test_mixed_historical_and_new_artifacts_load(self, tmp_path: Path):
+        holdout_looks = {"ledger_scope": "shared", "counter": "local_ledger", "surfaces": {}}
+        old = tmp_path / "old"
+        old.mkdir()
+        (old / "gate_decision.json").write_text(json.dumps({
+            "schema_version": "5",
+            "decision": "reject",
+            "holdout_looks": holdout_looks,
+            "lm_integrity": _EMPTY_INTEGRITY,
+        }, indent=2))
+        write_gate_decision(
+            tmp_path / "new",
+            {"schema_version": "5", "decision": "reject", "holdout_looks": holdout_looks},
+        )
+
+        judge_scores = {}
+        for name in ("old", "new"):
+            run_dir = tmp_path / name
+            loaded = json.loads((run_dir / "gate_decision.json").read_text())
+            assert loaded["schema_version"] == "5"
+            validate_integrity_block(loaded["lm_integrity"])
+            judge_scores[name] = loaded.get("judge_scores")
+            gate = read_gate(run_dir)
+            assert gate == loaded
+            assert reconcile(gate, 0) == ("passed", "reject")
+        assert judge_scores["old"] is None
+        validate_judge_scores_block(judge_scores["new"])
+        assert judge_scores["new"] == _EMPTY_JUDGE_SCORES
 
 
 class TestBackCompatAliases:
@@ -545,7 +801,7 @@ class TestWriteProviderAbort:
         rec = json.loads(path.read_text())
         assert set(rec) == {
             "schema_version", "decision", "reason", "error_type", "stage",
-            "cost_summary", "run_inputs", "lm_integrity",
+            "cost_summary", "run_inputs", "judge_scores", "lm_integrity",
         }
         assert (
             rec["schema_version"], rec["decision"], rec["reason"],

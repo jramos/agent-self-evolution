@@ -69,6 +69,7 @@ class TestWriteGateDecision:
         assert path.name == "gate_decision.json"
         loaded = json.loads(path.read_text())
         assert loaded.pop("lm_integrity")["n_truncated"] == 0
+        assert loaded.pop("judge_scores")["n_scores"] == 0
         assert loaded == payload
 
     def test_creates_parent_directories(self, tmp_path: Path):
@@ -269,6 +270,33 @@ class TestGrowthGateDecisionSchema:
                 f"missing dataset.{required_in_dataset}"
             )
 
+    def test_judge_scores_block(self, tmp_path: Path):
+        from evolution.core.lm_timing_callback import COST_LEDGER
+
+        COST_LEDGER.record_judge_score(
+            judge="skill_judge", arm="search", cls="clean", length=3, generation=None,
+        )
+        COST_LEDGER.record_judge_score(
+            judge="tool_judge", arm="holdout/baseline", cls="unparseable", length=4,
+            generation=None,
+        )
+        path = _write_gate_decision(tmp_path, {"schema_version": "5", "decision": "reject"})
+        loaded = json.loads(path.read_text())
+
+        classes = {"clean", "clamped", "suspected_scale", "non_finite", "unparseable"}
+        block = loaded["judge_scores"]
+        assert loaded["schema_version"] == "5"
+        assert list(loaded)[-2:] == ["judge_scores", "lm_integrity"]
+        assert set(block) == {"n_scores", "n_off_format", "by_class", "by_judge"}
+        assert set(block["by_class"]) == classes
+        assert block["by_judge"].keys() == {"skill_judge", "tool_judge"}
+        assert block["by_judge"]["skill_judge"].keys() == {"search"}
+        assert block["by_judge"]["tool_judge"].keys() == {"holdout/baseline"}
+        for arms in block["by_judge"].values():
+            for row in arms.values():
+                assert set(row) == {"n_scores"} | classes
+        assert (block["n_scores"], block["n_off_format"]) == (2, 1)
+
     def test_split_groups_round_trip_when_dataset_is_grouped(self, tmp_path: Path):
         payload = {
             "schema_version": "5",
@@ -367,6 +395,14 @@ class TestGrowthGateDecisionSchema:
             "n_truncated": 0, "n_unknown_completion": 0,
             "n_served_model_mismatch": 0, "by_role": {},
         }
+        ledger.judge_score_summary.return_value = {
+            "n_scores": 0,
+            "n_off_format": 0,
+            "by_class": dict.fromkeys(
+                ("clean", "clamped", "suspected_scale", "non_finite", "unparseable"), 0
+            ),
+            "by_judge": {},
+        }
         with patch("evolution.core.quality_gate.COST_LEDGER", ledger):
             path = write_cost_ceiling_abort(
                 CostCeilingExceeded(10.0, 5.0), output_dir=tmp_path, run_inputs={},
@@ -403,7 +439,8 @@ class TestGrowthGateDecisionSchema:
     def test_provider_abort_payload_keys(self, tmp_path: Path):
         keys = {
             "schema_version", "decision", "reason", "error_type", "stage",
-            "cost_summary", "run_inputs", "lm_integrity", "candidate_preserved",
+            "cost_summary", "run_inputs", "judge_scores", "lm_integrity",
+            "candidate_preserved",
         }
         assert set(self._provider_abort(tmp_path, {"candidate_preserved": False})) == keys
         preserved = self._provider_abort(

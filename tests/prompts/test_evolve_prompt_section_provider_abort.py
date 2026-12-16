@@ -47,7 +47,8 @@ CHANGED = "Save durable facts about the user, always."
 _RECORD_KEYS = {
     "schema_version", "decision", "reason", "error_type", "stage", "decision_signal",
     "cost", "run_inputs", "pr_created", "artifact_type", "target_section",
-    "baseline_chars", "candidate_preserved", "candidate_sha256", "lm_integrity",
+    "baseline_chars", "candidate_preserved", "candidate_sha256", "judge_scores",
+    "lm_integrity",
 }
 
 
