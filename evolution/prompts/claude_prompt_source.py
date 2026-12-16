@@ -9,22 +9,9 @@ deploy the evolved region on ``--apply``.
 from __future__ import annotations
 
 import os
-import tempfile
 from pathlib import Path
 
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomic write — crash mid-write leaves the original intact, never half-written."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=path.suffix)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+from evolution.core.atomic_write import atomic_write_text
 
 
 def _open(section_name: str) -> str:
@@ -82,18 +69,32 @@ class ClaudeCodePromptSource:
 
         When the file or markers are absent, append a fresh delimited block at EOF
         (leaving any existing content intact), so first-time evolution targets a
-        CLAUDE.md that doesn't yet carry the region.
+        CLAUDE.md that doesn't yet carry the region. Line endings follow the file:
+        ``new_text`` is normalized to LF, then written with the region's (or the
+        file's) line ending, so a CRLF file stays CRLF.
         """
-        text = (
-            self.claude_md_path.read_text(encoding="utf-8")
-            if self.claude_md_path.exists()
-            else ""
-        )
+        path = self.claude_md_path
+        if path.exists():
+            with open(path, encoding="utf-8", newline="") as fh:
+                text = fh.read()
+        else:
+            text = ""
         open_m, close_m = _open(section_name), _close(section_name)
+        file_nl = "\r\n" if "\r\n" in text else "\n"
         if open_m in text and close_m in text:
             start, end = self._locate(text, section_name)
-            updated = text[:start] + f"\n{new_text}\n" + text[end:]
+            if text.startswith("\r\n", start):
+                nl = "\r\n"
+            elif text.startswith("\n", start):
+                nl = "\n"
+            else:
+                nl = file_nl
+            body = new_text.replace("\r\n", "\n").replace("\n", nl)
+            updated = text[:start] + nl + body + nl + text[end:]
         else:
-            block = f"{open_m}\n{new_text}\n{close_m}\n"
-            updated = text + ("\n" if text and not text.endswith("\n") else "") + block
-        _atomic_write_text(self.claude_md_path, updated)
+            nl = file_nl
+            body = new_text.replace("\r\n", "\n").replace("\n", nl)
+            lead = nl if text and not text.endswith("\n") else ""
+            updated = text + lead + f"{open_m}{nl}{body}{nl}{close_m}{nl}"
+        Path(os.path.realpath(path)).parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, updated)
