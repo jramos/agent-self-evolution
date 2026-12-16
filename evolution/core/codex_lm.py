@@ -254,13 +254,25 @@ class CodexLM(dspy.LM):
     # forward / aforward override — refresh, then delegate to dspy.LM
     # ------------------------------------------------------------------
 
+    def _with_http_timeout(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        # litellm.responses reads only ``timeout``; its ``request_timeout`` is a
+        # module constant (6000 s), so a role's request_timeout would be ignored.
+        request_timeout = kwargs.get("request_timeout", self.kwargs.get("request_timeout"))
+        if request_timeout is None or "timeout" in kwargs or "timeout" in self.kwargs:
+            return kwargs
+        return {**kwargs, "timeout": request_timeout}
+
     def forward(self, prompt=None, messages=None, **kwargs):  # type: ignore[override]
         self._refresh_if_expiring()
-        return super().forward(prompt=prompt, messages=messages, **kwargs)
+        return super().forward(
+            prompt=prompt, messages=messages, **self._with_http_timeout(kwargs)
+        )
 
     async def aforward(self, prompt=None, messages=None, **kwargs):  # type: ignore[override]
         self._refresh_if_expiring()
-        return await super().aforward(prompt=prompt, messages=messages, **kwargs)
+        return await super().aforward(
+            prompt=prompt, messages=messages, **self._with_http_timeout(kwargs)
+        )
 
 
 # ----------------------------------------------------------------------
