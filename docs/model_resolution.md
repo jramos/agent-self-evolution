@@ -52,7 +52,7 @@ Reflection role specifically: when `--reflection-model` is unset, falls back to 
 
 ## Provider mapping
 
-The Hermes provider name maps to LiteLLM as follows. For each, the framework constructs a `dspy.LM(model_string, **lm_kwargs)` call.
+The Hermes provider name maps to LiteLLM as follows. For a stock provider, `instantiate_lm` builds `dspy.LM(model_string, **lm_kwargs, **role_kwargs)`; Codex and Nous are built by their own factory (see their sections below).
 
 | Hermes `provider` | LiteLLM `model` | `lm_kwargs` | Notes |
 |---|---|---|---|
@@ -156,6 +156,10 @@ The framework reads OAuth credentials from `auth.json credential_pool["openai-co
 
 Refresh is **in-memory only** — the framework does not write back to the Hermes home's `auth.json`. Long evolutions (>30 minutes on a fresh token) need to re-run `hermes auth add openai-codex` if the on-disk store also needs to be refreshed, but each evolve invocation refreshes its own runtime state independently.
 
+No output cap reaches the Codex backend for any role: litellm's Responses path drops `max_tokens`, as Hermes does for that backend, so the judge's 4000 and the proposer's 32000 do not bound Codex output; `--max-cost-usd` still bounds the run, since the ledger prices Codex responses by usage. Each role's `request_timeout` is the HTTP timeout. That includes the credential preflight's probe, so its 10-second timeout applies on Codex as on every other provider; `--no-preflight` skips the probe.
+
+**Response cache.** dspy's cache key leaves out `api_key`, `api_base` and `base_url`, so the same model, prompt and parameters share one cached response across accounts and endpoints, within a run and across runs (disk cache). Codex accounts whose token carries a ChatGPT account id are kept apart by the `ChatGPT-Account-ID` header; opaque-token Codex accounts, Nous accounts and every stock provider share. To avoid reusing responses after switching account or endpoint under the same model id, clear the dspy cache: delete `~/.dspy_cache`, or the directory `DSPY_CACHEDIR` names when it is set.
+
 **What's not supported:** streaming via the Responses endpoint (evolution doesn't stream), Codex-specific reasoning-effort overrides (DSPy's defaults work for gpt-5-class), and tool-call message conversion beyond what DSPy's `_convert_chat_request_to_responses_request` already handles. If a Codex 401 surfaces during a run, the standard auth-error panel renders with the `hermes auth add openai-codex` recovery hint.
 
 ## Nous Portal OAuth + agent_key
@@ -214,9 +218,9 @@ When the `--<role>-model` flag is set, the resolver does not infer `api_base` or
 
 ## Reasoning models
 
-OpenAI o-series models and `gpt-N` models with N >= 5 (dotted or suffixed, judged on the last path segment, so `openrouter/openai/gpt-5.4-mini` counts) accept only the provider-default temperature and spend completion tokens on hidden reasoning. For these, `reasoning_safe_lm_kwargs` drops `temperature` and, when a `max_tokens` is passed, raises it to at least 16000; `gpt-5-chat*` and Azure's `gpt-35*` (gpt-3.5) are exempt, and every other model's arguments pass through unchanged. Dropping a temperature is logged at INFO, once per model. Every `dspy.LM` construction site goes through it, and `instantiate_lm` applies it on both the stock and the factory branch, so Codex's pinned temperature survives a role copy. A rejected parameter is not retried at run time.
+OpenAI o-series models and `gpt-N` models with N >= 5 (dotted or suffixed, judged on the last path segment, so `openrouter/openai/gpt-5.4-mini` counts) accept only the provider-default temperature and spend completion tokens on hidden reasoning. For these, `reasoning_safe_lm_kwargs` drops `temperature` and, when a `max_tokens` is passed, raises it to at least 16000; `gpt-5-chat*` and Azure's `gpt-35*` (gpt-3.5) are exempt, and every other model's arguments pass through unchanged. Dropping a temperature is logged at INFO, once per model. Every LM is built by `instantiate_lm`, which applies it on both the stock and the factory branch, so Codex's pinned temperature survives a role copy. A rejected parameter is not retried at run time.
 
-The session-mining relevance LMs build through `instantiate_lm`, so the Codex and Nous Portal factories apply there. The judge, dataset and proposer roles still build a stock `dspy.LM`, so those two providers are not honoured for them.
+Every role (eval, reflection, judge, dataset generation, the tool and memory-save judges, the session-mining relevance filters and the Tier 4/5 repair proposers) builds through `instantiate_lm`, so the Codex and Nous Portal factories apply to all of them. The judges build an LM per call; per-call instances share the provider's OAuth state, so a refresh made by one is used by the next. Repair proposers come from `build_proposer_lm`, which checks the unpriced-model policy before it builds. `tests/core/test_lm_construction_sites.py` fails on any LM built outside `instantiate_lm`.
 
 ## Cost considerations
 
