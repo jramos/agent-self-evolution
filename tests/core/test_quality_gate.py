@@ -21,8 +21,13 @@ from evolution.core.constraints import ConstraintResult
 from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.lm_timing_callback import CostCeilingExceeded
 from evolution.core import quality_gate
+from evolution.core.hermes_home import HermesHomeError
+from evolution.core.hermes_provider import HermesProviderError
+from evolution.core.auth_check import HermesProviderRateLimitError
 from evolution.core.quality_gate import (
     run_benchmark_hook,
+    try_write_provider_abort,
+    write_provider_abort,
     QUALITY_GATE_PRESETS,
     _check_cl_primary_gate,
     cl_null_false_pass,
@@ -527,3 +532,88 @@ class TestRunBenchmarkHook:
         assert block["reason"] == "command_error"
         assert block["passed"] is False
         assert block["shell"] == "bash -o pipefail"
+
+
+class TestWriteProviderAbort:
+    def test_payload_keys_and_values(self, tmp_path):
+        path = write_provider_abort(
+            HermesProviderError("secret sk-ABC"),
+            stage="post_optimization",
+            output_dir=tmp_path,
+            run_inputs={"a": 1},
+        )
+        rec = json.loads(path.read_text())
+        assert set(rec) == {
+            "schema_version", "decision", "reason", "error_type", "stage",
+            "cost_summary", "run_inputs", "lm_integrity",
+        }
+        assert (
+            rec["schema_version"], rec["decision"], rec["reason"],
+            rec["error_type"], rec["stage"],
+        ) == ("5", "aborted", "provider_abort", "HermesProviderError", "post_optimization")
+        assert "secret" not in path.read_text()
+        assert "sk-ABC" not in path.read_text()
+
+    @pytest.mark.parametrize(
+        "exc, name",
+        [
+            (HermesHomeError("p"), "HermesHomeError"),
+            (HermesProviderRateLimitError("r"), "HermesProviderRateLimitError"),
+        ],
+    )
+    def test_error_type_is_the_class_name(self, tmp_path, exc, name):
+        path = write_provider_abort(
+            exc, stage="preflight", output_dir=tmp_path, run_inputs={}
+        )
+        assert json.loads(path.read_text())["error_type"] == name
+
+    def test_cost_key_moves_the_ledger_summary(self, tmp_path):
+        path = write_provider_abort(
+            HermesProviderError("x"),
+            stage="optimization",
+            output_dir=tmp_path,
+            run_inputs={},
+            cost_key="cost",
+        )
+        rec = json.loads(path.read_text())
+        assert "cost" in rec and "cost_summary" not in rec
+
+    def test_extra_fields_merge(self, tmp_path):
+        path = write_provider_abort(
+            HermesProviderError("x"),
+            stage="optimization",
+            output_dir=tmp_path,
+            run_inputs={},
+            extra_fields={"candidate_preserved": False, "artifact_type": "x"},
+        )
+        rec = json.loads(path.read_text())
+        assert rec["candidate_preserved"] is False
+        assert rec["artifact_type"] == "x"
+
+    def test_console_line_has_no_message(self, tmp_path, capsys):
+        write_provider_abort(
+            HermesProviderError("topsecretmessage"),
+            stage="preflight",
+            output_dir=tmp_path,
+            run_inputs={},
+        )
+        out = capsys.readouterr().out
+        assert "HermesProviderError" in out
+        assert "topsecretmessage" not in out
+
+    def test_try_variant_swallows_a_failed_write(self, tmp_path, monkeypatch, caplog):
+        def raise_oserror(*a, **k):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(quality_gate, "write_gate_decision", raise_oserror)
+        with caplog.at_level("WARNING"):
+            assert (
+                try_write_provider_abort(
+                    HermesProviderError("x"),
+                    stage="preflight",
+                    output_dir=tmp_path,
+                    run_inputs={},
+                )
+                is None
+            )
+        assert any("gate_decision.json" in r.getMessage() for r in caplog.records)
