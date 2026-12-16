@@ -74,7 +74,7 @@ class PromptBackend:
         # silently revert this write.
         with contextlib.ExitStack() as stack:
             try:
-                stack.enter_context(exclusive_target_lock(self.deploy_target.parent))
+                stack.enter_context(exclusive_target_lock(self.deploy_target.resolve().parent))
             except ConcurrentRunError as exc:
                 raise DeployTargetLocked(
                     writer="apply",

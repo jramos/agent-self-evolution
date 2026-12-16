@@ -9,8 +9,10 @@ manifest and before the deploy.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -203,6 +205,36 @@ class TestApplyDeployTarget:
         assert _gate(run_dir)["deploy_target"]["checks"][0]["result"] == "matched"
         with exclusive_target_lock(hermes_tools):
             pass
+
+    def test_hermes_lock_is_taken_on_the_real_file_directory(self, tmp_path: Path):
+        from types import SimpleNamespace
+
+        from evolution.validation import validator
+
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        tools_dir = tmp_path / "tools"
+        tools_dir.mkdir()
+        (real_dir / "search.py").write_text(_HERMES_MODULE)
+        link = tools_dir / "search.py"
+        link.symlink_to(real_dir / "search.py")
+        locked = []
+
+        @contextlib.contextmanager
+        def record(dir_path):
+            locked.append(Path(os.path.realpath(dir_path)))
+            yield
+
+        manifest = MagicMock()
+        manifest.find_tool.return_value = SimpleNamespace(source_location=(link, 1))
+        source = MagicMock()
+        source.apply_evolved.return_value = "applied"
+        with patch.object(validator, "exclusive_target_lock", record):
+            status = evolve_tool._locked_hermes_apply(
+                source, manifest, tools_dir, "search", "new", expected_sha256="x",
+            )
+        assert status == "applied"
+        assert locked == [Path(os.path.realpath(real_dir))]
 
     def test_os_error_recorded_then_reraised(self, temp_manifest: Path, tmp_path: Path):
         run_dir = tmp_path / "run"

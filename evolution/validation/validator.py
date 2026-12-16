@@ -27,11 +27,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from evolution.core.atomic_write import atomic_write_bytes
 from evolution.core.lm_integrity import normalize_model_id
 from evolution.validation.agent_runner import AgentRunner, AgentRunResult, TaskRunContext
 from evolution.validation.artifact_installer import (
     ArtifactInstaller,
-    atomic_write_bytes,
     sha256_of,
 )
 from evolution.validation.report import (
@@ -120,7 +120,9 @@ class ClosedLoopValidator:
         self.layer2_threshold = layer2_threshold
 
     def validate(self, inputs: ValidationInputs) -> ValidationReport:
-        target = self.installer.target_path
+        # A symlinked target is written through the link, so the backup, the
+        # lock and any recovery advice belong to the real file.
+        target = Path(os.path.realpath(self.installer.target_path))
         backup_path = target.with_suffix(target.suffix + _BACKUP_SUFFIX)
         _refuse_if_stale_backup_exists(backup_path, self.installer)
 
@@ -137,7 +139,7 @@ class ClosedLoopValidator:
         )
 
         with exclusive_target_lock(target.parent):
-            atomic_write_bytes(backup_path, target.read_bytes())
+            atomic_write_bytes(backup_path, target.read_bytes(), mode_from=target)
             self.installer.verify_backup(backup_path)
             try:
                 baseline_results = self._run_phase(
@@ -151,7 +153,7 @@ class ClosedLoopValidator:
                     suite_dir=suite_dir,
                 )
             finally:
-                atomic_write_bytes(target, backup_path.read_bytes())
+                atomic_write_bytes(target, backup_path.read_bytes(), mode_from=backup_path)
                 backup_path.unlink(missing_ok=True)
 
         baseline_results, evolved_results, mismatch_notes = abstain_model_mismatches(

@@ -23,6 +23,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional, Protocol
 
+from evolution.core.atomic_write import atomic_write_bytes as _atomic_write_bytes
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.tools.hermes_source import HermesToolSource
 from evolution.tools.tool_source import ToolManifest
@@ -242,7 +243,7 @@ class SkillFileInstaller:
         cache's ``artifact_writer``. We just copy bytes — no parse, no
         splice — since for skills the whole file is the artifact.
         """
-        atomic_write_bytes(self.target_path, artifact_source.read_bytes())
+        _atomic_write_bytes(self.target_path, artifact_source.read_bytes())
         return sha256_of(self.target_path)
 
     def verify_backup(self, backup_path: Path) -> None:
@@ -277,17 +278,24 @@ class ClaudeAppendPromptInstaller:
         # scorer as the skill dir for every task that doesn't name its own.
         self.skills_src: Optional[Path] = skills_src
         self.target_path: Path = workdir / "append_system_prompt.txt"
-        atomic_write_bytes(self.target_path, baseline_text.encode("utf-8"))
+        self._write(baseline_text.encode("utf-8"))
 
     def install(self, artifact_source: Path) -> str:
         """Overwrite ``target_path`` with the candidate's bytes; return its sha256."""
-        atomic_write_bytes(self.target_path, artifact_source.read_bytes())
+        self._write(artifact_source.read_bytes())
         return sha256_of(self.target_path)
 
     def install_text(self, text: str) -> str:
         """Install a candidate given inline text (the GEPA inner-loop splice)."""
-        atomic_write_bytes(self.target_path, text.encode("utf-8"))
+        self._write(text.encode("utf-8"))
         return sha256_of(self.target_path)
+
+    def _write(self, data: bytes) -> None:
+        # The helper keeps an existing file's mode, so a file that is already
+        # there (a reused workdir, or one chmodded since) is made private first.
+        if self.target_path.exists():
+            os.chmod(self.target_path, 0o600)
+        _atomic_write_bytes(self.target_path, data, new_file_mode=0o600)
 
     def verify_backup(self, backup_path: Path) -> None:
         """Append-prompts are UTF-8 text; reject empty or non-UTF-8 backups."""
@@ -304,22 +312,6 @@ class ClaudeAppendPromptInstaller:
 
 def sha256_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Atomic file write — same primitive HermesToolSource uses internally.
-    Crash mid-write leaves the original file intact (or absent), never
-    half-written.
-    """
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=path.suffix)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def verify_python_parses(path: Path) -> None:

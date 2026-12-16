@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1061,6 +1062,44 @@ class TestDeployAutomation:
             source, "evolved body\n", expected_sha256=text_sha256("original body\n"),
         ) == "applied"
         assert source.read_text() == "evolved body\n"
+
+    @pytest.mark.parametrize("want", [0o644, 0o755])
+    def test_apply_keeps_mode(self, tmp_path: Path, want: int):
+        source = tmp_path / "skills" / "demo" / "SKILL.md"
+        source.parent.mkdir(parents=True)
+        source.write_text("original body\n")
+        source.chmod(want)
+
+        assert _apply_in_place(
+            source, "evolved body\n", expected_sha256=text_sha256("original body\n"),
+        ) == "applied"
+        assert oct(stat.S_IMODE(source.stat().st_mode)) == oct(want)
+
+    def test_apply_keeps_setgid_bit(self, tmp_path: Path):
+        source = tmp_path / "SKILL.md"
+        source.write_text("original body\n")
+        source.chmod(0o2755)
+        if stat.S_IMODE(source.stat().st_mode) != 0o2755:
+            pytest.skip("host does not keep the setgid bit")
+
+        assert _apply_in_place(
+            source, "evolved body\n", expected_sha256=text_sha256("original body\n"),
+        ) == "applied"
+        assert oct(stat.S_IMODE(source.stat().st_mode)) == oct(0o2755)
+
+    def test_apply_through_a_symlinked_skill_md(self, tmp_path: Path):
+        real = tmp_path / "store" / "SKILL.md"
+        real.parent.mkdir()
+        real.write_text("original body\n")
+        link = tmp_path / "skills" / "demo" / "SKILL.md"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real)
+
+        assert _apply_in_place(
+            link, "evolved body\n", expected_sha256=text_sha256("original body\n"),
+        ) == "applied"
+        assert link.is_symlink()
+        assert real.read_text() == "evolved body\n"
 
     def test_apply_skips_claude_code_cache(self, tmp_path: Path):
         cache_path = (

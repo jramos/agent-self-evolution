@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1331,3 +1333,156 @@ class TestAbstainModelMismatches:
         baseline = [self._result("t1", "a")]
         evolved = [self._result("t1", "a")]
         assert abstain_model_mismatches(baseline, evolved, reps=2)[2] == []
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+class _ChmodingInstaller(_StubInstaller):
+    def install(self, artifact_source: Path) -> str:
+        self.target_path.chmod(0o600)
+        return super().install(artifact_source)
+
+
+class _ModeRecordingRunner:
+    def __init__(self, backup: Path):
+        self.backup = backup
+        self.recorded: list[int] = []
+
+    def run(self, ctx: TaskRunContext) -> AgentRunResult:
+        self.recorded.append(_mode(self.backup))
+        return AgentRunResult(
+            tool_calls_seq=[], final_text_tail="ok",
+            duration_seconds=0.1, model_name="test-model",
+        )
+
+
+class _RaisingRunner:
+    def run(self, ctx: TaskRunContext) -> AgentRunResult:
+        raise RuntimeError("boom")
+
+
+class TestRestoreKeepsMode:
+    def _run(self, tmp_path, *, installer_cls=_StubInstaller, runner=None):
+        target = tmp_path / "tool.py"
+        target.write_text("# original\n")
+        baseline = tmp_path / "baseline.py"
+        baseline.write_text("# baseline\n")
+        evolved = tmp_path / "evolved.py"
+        evolved.write_text("# evolved\n")
+        suite = _write_suite(tmp_path, [
+            {"task_id": "t1", "user_message": "do",
+             "expected_tools": ["patch"], "forbidden_tools": []},
+            {"task_id": "t2", "user_message": "do",
+             "expected_tools": ["patch"], "forbidden_tools": []},
+        ])
+        return target, ValidationInputs(
+            tool_name="patch", suite=suite,
+            baseline_artifact=baseline, evolved_artifact=evolved,
+        ), installer_cls(target)
+
+    @pytest.mark.parametrize("want", [0o644, 0o755])
+    def test_restore_keeps_mode(self, tmp_path, want):
+        target, inputs, installer = self._run(tmp_path)
+        target.chmod(want)
+        runner = _ScriptedRunner(target, {})
+        ClosedLoopValidator(installer, runner).validate(inputs)
+        assert oct(_mode(target)) == oct(want)
+        assert target.read_bytes() == b"# original\n"
+
+    def test_restore_keeps_mode_when_runner_raises(self, tmp_path):
+        target, inputs, installer = self._run(tmp_path)
+        target.chmod(0o644)
+        with pytest.raises(RuntimeError, match="boom"):
+            ClosedLoopValidator(installer, _RaisingRunner()).validate(inputs)
+        assert oct(_mode(target)) == oct(0o644)
+        assert target.read_bytes() == b"# original\n"
+
+    def test_backup_of_private_target_is_private(self, tmp_path, set_umask):
+        set_umask(0o022)
+        target, inputs, installer = self._run(tmp_path)
+        target.chmod(0o600)
+        backup = target.with_suffix(".py.cl_backup")
+        runner = _ModeRecordingRunner(backup)
+        ClosedLoopValidator(installer, runner).validate(inputs)
+        assert set(runner.recorded) == {0o600}
+        assert not backup.exists()
+        assert oct(_mode(target)) == oct(0o600)
+
+    def test_restore_undoes_a_mid_run_mode_change(self, tmp_path):
+        target, inputs, installer = self._run(
+            tmp_path, installer_cls=_ChmodingInstaller,
+        )
+        target.chmod(0o644)
+        ClosedLoopValidator(installer, _ScriptedRunner(target, {})).validate(inputs)
+        assert oct(_mode(target)) == oct(0o644)
+
+
+class _BackupLocationRunner:
+    def __init__(self, real_dir: Path, link_dir: Path, name: str):
+        self.real_backup = real_dir / f"{name}.cl_backup"
+        self.link_backup = link_dir / f"{name}.cl_backup"
+        self.seen: list[tuple[bool, bool]] = []
+
+    def run(self, ctx: TaskRunContext) -> AgentRunResult:
+        self.seen.append((self.real_backup.exists(), self.link_backup.exists()))
+        return AgentRunResult(
+            tool_calls_seq=[], final_text_tail="ok",
+            duration_seconds=0.1, model_name="test-model",
+        )
+
+
+class TestSymlinkedTarget:
+    def _layout(self, tmp_path):
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        link_dir = tmp_path / "links"
+        link_dir.mkdir()
+        real = real_dir / "tool.py"
+        real.write_text("# original\n")
+        real.chmod(0o644)
+        link = link_dir / "tool.py"
+        link.symlink_to(real)
+        baseline = tmp_path / "baseline.py"
+        baseline.write_text("# baseline\n")
+        evolved = tmp_path / "evolved.py"
+        evolved.write_text("# evolved\n")
+        suite = _write_suite(tmp_path, [
+            {"task_id": "t1", "user_message": "do",
+             "expected_tools": ["patch"], "forbidden_tools": []},
+            {"task_id": "t2", "user_message": "do",
+             "expected_tools": ["patch"], "forbidden_tools": []},
+        ])
+        inputs = ValidationInputs(
+            tool_name="patch", suite=suite,
+            baseline_artifact=baseline, evolved_artifact=evolved,
+        )
+        return real_dir, link_dir, real, link, inputs
+
+    def test_backup_and_lock_sit_next_to_the_real_file(self, tmp_path):
+        real_dir, link_dir, real, link, inputs = self._layout(tmp_path)
+        runner = _BackupLocationRunner(real_dir, link_dir, "tool.py")
+        ClosedLoopValidator(_StubInstaller(link), runner).validate(inputs)
+        assert runner.seen and set(runner.seen) == {(True, False)}
+        assert (real_dir / ".cl_validation.lock").exists()
+        assert not (link_dir / ".cl_validation.lock").exists()
+        assert link.is_symlink()
+        assert Path(os.path.realpath(link)) == Path(os.path.realpath(real))
+        assert real.read_bytes() == b"# original\n"
+        assert oct(_mode(real)) == oct(0o644)
+        assert not runner.real_backup.exists()
+
+    def test_stale_backup_next_to_the_real_file_is_refused(self, tmp_path):
+        from evolution.validation.validator import StaleBackupError
+
+        real_dir, link_dir, real, link, inputs = self._layout(tmp_path)
+        stale = real_dir / "tool.py.cl_backup"
+        stale.write_text("# stale\n")
+        with pytest.raises(StaleBackupError) as exc:
+            ClosedLoopValidator(
+                _StubInstaller(link), _ScriptedRunner(link, {})
+            ).validate(inputs)
+        real_path = os.path.realpath(real)
+        assert f"mv {real_path}.cl_backup {real_path}\n" in str(exc.value)
+        assert link.is_symlink()

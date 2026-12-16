@@ -149,13 +149,13 @@ class TestApply:
         real_replace = os.replace
 
         def _replace(src, dst, *args, **kwargs):
-            if Path(dst) == skill_md:
+            if Path(dst).resolve() == skill_md.resolve():
                 raise OSError("disk")
             return real_replace(src, dst, *args, **kwargs)
 
         gate_spy = MagicMock(wraps=quality_gate.write_gate_decision)
         with patch.object(evolve_skill, "write_gate_decision", gate_spy), \
-                patch("evolution.skills.evolve_skill.os.replace", side_effect=_replace), \
+                patch("evolution.core.atomic_write.os.replace", side_effect=_replace), \
                 pytest.raises(OSError, match="disk"):
             _deploy(rich_skill_dir, extra_kwargs=_apply_kwargs())
 

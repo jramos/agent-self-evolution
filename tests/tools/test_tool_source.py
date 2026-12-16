@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import stat
 from pathlib import Path
 
 import pytest
@@ -192,8 +193,6 @@ class TestMCPManifestSourceApplyEvolved:
         assert after.get("_evolution_metadata") == before.get("_evolution_metadata")
 
     def test_apply_evolved_writes_atomically_on_failure(self, tmp_path: Path, monkeypatch):
-        import evolution.tools.tool_source as ts_mod
-
         src = FIXTURES / "multiple_tools.json"
         dst = tmp_path / "manifest.json"
         dst.write_text(src.read_text())
@@ -203,7 +202,7 @@ class TestMCPManifestSourceApplyEvolved:
         def boom(src_path, dst_path):
             raise OSError("simulated replace failure")
 
-        monkeypatch.setattr(ts_mod.os, "replace", boom)
+        monkeypatch.setattr("evolution.core.atomic_write.os.replace", boom)
 
         source = MCPManifestSource(tmp_path)
         manifest = source.find_manifest(dst)
@@ -246,6 +245,52 @@ class TestMCPManifestSourceApplyEvolved:
         assert new_mode == original_mode, (
             f"permissions clobbered: was {oct(original_mode)}, became {oct(new_mode)}"
         )
+
+    @staticmethod
+    def _apply_to(dst: Path, root: Path) -> None:
+        source = MCPManifestSource(root)
+        manifest = source.find_manifest(dst)
+        assert source.apply_evolved(
+            source_path=dst,
+            target_tool="search_files",
+            new_description="Replacement.",
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
+
+    @pytest.mark.parametrize("want", [0o644, 0o755])
+    def test_apply_evolved_keeps_mode(self, tmp_path: Path, want: int):
+        dst = tmp_path / "manifest.json"
+        dst.write_text((FIXTURES / "multiple_tools.json").read_text())
+        dst.chmod(want)
+
+        self._apply_to(dst, tmp_path)
+
+        assert oct(stat.S_IMODE(dst.stat().st_mode)) == oct(want)
+
+    def test_apply_evolved_keeps_setgid_bit(self, tmp_path: Path):
+        dst = tmp_path / "manifest.json"
+        dst.write_text((FIXTURES / "multiple_tools.json").read_text())
+        dst.chmod(0o2755)
+        if stat.S_IMODE(dst.stat().st_mode) != 0o2755:
+            pytest.skip("host does not keep the setgid bit")
+
+        self._apply_to(dst, tmp_path)
+
+        assert oct(stat.S_IMODE(dst.stat().st_mode)) == oct(0o2755)
+
+    def test_apply_evolved_through_a_symlinked_manifest(self, tmp_path: Path):
+        real = tmp_path / "real" / "manifest.json"
+        real.parent.mkdir()
+        real.write_text((FIXTURES / "multiple_tools.json").read_text())
+        link = tmp_path / "manifest.json"
+        link.symlink_to(real)
+
+        self._apply_to(link, tmp_path)
+
+        assert link.is_symlink()
+        reparsed = json.loads(real.read_text())
+        entry = next(t for t in reparsed["tools"] if t["name"] == "search_files")
+        assert entry["description"] == "Replacement."
 
 
 class TestResolveSourceDispatch:

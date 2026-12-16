@@ -27,12 +27,12 @@ import logging
 import re
 from pathlib import Path
 
+from evolution.core.atomic_write import atomic_write_bytes
 from evolution.core.deploy_target import DeployTargetChanged, require_unchanged
 from evolution.tools.tool_source import (
     ApplyStatus,
     ToolEntry,
     ToolManifest,
-    _atomic_write_bytes,
     _plugin_cache_status,
     selector_surface_text,
 )
@@ -231,7 +231,7 @@ class HermesToolSource:
                 f"as Python ({exc}). Original file untouched."
             ) from exc
 
-        _atomic_write_bytes(file_path, new_bytes)
+        atomic_write_bytes(file_path, new_bytes)
 
     # ------------------------------------------------------------------
     # Internals
