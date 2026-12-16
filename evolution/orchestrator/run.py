@@ -37,9 +37,6 @@ from evolution.orchestrator.spec import PhaseSpec, RunSpec
 logger = logging.getLogger(__name__)
 
 _HALT_STATUSES = {"failed", "aborted"}
-# A phase is "done" for --resume only if it produced a real verdict. failed /
-# aborted phases (and dry-run "skipped" rows) are re-run — resuming a crashed
-# run should retry the phase that crashed, not skip it.
 _RESUME_DONE_STATUSES = {"passed", "denied"}
 
 
@@ -84,6 +81,8 @@ def reconcile(gate: dict | None, exit_code: int) -> tuple[str, str]:
         # The gate passed but the requested write did not land: halts under
         # --stop-on-error; rerun on resume.
         return "failed", decision
+    if _pr_failed(gate.get("pr_created")):
+        return "failed", decision
     return "passed", decision  # deploy | reject | dry_run
 
 
@@ -98,8 +97,34 @@ def _deploy_write_failed(block: object) -> bool:
     return any(isinstance(c, dict) and c.get("result") == "error" for c in checks)
 
 
+def _pr_failed(block: object) -> bool:
+    return isinstance(block, dict) and block.get("status") == "failed"
+
+
+def _pr_fields(gate: dict | None) -> dict:
+    block = gate.get("pr_created") if isinstance(gate, dict) else None
+    block = block if isinstance(block, dict) else {}
+
+    def text(key: str) -> str | None:
+        value = block.get(key)
+        return value if isinstance(value, str) else None
+
+    return {"pr_status": text("status"), "pr_pushed": text("pushed"),
+            "pr_branch": text("branch")}
+
+
+def _resume_done(row: dict) -> bool:
+    """A phase is done for --resume once it produced a real verdict. A phase
+    whose PR failed is also done: re-running it would delete the run dir that
+    holds the kept artifacts and spend a full evolution on a different
+    candidate. Every other failed or aborted phase (and dry-run row) re-runs."""
+    status = row.get("status")
+    return status in _RESUME_DONE_STATUSES or (
+        status == "failed" and row.get("pr_status") == "failed")
+
+
 def _row(*, run_id, spec_index, ps: PhaseSpec, status, decision, exit_code,
-         run_dir, argv, started_at, ended_at, error) -> dict:
+         run_dir, argv, started_at, ended_at, error, gate: dict | None = None) -> dict:
     return {
         "schema_version": HISTORY_SCHEMA_VERSION,
         "run_id": run_id,
@@ -115,6 +140,7 @@ def _row(*, run_id, spec_index, ps: PhaseSpec, status, decision, exit_code,
         "started_at": started_at,
         "ended_at": ended_at,
         "error": error,
+        **_pr_fields(gate),
     }
 
 
@@ -140,7 +166,7 @@ def run_pipeline(
     rows: list[dict] = []
     if resume:
         done = {k: v for k, v in load_done(ledger).items()
-                if v.get("status") in _RESUME_DONE_STATUSES}
+                if _resume_done(v)}
         rows = sorted(done.values(), key=lambda r: r["spec_index"])
     stopped_early = False
 
@@ -151,6 +177,9 @@ def run_pipeline(
         eff = PhaseSpec(ps.phase, ps.name, {**spec.defaults, **ps.args}, ps.create_pr)
         key = row_key({"spec_index": spec_index, "phase": ps.phase, "name": ps.name})
         if resume and key in done:
+            if done[key].get("status") == "failed":
+                logger.info("PR not opened for %s/%s; not re-run; retry it by hand from %s",
+                            ps.phase, ps.name, done[key].get("run_dir"))
             continue
 
         run_dir = adapter.output_dir(eff, run_root)
@@ -188,7 +217,8 @@ def run_pipeline(
 
         row = _row(run_id=run_id, spec_index=spec_index, ps=eff, status=status,
                    decision=decision, exit_code=exit_code, run_dir=run_dir, argv=argv,
-                   started_at=started_at, ended_at=clock().isoformat(), error=error)
+                   started_at=started_at, ended_at=clock().isoformat(), error=error,
+                   gate=gate)
         rows.append(row)
         append_row(ledger, row)
 
