@@ -13,6 +13,7 @@ All tests mock LiteLLM and DSPy — no network.
 
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 import pytest
@@ -28,6 +29,7 @@ class TestPreflightWiring:
         and before any GEPA setup. Easiest pin: preflight raises a
         sentinel error, and we assert no GEPA code ran."""
         monkeypatch.setenv("ANTHROPIC_API_KEY", "ant-key")
+        monkeypatch.chdir(tmp_path)
 
         with patch("evolution.skills.evolve_skill._preflight_lm_credentials") as mock_preflight, \
              patch("evolution.core.config.discover_skill_sources") as mock_discover, \
@@ -127,6 +129,7 @@ class TestTopLevelCatch:
         """The user-facing failure mode: stale Hermes credential. CLI
         should NOT dump a Python traceback — should render a Rich error
         panel with the actionable message and exit 2."""
+        monkeypatch.chdir(tmp_path)
         monkeypatch.setenv("ANTHROPIC_API_KEY", "ant-key")
         with patch("evolution.skills.evolve_skill._preflight_lm_credentials") as mock_preflight, \
              patch("evolution.core.config.discover_skill_sources") as mock_discover, \
@@ -158,12 +161,18 @@ class TestTopLevelCatch:
             )
 
             assert result.exit_code == 2
-            # The actionable command must reach the user.
-            assert "hermes auth add anthropic" in result.output
+            # The module-level console fixes its width at import, so assert a
+            # fragment short enough to survive panel wrapping.
+            assert "add anthropic" in result.output
             assert "Authentication" in result.output
             assert "Hermes home" not in result.output
             # And no Python traceback should appear.
             assert "Traceback" not in result.output
+
+        gates = list((tmp_path / "output" / "fake_skill").glob("*/gate_decision.json"))
+        assert len(gates) == 1
+        payload = json.loads(gates[0].read_text())
+        assert (payload["reason"], payload["stage"]) == ("provider_abort", "preflight")
 
 
 class TestMIPROv2FallbackExclusion:

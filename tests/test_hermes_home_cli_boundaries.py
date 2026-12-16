@@ -235,7 +235,8 @@ def test_closed_loop_cache_build_refuses_before_gepa(builder, tmp_path, suite_pa
             )
 
 
-def test_evolve_skill_closed_loop_refused_profile_exits_cleanly(tmp_path, suite_path):
+def test_evolve_skill_closed_loop_refused_profile_exits_cleanly(tmp_path, suite_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     fake_builder = MagicMock()
     fake_builder.generate.return_value = EvalDataset(
         train=_examples(30), val=_examples(10), holdout=_examples(10)

@@ -78,6 +78,7 @@ from evolution.core.quality_gate import (
     resolve_floor_fallback,
     resolve_proposer_mode,
     run_benchmark_hook,
+    try_write_provider_abort,
     write_artifact,
     write_cl_baseline_incomplete_abort,
     write_cost_ceiling_abort,
@@ -1081,6 +1082,7 @@ def evolve(
     root_logger = logging.getLogger()
     root_logger.addHandler(file_handler)
     evolved_full: Optional[str] = None
+    stage = "preflight"
 
     def _abort_run_inputs() -> dict[str, Any]:
         return build_run_inputs(
@@ -1549,6 +1551,7 @@ def evolve(
                 mode=proposer_mode,
             )
 
+            stage = "optimization"
             optimized_module, optimizer_name = _build_optimizer_and_compile(
                 baseline_module=baseline_module,
                 trainset=trainset,
@@ -1629,6 +1632,7 @@ def evolve(
 
             evolved_body = optimized_module.skill_text
             evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
+            stage = "post_optimization"
 
             candidate_unchanged = _is_unchanged_candidate(
                 skill["frontmatter"], skill["body"], evolved_full,
@@ -2695,7 +2699,24 @@ def evolve(
                 if isinstance(held, DeployRefused):
                     held.run_dir = output_dir
                 raise held
-        except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
+        except (HermesHomeError, HermesProviderError) as exc:
+            logger.error("Run stopped: %s", exc)
+            try:
+                abort_inputs = _abort_run_inputs()
+            except Exception as err:
+                abort_inputs = None
+                logger.warning(
+                    "Could not build run inputs for the abort record: %s: %s",
+                    type(err).__name__, err,
+                )
+            preserved_fields = _preserve_candidate(output_dir, skill, evolved_full)
+            if abort_inputs is not None:
+                try_write_provider_abort(
+                    exc, stage=stage, output_dir=output_dir, run_inputs=abort_inputs,
+                    extra_fields=preserved_fields,
+                )
+            raise
+        except UnpricedModelRefused as exc:
             logger.error("Run stopped: %s", exc)
             raise
         except CostCeilingExceeded as exc:
