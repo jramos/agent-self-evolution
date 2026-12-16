@@ -40,7 +40,12 @@ from evolution.core.holdout_eval import HoldoutIncomplete
 from evolution.core.split_snapshot import RecordedSplit, SplitDriftError, split_drift
 from evolution.core.deletion_report import build_deletion_report
 from evolution.core.lm_timing_callback import CostCeilingExceeded
-from evolution.core.quality_gate import write_cl_baseline_incomplete_abort, write_cost_ceiling_abort
+from evolution.core.hermes_provider import HermesProviderError
+from evolution.core.quality_gate import (
+    write_cl_baseline_incomplete_abort,
+    write_cost_ceiling_abort,
+    write_provider_abort,
+)
 from evolution.core.regression_guard import evaluate_regression_guard
 from evolution.skills.knee_point import CandidatePick
 from tests.core.test_holdout_eval import RaiseOnRow, examples as holdout_rows
@@ -385,6 +390,26 @@ class TestGrowthGateDecisionSchema:
         loaded = self._cost_abort(tmp_path, {"candidate_preserved": False})
         assert loaded["candidate_preserved"] is False
         assert "candidate_sha256" not in loaded
+
+    @staticmethod
+    def _provider_abort(tmp_path: Path, extra_fields: dict) -> dict:
+        path = write_provider_abort(
+            HermesProviderError("x"), stage="post_optimization", output_dir=tmp_path,
+            run_inputs={}, extra_fields=extra_fields,
+        )
+        return json.loads(path.read_text())
+
+    def test_provider_abort_payload_keys(self, tmp_path: Path):
+        keys = {
+            "schema_version", "decision", "reason", "error_type", "stage",
+            "cost_summary", "run_inputs", "lm_integrity", "candidate_preserved",
+        }
+        assert set(self._provider_abort(tmp_path, {"candidate_preserved": False})) == keys
+        preserved = self._provider_abort(
+            tmp_path, {"candidate_preserved": True, "candidate_sha256": "ab" * 32},
+        )
+        assert set(preserved) == keys | {"candidate_sha256"}
+        assert (preserved["schema_version"], preserved["reason"]) == ("5", "provider_abort")
 
 
 class TestRunInputsBlock:

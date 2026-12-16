@@ -467,6 +467,67 @@ def write_cost_ceiling_abort(
     return write_gate_decision(output_dir, payload)
 
 
+def write_provider_abort(
+    exc: BaseException,
+    *,
+    stage: str,
+    output_dir: Path,
+    run_inputs: dict[str, Any] | None,
+    extra_fields: dict[str, Any] | None = None,
+    schema_version: str = "5",
+    cost_key: str = "cost_summary",
+) -> Path:
+    """Write a ``decision="aborted"`` gate_decision for a provider or Hermes home error.
+
+    The record and this writer's own console line carry the exception class
+    name only: provider error bodies can echo key fragments.
+    """
+    error_type = type(exc).__name__
+    _console.print(
+        f"\n[bold red]✗ Aborting: provider error ({error_type})[/bold red]"
+    )
+    payload: dict[str, Any] = {
+        "schema_version": schema_version,
+        "decision": "aborted",
+        "reason": "provider_abort",
+        "error_type": error_type,
+        "stage": stage,
+        cost_key: COST_LEDGER.summary(),
+        "run_inputs": run_inputs,
+    }
+    if extra_fields:
+        payload.update(extra_fields)
+    return write_gate_decision(output_dir, payload)
+
+
+def try_write_provider_abort(
+    exc: BaseException,
+    *,
+    stage: str,
+    output_dir: Path,
+    run_inputs: dict[str, Any] | None,
+    extra_fields: dict[str, Any] | None = None,
+    schema_version: str = "5",
+    cost_key: str = "cost_summary",
+) -> Path | None:
+    """``write_provider_abort`` that logs and returns None when the write fails."""
+    try:
+        return write_provider_abort(
+            exc,
+            stage=stage,
+            output_dir=output_dir,
+            run_inputs=run_inputs,
+            extra_fields=extra_fields,
+            schema_version=schema_version,
+            cost_key=cost_key,
+        )
+    except Exception as err:
+        logger.warning(
+            "Could not write gate_decision.json: %s: %s", type(err).__name__, err
+        )
+        return None
+
+
 def write_holdout_incomplete_abort(
     exc: HoldoutIncomplete,
     *,

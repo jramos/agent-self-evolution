@@ -103,6 +103,7 @@ from evolution.core.quality_gate import (
     resolve_proposer_mode,
     run_benchmark_hook,
     text_unchanged,
+    try_write_provider_abort,
     write_artifact,
     write_cl_baseline_incomplete_abort,
     write_cost_ceiling_abort,
@@ -515,6 +516,41 @@ def _manifest_text(manifest: ToolManifest) -> str:
     return json.dumps(_manifest_to_dict(manifest), indent=2) + "\n"
 
 
+def _preserve_candidate(
+    output_dir: Path,
+    manifest: ToolManifest,
+    tool_name: str,
+    baseline_description: str,
+    evolved_description: Optional[str],
+) -> dict[str, Any]:
+    """Save the optimized description, with new credentials redacted, for an aborted run.
+
+    Only a description that differs from the baseline is written, so a stale
+    ``evolved_FAILED.json`` is never overwritten by an unchanged run.
+    Returns ``{"candidate_preserved": False}``, or ``{"candidate_preserved":
+    True, "candidate_sha256": <hash of this write>}``.
+    """
+    failed_path = output_dir / "evolved_FAILED.json"
+    try:
+        if evolved_description is None or text_unchanged(
+            baseline_description, evolved_description,
+        ):
+            return {"candidate_preserved": False}
+        failed_manifest = manifest.replace_description(
+            tool_name,
+            redact_new_credentials(evolved_description, baseline_description),
+        )
+        digest = write_artifact(failed_path, _manifest_text(failed_manifest))
+    except Exception as write_err:
+        logger.warning(
+            "Could not save %s: %s: %s",
+            failed_path, type(write_err).__name__, write_err,
+        )
+        return {"candidate_preserved": False}
+    console.print(f"  Saved optimized candidate to {failed_path}")
+    return {"candidate_preserved": True, "candidate_sha256": digest}
+
+
 def evolve(
     tool_name: str,
     manifest_path: Path,
@@ -644,6 +680,25 @@ def evolve(
     root_logger = logging.getLogger()
     root_logger.addHandler(file_handler)
     evolved_description: Optional[str] = None
+    run_inputs: Optional[dict] = None
+    stage = "preflight"
+
+    def _abort_run_inputs() -> dict[str, Any]:
+        # The abort can fire before the deploy path has built run_inputs.
+        return run_inputs or build_run_inputs(
+            config=config,
+            iterations=iterations,
+            optimizer_model=optimizer_model,
+            quality_gate_preset=quality_gate,
+            eval_source=eval_source,
+            gepa_acceptance=config.gepa_acceptance,
+            create_pr=create_pr_flag,
+            fitness_profile=fitness_profile,
+            enable_confusable_bucket=config.enable_confusable_bucket,
+            regression_guard=regression_guard if closed_loop_suite_path is not None else None,
+            regression_guard_reps=regression_guard_reps if regression_guard else None,
+        )
+
     try:
         try:
             register_litellm_failure_callback()
@@ -1066,6 +1121,7 @@ def evolve(
                 reflection_minibatch_size=config.reflection_minibatch_size,
                 gepa_kwargs={"acceptance_criterion": config.gepa_acceptance},
             )
+            stage = "optimization"
             optimized_module = optimizer.compile(
                 baseline_module, trainset=trainset, valset=valset,
             )
@@ -1110,6 +1166,7 @@ def evolve(
                 )
             else:
                 evolved_description = optimized_module.description_text
+            stage = "post_optimization"
 
             console.print("\n[bold]Validating evolved description (static checks)[/bold]")
             static_constraints = validator.validate_candidate_static(
@@ -2008,53 +2065,43 @@ def evolve(
                     held.run_dir = output_dir
                 raise held
             return metrics
-        except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
+        except (HermesHomeError, HermesProviderError) as exc:
+            logger.error("Run stopped: %s", exc)
+            try:
+                abort_inputs = _abort_run_inputs()
+            except Exception as err:
+                abort_inputs = None
+                logger.warning(
+                    "Could not build run inputs for the abort record: %s: %s",
+                    type(err).__name__, err,
+                )
+            preserved_fields = _preserve_candidate(
+                output_dir, manifest, tool_name, baseline_description, evolved_description,
+            )
+            if abort_inputs is not None:
+                try_write_provider_abort(
+                    exc,
+                    stage=stage,
+                    output_dir=output_dir,
+                    run_inputs=abort_inputs,
+                    extra_fields={
+                        "artifact_type": "tool_description",
+                        "target_tool": tool_name,
+                        **preserved_fields,
+                    },
+                )
+            raise
+        except UnpricedModelRefused as exc:
             logger.error("Run stopped: %s", exc)
             raise
         except CostCeilingExceeded as exc:
-            # Abort may fire before `run_inputs` is built in the deploy path;
-            # fall back to a minimal equivalent so gate_decision.json is still useful.
-            run_inputs_for_abort = locals().get("run_inputs") or build_run_inputs(
-                config=config,
-                iterations=iterations,
-                optimizer_model=optimizer_model,
-                quality_gate_preset=quality_gate,
-                eval_source=eval_source,
-                gepa_acceptance=config.gepa_acceptance,
-                create_pr=create_pr_flag,
-                fitness_profile=fitness_profile,
-                enable_confusable_bucket=config.enable_confusable_bucket,
-                regression_guard=regression_guard if closed_loop_suite_path is not None else None,
-                regression_guard_reps=regression_guard_reps if regression_guard else None,
+            preserved_fields = _preserve_candidate(
+                output_dir, manifest, tool_name, baseline_description, evolved_description,
             )
-            preserved_fields: dict[str, Any] = {"candidate_preserved": False}
-            failed_path = output_dir / "evolved_FAILED.json"
-            try:
-                if evolved_description is not None and not text_unchanged(
-                    baseline_description, evolved_description,
-                ):
-                    failed_manifest = manifest.replace_description(
-                        tool_name,
-                        redact_new_credentials(evolved_description, baseline_description),
-                    )
-                    preserved_fields = {
-                        "candidate_preserved": True,
-                        "candidate_sha256": write_artifact(
-                            failed_path, _manifest_text(failed_manifest),
-                        ),
-                    }
-            except Exception as write_err:
-                logger.warning(
-                    "Could not save %s: %s: %s",
-                    failed_path, type(write_err).__name__, write_err,
-                )
-            else:
-                if preserved_fields["candidate_preserved"]:
-                    console.print(f"  Saved optimized candidate to {failed_path}")
             write_cost_ceiling_abort(
                 exc,
                 output_dir=output_dir,
-                run_inputs=run_inputs_for_abort,
+                run_inputs=_abort_run_inputs(),
                 extra_fields={
                     "artifact_type": "tool_description",
                     "target_tool": tool_name,

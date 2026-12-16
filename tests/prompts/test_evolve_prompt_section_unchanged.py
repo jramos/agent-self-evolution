@@ -22,6 +22,7 @@ import pytest
 
 from evolution.core.lm_timing_callback import CostCeilingExceeded
 from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
+from evolution.prompts import evolve_prompt_section as evolve_prompt_section_module
 from evolution.prompts.evolve_prompt_section import evolve_prompt_section
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.prompts.prompt_module import _render_instructions
@@ -996,3 +997,107 @@ class TestUnwritableLedgerKeepsPromptVerdicts:
         )
         assert blocked["holdout_looks"]["ledger_error"] == "IsADirectoryError"
         assert (blocked["decision"], blocked["reason"]) == (free["decision"], free["reason"])
+
+
+def test_preserve_candidate_writes_and_hashes(tmp_path: Path):
+    out = evolve_prompt_section_module._preserve_candidate(tmp_path, _BASELINE, "Evolved.")
+    saved = (tmp_path / "evolved_section.txt").read_bytes()
+    assert (tmp_path / "baseline_section.txt").read_text() == _BASELINE
+    assert out == {"candidate_preserved": True, "candidate_sha256": hashlib.sha256(saved).hexdigest()}
+
+
+def test_preserve_candidate_unchanged_or_missing_writes_nothing(tmp_path: Path):
+    (tmp_path / "evolved_section.txt").write_text("STALE")
+    assert evolve_prompt_section_module._preserve_candidate(
+        tmp_path, _BASELINE, _BASELINE,
+    ) == {"candidate_preserved": False}
+    assert evolve_prompt_section_module._preserve_candidate(
+        tmp_path, _BASELINE, None,
+    ) == {"candidate_preserved": False}
+    assert (tmp_path / "evolved_section.txt").read_text() == "STALE"
+    assert not (tmp_path / "baseline_section.txt").exists()
+
+
+@pytest.mark.parametrize("failing", ["baseline_section.txt", "evolved_section.txt"])
+def test_preserve_candidate_failed_write_names_the_failing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    failing: str,
+):
+    real = evolve_prompt_section_module.write_artifact
+
+    def write_artifact(path: Path, text: str) -> str:
+        if path.name == failing:
+            raise OSError("disk full")
+        return real(path, text)
+
+    monkeypatch.setattr(evolve_prompt_section_module, "write_artifact", write_artifact)
+    with caplog.at_level("WARNING", logger=evolve_prompt_section_module.logger.name):
+        out = evolve_prompt_section_module._preserve_candidate(tmp_path, _BASELINE, "Evolved.")
+    assert out == {"candidate_preserved": False}
+    assert any(
+        failing in r.getMessage() and "disk full" in r.getMessage() for r in caplog.records
+    )
+    if failing == "baseline_section.txt":
+        assert not (tmp_path / "evolved_section.txt").exists()
+
+
+class TestGuardedRunBlock:
+    def _fn(self):
+        import ast
+        import inspect
+        import textwrap
+
+        return ast.parse(
+            textwrap.dedent(inspect.getsource(evolve_prompt_section_module.evolve_prompt_section))
+        ).body[0]
+
+    @staticmethod
+    def _calls(nodes):
+        import ast
+
+        return {
+            n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+            for node in nodes
+            for n in ast.walk(node)
+            if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))
+        }
+
+    @staticmethod
+    def _run_try(fn):
+        import ast
+
+        return next(
+            n for n in fn.body
+            if isinstance(n, ast.Try)
+            and any(
+                isinstance(h.type, ast.Name) and h.type.id == "CostCeilingExceeded"
+                for h in n.handlers
+            )
+        )
+
+    def test_provider_setup_is_inside_the_guarded_try_and_callbacks_outside(self):
+        fn = self._fn()
+        run_try = self._run_try(fn)
+        outside = [n for n in fn.body if n is not run_try]
+        assert {
+            "reset", "resolve_default_lm", "enforce_unpriced_model_policy", "instantiate_lm",
+        } <= self._calls(run_try.body)
+        assert {
+            "register_litellm_failure_callback", "register_litellm_cost_callback",
+        } <= self._calls(outside)
+        assert not ({"reset", "resolve_default_lm", "instantiate_lm"} & self._calls(outside))
+
+    def test_state_read_by_the_handlers_is_initialised_before_the_try(self):
+        import ast
+
+        fn = self._fn()
+        run_try = self._run_try(fn)
+        before = fn.body[: fn.body.index(run_try)]
+        assigned = {
+            t.id
+            for n in before
+            if isinstance(n, (ast.Assign, ast.AnnAssign))
+            for t in ([n.target] if isinstance(n, ast.AnnAssign) else n.targets)
+            if isinstance(t, ast.Name)
+        }
+        assert {"val_warning", "preflight_block", "evolved_text", "stage"} <= assigned

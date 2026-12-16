@@ -78,6 +78,7 @@ from evolution.core.quality_gate import (
     resolve_floor_fallback,
     resolve_proposer_mode,
     run_benchmark_hook,
+    try_write_provider_abort,
     write_artifact,
     write_cl_baseline_incomplete_abort,
     write_cost_ceiling_abort,
@@ -610,6 +611,35 @@ def _is_unchanged_candidate(
     return evolved_full.rstrip() == baseline_full.rstrip()
 
 
+def _preserve_candidate(
+    output_dir: Path, skill: dict, evolved_full: Optional[str],
+) -> dict[str, Any]:
+    """Save the optimized candidate, with new credentials redacted, for an aborted run.
+
+    Only a candidate that differs from the baseline file is written, so a
+    stale ``evolved_FAILED.md`` is never overwritten by an unchanged run.
+    Returns ``{"candidate_preserved": False}``, or ``{"candidate_preserved":
+    True, "candidate_sha256": <hash of this write>}``.
+    """
+    failed_path = output_dir / "evolved_FAILED.md"
+    try:
+        if evolved_full is None or _is_unchanged_candidate(
+            skill["frontmatter"], skill["body"], evolved_full,
+        ):
+            return {"candidate_preserved": False}
+        digest = write_artifact(
+            failed_path, redact_new_credentials(evolved_full, skill["raw"]),
+        )
+    except Exception as write_err:
+        logger.warning(
+            "Could not save %s: %s: %s",
+            failed_path, type(write_err).__name__, write_err,
+        )
+        return {"candidate_preserved": False}
+    console.print(f"  Saved optimized candidate to {failed_path}")
+    return {"candidate_preserved": True, "candidate_sha256": digest}
+
+
 def _should_use_cl_primary(
     *,
     gate_primary: bool,
@@ -1052,6 +1082,22 @@ def evolve(
     root_logger = logging.getLogger()
     root_logger.addHandler(file_handler)
     evolved_full: Optional[str] = None
+    stage = "preflight"
+
+    def _abort_run_inputs() -> dict[str, Any]:
+        return build_run_inputs(
+            config=config,
+            iterations=iterations,
+            optimizer_model=optimizer_model,
+            quality_gate_preset=quality_gate,
+            eval_source=eval_source,
+            gepa_acceptance=config.gepa_acceptance,
+            create_pr=create_pr_flag,
+            regression_guard=regression_guard if closed_loop_suite_path is not None else None,
+            regression_guard_reps=regression_guard_reps if regression_guard else None,
+            closed_loop_artifact_format=closed_loop_artifact_format,
+        )
+
     try:
         try:
             register_litellm_failure_callback()
@@ -1505,6 +1551,7 @@ def evolve(
                 mode=proposer_mode,
             )
 
+            stage = "optimization"
             optimized_module, optimizer_name = _build_optimizer_and_compile(
                 baseline_module=baseline_module,
                 trainset=trainset,
@@ -1585,6 +1632,7 @@ def evolve(
 
             evolved_body = optimized_module.skill_text
             evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
+            stage = "post_optimization"
 
             candidate_unchanged = _is_unchanged_candidate(
                 skill["frontmatter"], skill["body"], evolved_full,
@@ -2651,45 +2699,32 @@ def evolve(
                 if isinstance(held, DeployRefused):
                     held.run_dir = output_dir
                 raise held
-        except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
+        except (HermesHomeError, HermesProviderError) as exc:
+            logger.error("Run stopped: %s", exc)
+            try:
+                abort_inputs = _abort_run_inputs()
+            except Exception as err:
+                abort_inputs = None
+                logger.warning(
+                    "Could not build run inputs for the abort record: %s: %s",
+                    type(err).__name__, err,
+                )
+            preserved_fields = _preserve_candidate(output_dir, skill, evolved_full)
+            if abort_inputs is not None:
+                try_write_provider_abort(
+                    exc, stage=stage, output_dir=output_dir, run_inputs=abort_inputs,
+                    extra_fields=preserved_fields,
+                )
+            raise
+        except UnpricedModelRefused as exc:
             logger.error("Run stopped: %s", exc)
             raise
         except CostCeilingExceeded as exc:
-            preserved_fields: dict[str, Any] = {"candidate_preserved": False}
-            failed_path = output_dir / "evolved_FAILED.md"
-            try:
-                if evolved_full is not None and not _is_unchanged_candidate(
-                    skill["frontmatter"], skill["body"], evolved_full,
-                ):
-                    preserved_fields = {
-                        "candidate_preserved": True,
-                        "candidate_sha256": write_artifact(
-                            failed_path, redact_new_credentials(evolved_full, skill["raw"]),
-                        ),
-                    }
-            except Exception as write_err:
-                logger.warning(
-                    "Could not save %s: %s: %s",
-                    failed_path, type(write_err).__name__, write_err,
-                )
-            else:
-                if preserved_fields["candidate_preserved"]:
-                    console.print(f"  Saved optimized candidate to {failed_path}")
+            preserved_fields = _preserve_candidate(output_dir, skill, evolved_full)
             write_cost_ceiling_abort(
                 exc,
                 output_dir=output_dir,
-                run_inputs=build_run_inputs(
-                    config=config,
-                    iterations=iterations,
-                    optimizer_model=optimizer_model,
-                    quality_gate_preset=quality_gate,
-                    eval_source=eval_source,
-                    gepa_acceptance=config.gepa_acceptance,
-                    create_pr=create_pr_flag,
-                    regression_guard=regression_guard if closed_loop_suite_path is not None else None,
-                    regression_guard_reps=regression_guard_reps if regression_guard else None,
-                    closed_loop_artifact_format=closed_loop_artifact_format,
-                ),
+                run_inputs=_abort_run_inputs(),
                 extra_fields=preserved_fields,
                 schema_version="5",
             )
