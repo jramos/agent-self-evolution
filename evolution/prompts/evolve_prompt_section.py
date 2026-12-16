@@ -480,6 +480,33 @@ def _synth_feedback(
     return f"{observed}; objective: {objective}"
 
 
+def _preserve_candidate(
+    output_dir: Path, baseline_text: str, evolved_text: Optional[str],
+) -> dict[str, Any]:
+    """Save the baseline and optimized section verbatim for an aborted run.
+
+    Only a section that differs from the baseline is written, so stale files
+    from an earlier run are never overwritten by an unchanged one.
+    Returns ``{"candidate_preserved": False}``, or ``{"candidate_preserved":
+    True, "candidate_sha256": <hash of this write>}``.
+    """
+    evolved_path = output_dir / "evolved_section.txt"
+    writing = output_dir / "baseline_section.txt"
+    try:
+        if evolved_text is None or text_unchanged(baseline_text, evolved_text):
+            return {"candidate_preserved": False}
+        write_artifact(writing, baseline_text)
+        writing = evolved_path
+        digest = write_artifact(evolved_path, evolved_text)
+    except Exception as write_err:
+        logger.warning(
+            "Could not save %s: %s: %s", writing, type(write_err).__name__, write_err,
+        )
+        return {"candidate_preserved": False}
+    console.print(f"  Saved optimized candidate to {evolved_path}")
+    return {"candidate_preserved": True, "candidate_sha256": digest}
+
+
 def evolve_prompt_section(
     section_name: str,
     hermes_repo: Optional[Path],
@@ -1088,24 +1115,7 @@ def evolve_prompt_section(
         )
     except CostCeilingExceeded as exc:
         console.print(f"[red]✗ Cost ceiling exceeded: {exc}[/red]")
-        preserved_fields: dict[str, Any] = {"candidate_preserved": False}
-        evolved_path = output_dir / "evolved_section.txt"
-        writing = output_dir / "baseline_section.txt"
-        try:
-            if evolved_text is not None and not text_unchanged(baseline_text, evolved_text):
-                write_artifact(writing, baseline_text)
-                writing = evolved_path
-                preserved_fields = {
-                    "candidate_preserved": True,
-                    "candidate_sha256": write_artifact(evolved_path, evolved_text),
-                }
-        except Exception as write_err:
-            logger.warning(
-                "Could not save %s: %s: %s", writing, type(write_err).__name__, write_err,
-            )
-        else:
-            if preserved_fields["candidate_preserved"]:
-                console.print(f"  Saved optimized candidate to {evolved_path}")
+        preserved_fields = _preserve_candidate(output_dir, baseline_text, evolved_text)
         write_gate_decision(output_dir, {
             "schema_version": _GATE_SCHEMA_VERSION,
             "decision": "aborted",

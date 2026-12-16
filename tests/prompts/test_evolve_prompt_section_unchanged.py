@@ -22,6 +22,7 @@ import pytest
 
 from evolution.core.lm_timing_callback import CostCeilingExceeded
 from evolution.core.search_telemetry import LEDGER_NAME, resolve_ledger_root
+from evolution.prompts import evolve_prompt_section as evolve_prompt_section_module
 from evolution.prompts.evolve_prompt_section import evolve_prompt_section
 from evolution.prompts.hermes_prompt_source import HermesPromptSource
 from evolution.prompts.prompt_module import _render_instructions
@@ -996,3 +997,45 @@ class TestUnwritableLedgerKeepsPromptVerdicts:
         )
         assert blocked["holdout_looks"]["ledger_error"] == "IsADirectoryError"
         assert (blocked["decision"], blocked["reason"]) == (free["decision"], free["reason"])
+
+
+def test_preserve_candidate_writes_and_hashes(tmp_path: Path):
+    out = evolve_prompt_section_module._preserve_candidate(tmp_path, _BASELINE, "Evolved.")
+    saved = (tmp_path / "evolved_section.txt").read_bytes()
+    assert (tmp_path / "baseline_section.txt").read_text() == _BASELINE
+    assert out == {"candidate_preserved": True, "candidate_sha256": hashlib.sha256(saved).hexdigest()}
+
+
+def test_preserve_candidate_unchanged_or_missing_writes_nothing(tmp_path: Path):
+    (tmp_path / "evolved_section.txt").write_text("STALE")
+    assert evolve_prompt_section_module._preserve_candidate(
+        tmp_path, _BASELINE, _BASELINE,
+    ) == {"candidate_preserved": False}
+    assert evolve_prompt_section_module._preserve_candidate(
+        tmp_path, _BASELINE, None,
+    ) == {"candidate_preserved": False}
+    assert (tmp_path / "evolved_section.txt").read_text() == "STALE"
+    assert not (tmp_path / "baseline_section.txt").exists()
+
+
+@pytest.mark.parametrize("failing", ["baseline_section.txt", "evolved_section.txt"])
+def test_preserve_candidate_failed_write_names_the_failing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    failing: str,
+):
+    real = evolve_prompt_section_module.write_artifact
+
+    def write_artifact(path: Path, text: str) -> str:
+        if path.name == failing:
+            raise OSError("disk full")
+        return real(path, text)
+
+    monkeypatch.setattr(evolve_prompt_section_module, "write_artifact", write_artifact)
+    with caplog.at_level("WARNING", logger=evolve_prompt_section_module.logger.name):
+        out = evolve_prompt_section_module._preserve_candidate(tmp_path, _BASELINE, "Evolved.")
+    assert out == {"candidate_preserved": False}
+    assert any(
+        failing in r.getMessage() and "disk full" in r.getMessage() for r in caplog.records
+    )
+    if failing == "baseline_section.txt":
+        assert not (tmp_path / "evolved_section.txt").exists()

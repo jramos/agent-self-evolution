@@ -317,3 +317,45 @@ def test_failed_variant_write_error_keeps_the_abort(
     assert result is None
     assert (payload["reason"], payload["holdout_failure"]["arm"]) == ("holdout_incomplete", "evolved")
     assert not (_latest_run_dir(tmp_path) / "evolved_FAILED.md").exists()
+
+
+_PRESERVE_SKILL = {
+    "frontmatter": _SKILL_FRONTMATTER,
+    "body": _BASELINE_BODY,
+    "raw": f"---\n{_SKILL_FRONTMATTER}\n---\n\n{_BASELINE_BODY}\n",
+}
+_PRESERVE_CHANGED = f"---\n{_SKILL_FRONTMATTER}\n---\n\n{_EVOLVED_BODY}\n"
+_PRESERVE_UNCHANGED = _PRESERVE_SKILL["raw"]
+
+
+def test_preserve_candidate_writes_and_hashes(tmp_path: Path):
+    out = evolve_skill._preserve_candidate(tmp_path, _PRESERVE_SKILL, _PRESERVE_CHANGED)
+    saved = (tmp_path / "evolved_FAILED.md").read_bytes()
+    assert out == {"candidate_preserved": True, "candidate_sha256": hashlib.sha256(saved).hexdigest()}
+
+
+def test_preserve_candidate_unchanged_or_missing_writes_nothing(tmp_path: Path):
+    (tmp_path / "evolved_FAILED.md").write_text("STALE")
+    assert evolve_skill._preserve_candidate(
+        tmp_path, _PRESERVE_SKILL, _PRESERVE_UNCHANGED,
+    ) == {"candidate_preserved": False}
+    assert evolve_skill._preserve_candidate(
+        tmp_path, _PRESERVE_SKILL, None,
+    ) == {"candidate_preserved": False}
+    assert (tmp_path / "evolved_FAILED.md").read_text() == "STALE"
+
+
+def test_preserve_candidate_failed_write_logs_and_reports_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+):
+    def boom(path: Path, text: str) -> str:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(evolve_skill, "write_artifact", boom)
+    with caplog.at_level("WARNING", logger=evolve_skill.logger.name):
+        out = evolve_skill._preserve_candidate(tmp_path, _PRESERVE_SKILL, _PRESERVE_CHANGED)
+    assert out == {"candidate_preserved": False}
+    assert any(
+        "evolved_FAILED.md" in r.getMessage() and "disk full" in r.getMessage()
+        for r in caplog.records
+    )

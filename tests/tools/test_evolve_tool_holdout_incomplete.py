@@ -358,3 +358,50 @@ def test_failed_variant_write_error_keeps_the_abort(
     assert result == {"decision": "aborted", "reason": "holdout_incomplete"}
     assert payload["holdout_failure"]["arm"] == "evolved"
     assert not (run_dir / "evolved_FAILED.json").exists()
+
+
+def test_preserve_candidate_writes_and_hashes(temp_manifest: Path, tmp_path: Path):  # noqa: F811
+    manifest = ToolManifest.from_json_file(temp_manifest)
+    baseline = next(t.description for t in manifest.tools if t.name == "search_files")
+    out = evolve_tool._preserve_candidate(
+        tmp_path, manifest, "search_files", baseline, _EVOLVED_DESCRIPTION,
+    )
+    saved = (tmp_path / "evolved_FAILED.json").read_bytes()
+    assert saved == _manifest_bytes(temp_manifest, _EVOLVED_DESCRIPTION)
+    assert out == {"candidate_preserved": True, "candidate_sha256": hashlib.sha256(saved).hexdigest()}
+
+
+def test_preserve_candidate_unchanged_or_missing_writes_nothing(
+    temp_manifest: Path, tmp_path: Path,  # noqa: F811
+):
+    manifest = ToolManifest.from_json_file(temp_manifest)
+    baseline = next(t.description for t in manifest.tools if t.name == "search_files")
+    (tmp_path / "evolved_FAILED.json").write_text("STALE")
+    assert evolve_tool._preserve_candidate(
+        tmp_path, manifest, "search_files", baseline, baseline,
+    ) == {"candidate_preserved": False}
+    assert evolve_tool._preserve_candidate(
+        tmp_path, manifest, "search_files", baseline, None,
+    ) == {"candidate_preserved": False}
+    assert (tmp_path / "evolved_FAILED.json").read_text() == "STALE"
+
+
+def test_preserve_candidate_failed_write_logs_and_reports_false(
+    temp_manifest: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+):
+    def boom(path: Path, text: str) -> str:
+        raise OSError("disk full")
+
+    manifest = ToolManifest.from_json_file(temp_manifest)
+    baseline = next(t.description for t in manifest.tools if t.name == "search_files")
+    monkeypatch.setattr(evolve_tool, "write_artifact", boom)
+    with caplog.at_level("WARNING", logger=evolve_tool.logger.name):
+        out = evolve_tool._preserve_candidate(
+            tmp_path, manifest, "search_files", baseline, _EVOLVED_DESCRIPTION,
+        )
+    assert out == {"candidate_preserved": False}
+    assert any(
+        "evolved_FAILED.json" in r.getMessage() and "disk full" in r.getMessage()
+        for r in caplog.records
+    )
