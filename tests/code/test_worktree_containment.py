@@ -9,7 +9,9 @@ test result.
 
 import os
 import pathlib
+import shutil
 import subprocess
+import tempfile
 
 import pytest
 
@@ -143,16 +145,16 @@ def test_confinement_actually_denies_a_write_outside_the_root(tmp_path):
 
     Every other test here checks the argv we *build*. This one runs a real
     confined process and asserts the kernel refuses it. The target must be a
-    NON-temp path: the profile blanket-allows the temp roots, and the run root
-    lives under one of them, so choosing a temp path here would pass while
-    proving nothing. The account home comes from the password database, not
-    `$HOME`, which the suite points at a temp decoy.
+    NON-temp path because the profile blanket-allows the temp roots, so a
+    temp-path target would pass while proving nothing. The account home comes
+    from the password database, not `$HOME`, which the suite points at a temp
+    decoy. The allowed write names its temp root because tmp_path may live
+    anywhere (``--basetemp``, ``TMPDIR``).
     """
     import pwd
 
     root = tmp_path / "run"
     root.mkdir()
-    outside = tmp_path / "outside.txt"   # outside the root, but still under a temp root
     forbidden = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".containment_probe_should_not_exist"
 
     argv, sandboxed = wrap_argv(
@@ -182,14 +184,20 @@ def test_confinement_actually_denies_a_write_outside_the_root(tmp_path):
     # but still under a temp root is ALLOWED, because the temp roots are blanket
     # -allowed. This is why the denial above had to target a non-temp path -- and
     # why the recorded posture says "non-temp writes denied", not "isolated".
-    argv_temp, _ = wrap_argv(
-        ["/bin/sh", "-c", f'echo leaked > "{outside}"'], write_roots=[root], require=True
-    )
-    subprocess.run(argv_temp, capture_output=True, text=True, timeout=30)
-    assert outside.exists(), (
-        "a temp-root write should be permitted; if this ever fails the profile "
-        "changed and the posture wording needs revisiting"
-    )
+    temp_dir = Path(tempfile.mkdtemp(dir="/private/tmp"))
+    outside = temp_dir / "outside.txt"
+    try:
+        argv_temp, _ = wrap_argv(
+            ["/bin/sh", "-c", f'echo leaked > "{outside}"'], write_roots=[root], require=True
+        )
+        res_temp = subprocess.run(argv_temp, capture_output=True, text=True, timeout=30)
+        assert outside.exists(), (
+            "a temp-root write should be permitted; if this ever fails the profile "
+            "changed and the posture wording needs revisiting "
+            f"(exit {res_temp.returncode}, stderr {res_temp.stderr!r})"
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 class TestPostureIsRecorded:
