@@ -35,7 +35,7 @@ import errno
 import os
 import threading
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 # Rich fixes a console's width, height and colour when the Console is built, and
@@ -242,3 +242,17 @@ def _repo_holdout_ledger_untouched() -> Iterator[None]:
         "a test appended to the repo's real output/holdout_looks.jsonl; "
         "run it under tmp_path"
     )
+
+
+@pytest.fixture
+def set_umask() -> Iterator[Callable[[int], None]]:
+    original = os.umask(0o022)
+    os.umask(original)
+
+    def _set(mask: int) -> None:
+        os.umask(mask)
+
+    try:
+        yield _set
+    finally:
+        os.umask(original)
