@@ -277,7 +277,7 @@ class TestCampaignCli:
         lm.assert_not_called()
         campaign.assert_not_called()
         assert res.exit_code == 2, res.output
-        assert "gate schema 1" in res.output
+        assert "gate schema 1" in " ".join(res.output.split())
 
     def test_refused_hermes_profile_exits_two_before_harvest(self, tmp_path):
         root = Path.home() / ".hermes"
