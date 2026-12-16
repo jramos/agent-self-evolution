@@ -25,9 +25,17 @@ from unittest.mock import patch
 import pytest
 from rich.console import Console
 
-from evolution.core.deploy_target import DeployTargetChanged, text_sha256, whole_file_renderer
+from evolution.core.deploy_target import (
+    DeployRefused,
+    DeployTargetChanged,
+    text_sha256,
+    whole_file_renderer,
+)
 
 from evolution.core.pr_automation import (
+    EXIT_PR_FAILED,
+    PRFailed,
+    PRResult,
     _branch_name,
     _checkout_fingerprint,
     _discard_worktree,
@@ -40,7 +48,11 @@ from evolution.core.pr_automation import (
     _verify_commit,
     _write_confined,
     create_pr,
+    disabled_pr_block,
     find_git_root,
+    pr_block_from_result,
+    pr_failure,
+    render_pr_failure,
 )
 
 
@@ -1732,3 +1744,72 @@ class TestVerifyCommit:
         with patch("evolution.core.pr_automation.subprocess.run", side_effect=_fake_git()):
             assert _verify_commit(tmp_path, base_sha=BASE, sha=SHA, relpath=REL,
                                   expected_mode="100644", rendered=b"x") is None
+
+
+class TestPrFailure:
+    @pytest.mark.parametrize("status", ["created", "skipped"])
+    def test_only_a_failed_result_is_a_failure(self, status):
+        assert pr_failure(PRResult(status), base_branch="main") is None
+
+    def test_failed_result_becomes_an_exception(self):
+        result = PRResult("failed", reason="push failed", pushed="yes")
+        exc = pr_failure(result, base_branch="main")
+        assert isinstance(exc, PRFailed)
+        assert str(exc) == "push failed"
+        assert exc.result is result
+        assert exc.base_branch == "main"
+        assert exc.run_dir is None
+        assert EXIT_PR_FAILED == 5
+
+    def test_a_failed_pr_is_not_a_refused_deploy(self):
+        exc = PRFailed(PRResult("failed"), base_branch="main")
+        assert not isinstance(exc, DeployRefused)
+        assert isinstance(exc, RuntimeError)
+
+    def test_block_carries_the_push_state(self):
+        assert pr_block_from_result(PRResult("failed", pushed="unknown"))["pushed"] == "unknown"
+
+    def test_disabled_block_matches_the_result_block_keys(self):
+        assert set(disabled_pr_block()) == set(pr_block_from_result(PRResult("created")))
+        assert disabled_pr_block()["pushed"] == "no"
+
+    @pytest.mark.parametrize("pushed", ["yes", "unknown", "no"])
+    def test_render_pr_failure(self, tmp_path: Path, pushed):
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        (run_dir / "evolved_skill.md").write_text("x")
+        result = PRResult(
+            "failed", reason="gh failed", branch="evolve/x", commit_sha="c" * 40, pushed=pushed,
+        )
+        text = render_pr_failure(
+            PRFailed(result, base_branch="main"),
+            run_dir=run_dir, kept=[Path("evolved_skill.md"), Path("missing.md")],
+        )
+        assert text.startswith("✗ --create-pr failed: gh failed")
+        assert ("gh pr create --head evolve/x --base main" in text) == (pushed != "no")
+        assert ("git ls-remote origin refs/heads/evolve/x" in text) == (pushed == "unknown")
+        assert ("Nothing was pushed." in text) == (pushed == "no")
+        assert ("(commit " + "c" * 12 + ")" in text) == (pushed == "yes")
+        assert "did not directly modify your checkout" in text
+        kept_line = next(line for line in text.splitlines() if line.startswith("  Kept:"))
+        assert str(run_dir / "evolved_skill.md") in kept_line
+        assert "missing.md" not in kept_line
+
+    def test_render_pr_failure_without_a_commit_sha(self):
+        result = PRResult("failed", reason="gh failed", branch="evolve/x", pushed="yes")
+        text = render_pr_failure(PRFailed(result, base_branch="main"), run_dir=None, kept=[])
+        assert "Branch evolve/x was pushed (commit unknown)" in text
+
+    def test_render_pr_failure_without_a_run_dir_lists_kept_paths_as_given(self):
+        result = PRResult("failed", reason="push failed", pushed="no")
+        text = render_pr_failure(
+            PRFailed(result, base_branch="main"), run_dir=None, kept=[Path("evolved_skill.md")],
+        )
+        assert "  Kept: evolved_skill.md" in text.splitlines()
+
+    def test_render_pr_failure_with_nothing_kept(self, tmp_path: Path):
+        result = PRResult("failed", reason="push failed", pushed="no")
+        text = render_pr_failure(
+            PRFailed(result, base_branch="main"), run_dir=tmp_path, kept=[Path("missing.md")],
+        )
+        assert text.splitlines()[-1] == "  Kept: none"

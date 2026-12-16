@@ -1344,7 +1344,7 @@ class TestPRAutomationWiring:
         result = self._run(skill_dir, extra_cli_args=[], monkeypatch=monkeypatch)
         assert result.exit_code == 0, result.output
         payload = self._read_latest_gate_decision(skill_dir.parent)
-        # All 5 fields present even when disabled — keeps downstream
+        # All 6 fields present even when disabled — keeps downstream
         # consumers free to use payload["pr_created"]["url"] without
         # special-casing the absence of the key.
         assert payload["pr_created"] == {
@@ -1353,6 +1353,7 @@ class TestPRAutomationWiring:
             "branch": None,
             "commit_sha": None,
             "url": None,
+            "pushed": "no",
         }
         assert payload["run_inputs"]["create_pr"] is False
 

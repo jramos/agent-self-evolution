@@ -380,12 +380,14 @@ class TestCreatePrBase:
         assert run.res.exit_code == 0, run.res.output
         assert [c.args[0] for c in order.call_args_list] == ["create_pr", "write_gate_decision"]
 
-    def test_pr_failing_before_the_check_records_no_check(self, tmp_path):
+    def test_pr_failing_before_the_check_records_an_error_check(self, tmp_path):
         run = _run_pr(
             tmp_path, lambda **_k: PRResult(status="failed", reason="fetch failed"),
             "--create-pr")
         assert run.res.exit_code == 0, run.res.output
-        assert _gate(tmp_path)["deploy_target"]["checks"] == []
+        (check,) = _gate(tmp_path)["deploy_target"]["checks"]
+        assert check["result"] == "error"
+        assert check["reason"] == "fetch failed"
 
     def test_pr_exception_is_recorded_then_reraised(self, tmp_path):
         def boom(**_kwargs):
@@ -397,7 +399,7 @@ class TestCreatePrBase:
         gate = _gate(tmp_path)
         assert gate["pr_created"] == {
             "status": "failed", "reason": "RuntimeError: boom",
-            "branch": None, "commit_sha": None, "url": None,
+            "branch": None, "commit_sha": None, "url": None, "pushed": "no",
         }
         (check,) = gate["deploy_target"]["checks"]
         assert check["writer"] == "create_pr"

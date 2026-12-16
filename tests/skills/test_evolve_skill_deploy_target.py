@@ -363,7 +363,7 @@ class TestCreatePr:
         checks = _latest_gate_decision(tmp_path)["deploy_target"]["checks"]
         assert [(c["writer"], c["result"]) for c in checks] == [("create_pr", "refused")]
 
-    def test_pr_failed_before_render_records_no_check(
+    def test_pr_failed_records_an_error_check(
         self, rich_skill_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         monkeypatch.chdir(tmp_path)
@@ -373,7 +373,10 @@ class TestCreatePr:
             _deploy(rich_skill_dir, extra_kwargs=_pr_kwargs())
 
         gate = _latest_gate_decision(tmp_path)
-        assert gate["deploy_target"]["checks"] == []
+        assert gate["deploy_target"]["checks"] == [{
+            "writer": "create_pr", "against": "origin/main:skills/demo-skill/SKILL.md",
+            "found_sha256": None, "result": "error", "reason": "fetch failed",
+        }]
         assert gate["deploy_target"]["refused"] is False
         assert gate["pr_created"]["status"] == "failed"
 

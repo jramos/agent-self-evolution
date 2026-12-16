@@ -61,6 +61,8 @@ _IN_WORKTREE = ["-c", "core.sparseCheckout=false"]
 
 PushState = Literal["yes", "no", "unknown"]
 
+EXIT_PR_FAILED = 5
+
 
 @dataclass(frozen=True)
 class PRResult:
@@ -90,7 +92,10 @@ def disabled_pr_block() -> dict[str, Any]:
     Shape-stable with `pr_block_from_result` so downstream consumers can
     index ``payload["pr_created"]["url"]`` without checking the status.
     """
-    return {"status": "disabled", "reason": None, "branch": None, "commit_sha": None, "url": None}
+    return {
+        "status": "disabled", "reason": None, "branch": None, "commit_sha": None,
+        "url": None, "pushed": "no",
+    }
 
 
 def pr_block_from_result(result: PRResult) -> dict[str, Any]:
@@ -101,7 +106,57 @@ def pr_block_from_result(result: PRResult) -> dict[str, Any]:
         "branch": result.branch,
         "commit_sha": result.commit_sha,
         "url": result.url,
+        "pushed": result.pushed,
     }
+
+
+class PRFailed(RuntimeError):
+    """A requested ``--create-pr`` failed after the gate chose to deploy.
+
+    Deliberately not a ``DeployRefused``: a pushed branch means something was
+    written, so the "nothing was written" refusal wording would be false.
+    """
+
+    def __init__(self, result: PRResult, *, base_branch: str) -> None:
+        super().__init__(result.reason)
+        self.result = result
+        self.base_branch = base_branch
+        self.run_dir: Path | None = None
+
+
+def pr_failure(result: PRResult, *, base_branch: str) -> PRFailed | None:
+    if result.status != "failed":
+        return None
+    return PRFailed(result, base_branch=base_branch)
+
+
+def render_pr_failure(exc: PRFailed, *, run_dir: Path | None, kept: list[Path]) -> str:
+    result = exc.result
+    branch = result.branch
+    open_pr = f"gh pr create --head {branch} --base {exc.base_branch}"
+    if result.pushed == "yes":
+        sha = (result.commit_sha or "unknown")[:12]
+        push_lines = [f"  Branch {branch} was pushed (commit {sha}); open the PR with: {open_pr}"]
+    elif result.pushed == "unknown":
+        push_lines = [
+            f"  Branch {branch} may have been pushed; check with: "
+            f"git ls-remote origin refs/heads/{branch}",
+            f"    If it is there, open the PR with: {open_pr}",
+        ]
+    else:
+        push_lines = ["  Nothing was pushed."]
+    paths = [run_dir / p if run_dir is not None else p for p in kept]
+    if run_dir is not None:
+        paths = [p for p in paths if p.exists()]
+    return "\n".join(
+        [
+            f"✗ --create-pr failed: {result.reason}",
+            *push_lines,
+            "  The gate's decision stands (deploy). The framework did not directly "
+            "modify your checkout; your git hooks and filters ran in a temporary worktree.",
+            "  Kept: " + (", ".join(str(p) for p in paths) or "none"),
+        ]
+    )
 
 
 def find_git_root(path: Path) -> Optional[Path]:

@@ -261,6 +261,9 @@ class TestUnchangedPromptSectionWithoutFloor:
         _, gate, _, _ = _run_hermes(tmp_path, _BASELINE, [], create_pr_flag=create_pr_flag)
         assert gate["reason"] == "unchanged_candidate"
         assert gate["pr_created"]["status"] == status
+        assert set(gate["pr_created"]) == {
+            "status", "reason", "branch", "commit_sha", "url", "pushed",
+        }
         if create_pr_flag:
             assert "deferred" in gate["pr_created"]["reason"]
 

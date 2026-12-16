@@ -221,8 +221,7 @@ def test_record_pr_check_refusal_is_recorded_and_returned():
 
 
 @pytest.mark.parametrize(
-    "result",
-    [_pr("created"), _pr("created", base_sha256="c" * 64), _pr("failed", base_sha256="c" * 64)],
+    "result", [_pr("created"), _pr("created", base_sha256="c" * 64)],
 )
 def test_record_pr_check_accepted_base_is_matched(result):
     block = deploy_target_block(unit="u", path="p", read_sha256=A)
@@ -234,12 +233,34 @@ def test_record_pr_check_accepted_base_is_matched(result):
     assert block["refused"] is False
 
 
-@pytest.mark.parametrize("result", [_pr("skipped"), _pr("failed")])
-def test_record_pr_check_before_the_base_check_records_nothing(result):
+def test_record_pr_check_skipped_without_a_refusal_records_nothing():
     block = deploy_target_block(unit="u", path="p", read_sha256=A)
-    assert record_pr_check(block, result, against="origin/m:p", read_sha256=A) is None
+    assert record_pr_check(block, _pr("skipped"), against="origin/m:p", read_sha256=A) is None
     assert block["checks"] == []
     assert block["refused"] is False
+
+
+class TestRecordPrCheck:
+    @pytest.mark.parametrize(
+        "base_sha256, found", [("b" * 64, A), (None, None)],
+    )
+    def test_failed_records_one_error_check(self, base_sha256, found):
+        block = deploy_target_block(unit="u", path="p", read_sha256=A)
+        result = SimpleNamespace(
+            status="failed", reason="push failed", base_sha256=base_sha256, refusal=None,
+        )
+        assert record_pr_check(block, result, against="t", read_sha256=A) is None
+        assert block["checks"] == [{
+            "writer": "create_pr", "against": "t", "found_sha256": found,
+            "result": "error", "reason": "push failed",
+        }]
+        assert block["refused"] is False
+
+    def test_failed_without_a_reason_records_none(self):
+        block = deploy_target_block(unit="u", path="p", read_sha256=A)
+        result = SimpleNamespace(status="failed", base_sha256=None, refusal=None)
+        record_pr_check(block, result, against="t", read_sha256=A)
+        assert block["checks"][0]["reason"] is None
 
 def test_exceptions_shape():
     exc = _changed()

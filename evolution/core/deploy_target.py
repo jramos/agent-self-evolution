@@ -216,9 +216,10 @@ def record_pr_check(
 ) -> BaseException | None:
     """Record ``create_pr``'s base check from its result; return the refusal.
 
-    A base hash exists only once the renderer read and accepted
-    ``origin/<base>``, so a result with neither a refusal nor a base hash
-    (and not created) stopped before the check and records nothing.
+    A failed PR records one ``error`` check, carrying the base hash only when
+    the renderer had read and accepted ``origin/<base>``. Otherwise a result
+    with neither a refusal nor a base hash (and not created) stopped before
+    the check and records nothing.
     """
     refusal = getattr(pr_result, "refusal", None)
     if refusal is not None:
@@ -231,6 +232,18 @@ def record_pr_check(
             reason="target_changed",
         )
         return refusal
+    if getattr(pr_result, "status", None) == "failed":
+        record_check(
+            block,
+            writer="create_pr",
+            against=against,
+            found_sha256=(
+                read_sha256 if getattr(pr_result, "base_sha256", None) is not None else None
+            ),
+            result="error",
+            reason=getattr(pr_result, "reason", None) or None,
+        )
+        return None
     if (
         getattr(pr_result, "status", None) == "created"
         or getattr(pr_result, "base_sha256", None) is not None

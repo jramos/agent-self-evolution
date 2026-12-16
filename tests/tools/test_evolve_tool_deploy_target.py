@@ -484,7 +484,10 @@ class TestCreatePr:
         gate = _gate(run_dir)
         assert gate["pr_created"]["status"] == "failed"
         assert gate["pr_created"]["reason"].startswith("render failed: UnicodeEncodeError")
-        assert gate["deploy_target"]["checks"] == []
+        (check,) = gate["deploy_target"]["checks"]
+        assert check["result"] == "error"
+        assert check["reason"].startswith("render failed: UnicodeEncodeError")
+        assert check["found_sha256"] is None
         assert gate["deploy_target"]["refused"] is False
         assert self._git(clone, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
         assert self._git(clone, "branch", "--list", "evolve/*") == ""
