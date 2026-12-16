@@ -11,6 +11,7 @@ which is exactly why that guard exists.
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -88,6 +89,19 @@ class TestWorktreeEnv:
             worktree_path = env.worktree
             env.destroy()
         assert not worktree_path.exists()
+
+    def test_destroy_keeps_other_worktree_registrations(self, synth_repo: Path, tmp_path: Path):
+        user_wt = tmp_path / "user-wt"
+        subprocess.run(["git", "worktree", "add", "--detach", str(user_wt), "HEAD"],
+                       cwd=synth_repo, check=True, capture_output=True)
+        shutil.rmtree(user_wt)
+        env = WorktreeEnv.create(synth_repo, base_ref="HEAD")
+        own = str(env.worktree)
+        env.destroy()
+        listed = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=synth_repo,
+                                check=True, capture_output=True, text=True).stdout
+        assert "user-wt" in listed
+        assert own not in listed
 
     def test_run_records_outcomes_outside_the_worktree(self, synth_repo: Path):
         with WorktreeEnv.create(synth_repo, base_ref="HEAD") as env:
@@ -168,3 +182,51 @@ class TestPruneOrphans:
         finally:
             subprocess.run(["git", "-C", str(synth_repo), "worktree", "remove", "--force",
                             str(other)], capture_output=True)
+
+
+class TestDestroyFailures:
+    @staticmethod
+    def _env(synth_repo: Path) -> WorktreeEnv:
+        return WorktreeEnv.create(synth_repo, base_ref="HEAD")
+
+    def test_failed_remove_warns_with_the_scoped_command_and_still_removes_the_tempdir(
+        self, synth_repo: Path, monkeypatch, caplog
+    ):
+        env = self._env(synth_repo)
+        root = env._root
+        monkeypatch.setattr(
+            worktree, "_run",
+            lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "fatal: locked"),
+        )
+        with caplog.at_level(logging.WARNING, logger="evolution.code.worktree"):
+            env.destroy()
+        [record] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        message = record.getMessage()
+        assert f"git -C {synth_repo} worktree remove --force {env.worktree}" in message
+        assert "fatal: locked" in message
+        assert not root.exists()
+        subprocess.run(["git", "worktree", "remove", "--force", str(env.worktree)],
+                       cwd=synth_repo, capture_output=True)
+
+    def test_timeout_warns_and_still_removes_the_tempdir(self, synth_repo: Path, monkeypatch, caplog):
+        env = self._env(synth_repo)
+        root = env._root
+
+        def boom(*a, **k):
+            raise subprocess.TimeoutExpired(a[0], 60)
+
+        monkeypatch.setattr(worktree, "_run", boom)
+        with caplog.at_level(logging.WARNING, logger="evolution.code.worktree"):
+            env.destroy()
+        [record] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert "worktree remove --force" in record.getMessage()
+        assert "TimeoutExpired" in record.getMessage()
+        assert not root.exists()
+        subprocess.run(["git", "worktree", "remove", "--force", str(env.worktree)],
+                       cwd=synth_repo, capture_output=True)
+
+    def test_clean_destroy_does_not_warn(self, synth_repo: Path, caplog):
+        env = self._env(synth_repo)
+        with caplog.at_level(logging.WARNING, logger="evolution.code.worktree"):
+            env.destroy()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

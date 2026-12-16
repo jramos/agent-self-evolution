@@ -357,6 +357,7 @@ class TestCreatePrBase:
         run = _run_pr(tmp_path, stub, "--create-pr")
         assert run.res.exit_code == 0, run.res.output
         assert seen == {"rendered": b"x = 2\n", "refused": True}
+        assert "allow_dirty" not in run.pr.call_args.kwargs
         gate = _gate(tmp_path)
         check = gate["deploy_target"]["checks"][0]
         assert check["writer"] == "create_pr"
@@ -384,10 +385,23 @@ class TestCreatePrBase:
         run = _run_pr(
             tmp_path, lambda **_k: PRResult(status="failed", reason="fetch failed"),
             "--create-pr")
-        assert run.res.exit_code == 0, run.res.output
+        assert run.res.exit_code == 5, run.res.output
         (check,) = _gate(tmp_path)["deploy_target"]["checks"]
         assert check["result"] == "error"
         assert check["reason"] == "fetch failed"
+
+    def test_pr_failure_after_push_exits_five_with_branch_hint(self, tmp_path):
+        run = _run_pr(
+            tmp_path,
+            lambda **_k: PRResult(
+                status="failed", reason="gh pr create failed: auth",
+                branch="evolve/t", commit_sha="c" * 40, pushed="yes"),
+            "--create-pr")
+        assert run.res.exit_code == 5, run.res.output
+        flat = " ".join(
+            run.res.output.replace("│", " ").replace("┃", " ").split())
+        assert "PR not opened" in flat
+        assert "gh pr create --head evolve/t" in flat
 
     def test_pr_exception_is_recorded_then_reraised(self, tmp_path):
         def boom(**_kwargs):
@@ -395,7 +409,7 @@ class TestCreatePrBase:
 
         run = _run_pr(tmp_path, boom, "--create-pr")
         assert isinstance(run.res.exception, RuntimeError)
-        assert run.res.exit_code not in (0, 4)
+        assert run.res.exit_code not in (0, 4, 5)
         gate = _gate(tmp_path)
         assert gate["pr_created"] == {
             "status": "failed", "reason": "RuntimeError: boom",

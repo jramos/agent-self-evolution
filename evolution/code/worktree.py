@@ -30,6 +30,7 @@ foreclose both:
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -46,6 +47,8 @@ from evolution.core.sandbox import (
     sandbox_available,
     wrap_argv,
 )
+
+logger = logging.getLogger(__name__)
 
 # Repairs write whole files in a tight loop; consecutive rounds can produce
 # same-size sources within the filesystem's mtime resolution, which defeats
@@ -132,15 +135,18 @@ def _run(
 
 
 def prune_orphan_worktrees(repo_root: Path) -> int:
-    """Remove leftover ``evolve_code_*`` worktrees and dead registrations.
+    """Remove leftover ``evolve_code_*`` worktrees, then prune dead registrations
+    repo-wide.
 
     A worktree's ``finally``/``destroy`` cleanup cannot run if the process is
     hard-killed (SIGKILL, an interrupted background run), which leaks the worktree
     dir + its git registration. Calling this at the start of a run self-heals
-    those orphans. Scoped to the ``evolve_code_`` mkdtemp prefix, so it never
-    touches a user's real worktree — but it assumes runs are serial (a single
-    user); it does not distinguish a concurrent run's live worktree from a dead
-    orphan, so don't run two campaigns against the same repo at once.
+    those orphans. Only worktrees under the ``evolve_code_`` mkdtemp prefix are
+    removed, but the final ``git worktree prune`` is repo-wide: it drops any
+    registration whose directory is missing, a user's worktree on an unmounted
+    volume included. It also assumes runs are serial (a single user); it does not
+    distinguish a concurrent run's live worktree from a dead orphan, so don't run
+    two campaigns against the same repo at once.
     """
     removed = 0
     res = _run(["git", "worktree", "list", "--porcelain"], cwd=repo_root, timeout=_GIT_TIMEOUT)
@@ -592,20 +598,24 @@ class WorktreeEnv:
 
     def destroy(self) -> None:
         """Remove the worktree (best-effort) and the whole run tempdir."""
+        scoped = f"git -C {self.repo_root} worktree remove --force {self.worktree}"
         try:
-            _run(
+            res = _run(
                 ["git", "worktree", "remove", "--force", str(self.worktree)],
                 cwd=self.repo_root,
                 timeout=_GIT_TIMEOUT,
             )
-        except (subprocess.TimeoutExpired, OSError):
-            pass  # best-effort; the tempdir removal below is the real cleanup
+            if res.returncode != 0:
+                logger.warning(
+                    "could not remove the worktree registration (%s): %s",
+                    scoped, (res.stderr or res.stdout or "no output").strip()[-500:],
+                )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.warning(
+                "could not remove the worktree registration (%s): %s: %s",
+                scoped, type(exc).__name__, exc,
+            )
         shutil.rmtree(self._root, ignore_errors=True)
-        # Prune the now-dangling worktree registration from the source repo.
-        try:
-            _run(["git", "worktree", "prune"], cwd=self.repo_root, timeout=_GIT_TIMEOUT)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
 
     def __enter__(self) -> "WorktreeEnv":
         return self
