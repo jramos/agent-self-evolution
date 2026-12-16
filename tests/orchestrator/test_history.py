@@ -56,3 +56,34 @@ def test_render_summary_md_mentions_propose_only_and_deployable():
     assert "Propose-only" in md
     assert "tools/fetch" in md
     assert "RID" in md
+
+
+def _pr_failed_row(**extra):
+    return {**_row(2, "tools", "fetch", "failed", "deploy", run_dir="output/y"),
+            "pr_status": "failed", "pr_pushed": "unknown", "pr_branch": "evolve/f", **extra}
+
+
+def test_build_summary_lists_pr_not_opened():
+    rows = [_row(0, "skills", "a", "passed", "deploy", run_dir="output/a"),
+            _pr_failed_row(),
+            _row(3, "tools", "z", "failed", "missing")]
+    summary = build_summary(rows, run_id="R", stopped_early=False)
+    assert summary["pr_not_opened"] == [{
+        "phase": "tools", "name": "fetch", "run_dir": "output/y",
+        "branch": "evolve/f", "pushed": "unknown"}]
+    assert build_summary(rows[:1], run_id="R", stopped_early=False)["pr_not_opened"] == []
+
+
+def test_render_summary_md_pr_not_opened_without_branch():
+    row = _pr_failed_row(pr_branch=None, pr_pushed=None)
+    md = render_summary_md(build_summary([row], run_id="R", stopped_early=False))
+    assert "PR not opened (retry by hand; see the run's gate_decision.json):" in md
+    assert "  - tools/fetch: branch \u2014, pushed \u2014 \u2192 output/y" in md
+    assert "gh " not in md
+
+
+def test_render_summary_md_pr_not_opened_without_run_dir():
+    row = _pr_failed_row(run_dir=None)
+    md = render_summary_md(build_summary([row], run_id="R", stopped_early=False))
+    assert "  - tools/fetch: branch evolve/f, pushed unknown \u2192 \u2014" in md.splitlines()
+    assert "None" not in md

@@ -50,6 +50,7 @@ def build_summary(rows: list[dict], *, run_id: str, stopped_early: bool) -> dict
     by_status: dict[str, int] = {}
     by_decision: dict[str, int] = {}
     deployable = []
+    pr_not_opened = []
     for r in rows:
         by_status[r["status"]] = by_status.get(r["status"], 0) + 1
         decision = r.get("decision")
@@ -59,6 +60,10 @@ def build_summary(rows: list[dict], *, run_id: str, stopped_early: bool) -> dict
             deployable.append(
                 {"phase": r["phase"], "name": r["name"], "run_dir": r.get("run_dir")}
             )
+        if r.get("status") == "failed" and r.get("pr_status") == "failed":
+            pr_not_opened.append({
+                "phase": r["phase"], "name": r["name"], "run_dir": r.get("run_dir"),
+                "branch": r.get("pr_branch"), "pushed": r.get("pr_pushed")})
     return {
         "schema_version": HISTORY_SCHEMA_VERSION,
         "run_id": run_id,
@@ -66,6 +71,7 @@ def build_summary(rows: list[dict], *, run_id: str, stopped_early: bool) -> dict
         "by_status": by_status,
         "by_decision": by_decision,
         "deployable": deployable,
+        "pr_not_opened": pr_not_opened,
         "stopped_early": stopped_early,
         "phases": rows,
     }
@@ -93,4 +99,10 @@ def render_summary_md(summary: dict) -> str:
         lines.append("Deploy-ready for human review:")
         for d in summary["deployable"]:
             lines.append(f"  - {d['phase']}/{d['name']} → {d['run_dir']}/gate_decision.json")
+    if summary.get("pr_not_opened"):
+        lines.append("PR not opened (retry by hand; see the run's gate_decision.json):")
+        for p in summary["pr_not_opened"]:
+            lines.append(
+                f"  - {p['phase']}/{p['name']}: branch {p['branch'] or '—'}, "
+                f"pushed {p['pushed'] or '—'} → {p['run_dir'] or '—'}")
     return "\n".join(lines)

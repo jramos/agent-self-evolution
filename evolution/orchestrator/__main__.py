@@ -51,7 +51,9 @@ def _enforce_propose_only(spec: RunSpec, *, allow_pr: bool) -> RunSpec:
 @click.option("--only", multiple=True, type=click.Choice(PHASES),
               help="Run only these phases (repeatable). Default: all in spec order.")
 @click.option("--resume", is_flag=True, default=False,
-              help="Skip phases already recorded in the run root's run_history.jsonl.")
+              help="Skip phases already recorded in the run root's run_history.jsonl: "
+                   "passed and denied phases, and phases whose PR failed (retry those by "
+                   "hand from the run dir). Other phases, dry-run rows included, re-run.")
 @click.option("--stop-on-error/--continue-on-error", default=False,
               help="Halt on a failed/aborted phase. Default: continue (phases are independent).")
 @click.option("--base-output", default=None, type=click.Path(file_okay=False, path_type=Path),

@@ -54,10 +54,14 @@ from evolution.core.deploy_target import (
     whole_file_renderer,
 )
 from evolution.core.pr_automation import (
+    EXIT_PR_FAILED,
+    PRFailed,
     PRResult,
     create_pr,
     disabled_pr_block,
     pr_block_from_result,
+    pr_failure,
+    render_pr_failure,
 )
 from evolution.core.quality_gate import (
     run_benchmark_hook,
@@ -390,6 +394,7 @@ def main(
         pr_block = disabled_pr_block()
         refusal: BaseException | None = None
         pr_error: Exception | None = None
+        pr_failed: PRFailed | None = None
         if gate.deploy and create_pr_flag:
             read_sha = text_sha256(base_source)
             deploy_block = deploy_target_block(
@@ -412,6 +417,7 @@ def main(
                 if pr_error is None:
                     refusal = record_pr_check(
                         deploy_block, pr_result, against=against, read_sha256=read_sha)
+                    pr_failed = pr_failure(pr_result, base_branch=pr_base_branch)
             else:
                 console.print("[yellow]deploy but no final source to PR (unexpected).[/yellow]")
             gate.decision["deploy_target"] = deploy_block
@@ -428,6 +434,14 @@ def main(
             console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]",
                                 border_style="red"))
             raise SystemExit(EXIT_DEPLOY_TARGET_CHANGED)
+        if pr_failed is not None:
+            message = render_pr_failure(
+                pr_failed, run_dir=output_dir,
+                kept=[Path("repair_trace.json"), _evolved_name(tool_relpath)],
+            )
+            console.print(Panel(escape(message), title="[bold]PR not opened[/bold]",
+                                border_style="red"))
+            raise SystemExit(EXIT_PR_FAILED)
         raise SystemExit(0 if gate.deploy else 1)
     finally:
         env.destroy()
@@ -454,7 +468,6 @@ def _open_pr(env, tool_relpath, final_source, base_source, decision, output_dir,
         base_branch=pr_base_branch,
         branch_prefix=pr_branch_prefix,
         draft=pr_draft,
-        allow_dirty=True,  # the worktree's dirty change IS the repair
         console=console,
         labels=[pr_label] if pr_label else None,
         body_override=body,

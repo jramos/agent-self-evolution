@@ -71,7 +71,7 @@ from evolution.core.lm_timing_callback import (
     register_litellm_failure_callback,
     uncaptured_cost_note,
 )
-from evolution.core.pr_automation import disabled_pr_block
+from evolution.core.pr_automation import PRResult, disabled_pr_block, pr_block_from_result
 from evolution.core.quality_gate import (
     print_skipped_output_notices,
     resolve_floor_fallback,
@@ -234,12 +234,11 @@ def _prompt_pr_block(create_pr_flag: bool) -> dict[str, Any]:
     """
     if not create_pr_flag:
         return disabled_pr_block()
-    return {
-        "status": "skipped",
-        "reason": "prompt-section PR automation deferred (would pollute diff "
-                  "with the local override-hook commit); use --apply + manual PR",
-        "url": None,
-    }
+    return pr_block_from_result(PRResult(
+        status="skipped",
+        reason="prompt-section PR automation deferred (would pollute diff "
+               "with the local override-hook commit); use --apply + manual PR",
+    ))
 
 
 def _warn_uncaptured_cost() -> None:

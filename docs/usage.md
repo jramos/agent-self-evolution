@@ -134,11 +134,11 @@ uv run python -m evolution.skills.evolve_skill --skill X --apply
 # Emit a unified diff instead — review by hand
 uv run python -m evolution.skills.evolve_skill --skill X --patch | git apply
 
-# Open a draft PR against the source repo (branch from origin/main, atomic commit, push, gh pr create)
+# Open a draft PR against the source repo (temporary worktree at origin/main, verified commit, push, gh pr create)
 uv run python -m evolution.skills.evolve_skill --skill X --create-pr --pr-draft
 ```
 
-`--apply` skips (with a warning) when the source is under Claude Code's read-only plugin cache. `--create-pr` skips cleanly when the source isn't git-backed. A deploy writes only into the baseline it scored: if the target changed after the run read it (`--apply`) or `origin/<base>` differs from it (`--create-pr`), nothing is written, `gate_decision.json` records `deploy_target.refused`, and the run exits 4 with the evolved and baseline files kept for a hand merge. `--apply` and `--create-pr` cannot be combined. **Do not pair `--create-pr` with campaign loops** — every accepted run opens its own PR. The `--pr-*` family (base branch, branch prefix, draft, allow-dirty) is documented in [docs/interfaces.md](interfaces.md).
+`--apply` skips (with a warning) when the source is under Claude Code's read-only plugin cache. `--create-pr` skips cleanly when the source isn't git-backed. A deploy writes only into the baseline it scored: if the target changed after the run read it (`--apply`) or `origin/<base>` differs from it (`--create-pr`), nothing is written, `gate_decision.json` records `deploy_target.refused`, and the run exits 4 with the evolved and baseline files kept for a hand merge. `--apply` and `--create-pr` cannot be combined. **Do not pair `--create-pr` with campaign loops** — every accepted run opens its own PR. `--create-pr` commits in a temporary worktree, so the framework does not write your checkout, index or local branches (your hooks and filters still run) and uncommitted changes do not block it; to amend a PR, `git fetch origin <branch>`. A PR that `create_pr` reports as failed (a hook, the commit check, the push or `gh pr create`) exits 5 and keeps the deploy decision and the run artifacts. The panel prints the `gh pr create` command to open the PR by hand only when the branch was or may have been pushed (`pushed` is `yes` or `unknown`, with an `ls-remote` check for the latter); otherwise it says nothing was pushed. An exception raised by or around `create_pr` is recorded the same way and re-raised, so the run exits 1 with a traceback. The `--pr-*` family (base branch, branch prefix, draft) is documented in [docs/interfaces.md](interfaces.md); `--pr-allow-dirty` is deprecated and has no effect.
 
 ## Safety
 

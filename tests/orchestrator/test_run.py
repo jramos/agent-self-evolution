@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
+from evolution.orchestrator.history import LEDGER_NAME, append_row
 from evolution.orchestrator.run import reconcile, run_pipeline
 from evolution.orchestrator.spec import PhaseSpec, RunSpec
 
@@ -76,6 +78,25 @@ class TestReconcile:
     def test_matched_or_skipped_checks_pass(self, result):
         gate = {"decision": "deploy", "deploy_target": {
             "refused": False, "checks": [{"writer": "apply", "result": result}]}}
+        assert reconcile(gate, 0) == ("passed", "deploy")
+
+    def test_failed_pr_without_deploy_target_fails(self):
+        gate = {"decision": "deploy", "pr_created": {"status": "failed"}}
+        assert reconcile(gate, 5) == ("failed", "deploy")
+
+    def test_refused_deploy_target_with_failed_pr_fails(self):
+        gate = {"decision": "deploy", "deploy_target": {"refused": True},
+                "pr_created": {"status": "failed"}}
+        assert reconcile(gate, 4) == ("failed", "deploy")
+
+    @pytest.mark.parametrize("status", ["skipped", "created", "disabled"])
+    def test_other_pr_statuses_pass(self, status):
+        gate = {"decision": "deploy", "pr_created": {"status": status}}
+        assert reconcile(gate, 0) == ("passed", "deploy")
+
+    @pytest.mark.parametrize("block", [None, "x", []])
+    def test_malformed_pr_created_does_not_crash(self, block):
+        gate = {"decision": "deploy", "pr_created": block}
         assert reconcile(gate, 0) == ("passed", "deploy")
 
     @pytest.mark.parametrize("checks", [None, "error", {"result": "error"}, ["error", None]])
@@ -281,3 +302,116 @@ class TestRefusedDeployTarget:
                      resume=True, clock=_CLOCK)
         assert len(second.calls) == 1
         assert "--skill" in second.calls[0]
+
+
+_PR_FAILED = (5, {
+    "decision": "deploy",
+    "pr_created": {"status": "failed", "pushed": "yes", "branch": "evolve/x"},
+    "deploy_target": {"checks": [{"result": "error"}], "refused": False},
+})
+_PR_KEYS = ("pr_status", "pr_pushed", "pr_branch")
+
+
+def _two_phase_spec():
+    return _spec(
+        PhaseSpec("skills", "demo", {}),
+        PhaseSpec("tools", "demo", {"manifest": "m.json"}),
+    )
+
+
+def _ledger_rows(root):
+    return [json.loads(line) for line in (Path(root) / "run_history.jsonl").read_text().splitlines()]
+
+
+class TestPrFailedPhase:
+    def test_row_and_summary(self, tmp_path):
+        spec = _spec(PhaseSpec("skills", "demo", {}))
+        summary = run_pipeline(spec, run_root=tmp_path,
+                               phase_runner=make_runner({"skills-demo": _PR_FAILED}),
+                               clock=_CLOCK)
+        row = summary["phases"][0]
+        assert row["status"] == "failed"
+        assert (row["pr_status"], row["pr_pushed"], row["pr_branch"]) == ("failed", "yes", "evolve/x")
+        assert summary["pr_not_opened"] == [{
+            "phase": "skills", "name": "demo", "run_dir": row["run_dir"],
+            "branch": "evolve/x", "pushed": "yes"}]
+        assert summary["deployable"] == []
+
+    def test_stop_on_error_halts(self, tmp_path):
+        runner = make_runner({"skills-demo": _PR_FAILED})
+        summary = run_pipeline(_two_phase_spec(), run_root=tmp_path, phase_runner=runner,
+                               stop_on_error=True, clock=_CLOCK)
+        assert len(runner.calls) == 1
+        assert summary["stopped_early"] is True
+
+    def test_rows_without_pr_created_have_null_pr_keys(self, tmp_path):
+        spec = _spec(PhaseSpec("skills", "demo", {}))
+        rejected = run_pipeline(spec, run_root=tmp_path / "a", clock=_CLOCK,
+                                phase_runner=make_runner({"skills-demo": (0, {"decision": "reject"})}))
+        dry = run_pipeline(spec, run_root=tmp_path / "b", clock=_CLOCK,
+                           phase_runner=make_runner(), dry_run=True)
+        for summary in (rejected, dry):
+            assert all(summary["phases"][0][k] is None for k in _PR_KEYS)
+
+    def test_non_string_pr_values_are_null(self, tmp_path):
+        gate = {"decision": "deploy",
+                "pr_created": {"status": "created", "pushed": True, "branch": 7}}
+        summary = run_pipeline(_spec(PhaseSpec("skills", "demo", {})), run_root=tmp_path,
+                               phase_runner=make_runner({"skills-demo": (0, gate)}),
+                               clock=_CLOCK)
+        row = summary["phases"][0]
+        assert row["pr_status"] == "created"
+        assert row["pr_pushed"] is None
+        assert row["pr_branch"] is None
+
+    def test_resume_does_not_rerun_pr_failed_phase(self, tmp_path, caplog):
+        spec = _two_phase_spec()
+        first = run_pipeline(spec, run_root=tmp_path, clock=_CLOCK,
+                             phase_runner=make_runner({"skills-demo": _PR_FAILED,
+                                                       "tools-demo": (1, None)}))
+        skills_dir = Path(first["phases"][0]["run_dir"])
+        second = make_runner({"tools-demo": (1, None)})
+        with caplog.at_level(logging.INFO, logger="evolution.orchestrator.run"):
+            summary = run_pipeline(spec, run_root=tmp_path, phase_runner=second,
+                                   resume=True, clock=_CLOCK)
+        assert len(second.calls) == 1
+        assert "--skill" not in second.calls[0]
+        assert (skills_dir / "gate_decision.json").exists()
+        assert [r["spec_index"] for r in _ledger_rows(tmp_path)
+                if r["phase"] == "skills"] == [0]
+        assert summary["by_status"]["failed"] >= 1
+        assert [e["phase"] for e in summary["pr_not_opened"]] == ["skills"]
+        assert summary["deployable"] == []
+        assert "PR not opened for skills/demo; not re-run" in caplog.text
+
+    @pytest.mark.parametrize("outcome", [
+        (1, None), _REFUSED, (2, {"decision": "aborted"})], ids=["missing", "refused", "aborted"])
+    def test_other_failed_phases_still_rerun(self, tmp_path, outcome):
+        spec = _spec(PhaseSpec("skills", "demo", {}))
+        run_pipeline(spec, run_root=tmp_path, clock=_CLOCK,
+                     phase_runner=make_runner({"skills-demo": outcome}))
+        second = make_runner()
+        run_pipeline(spec, run_root=tmp_path, phase_runner=second, resume=True, clock=_CLOCK)
+        assert len(second.calls) == 1
+
+    def test_resume_legacy_row_without_pr_status_reruns(self, tmp_path):
+        spec = _spec(PhaseSpec("skills", "demo", {}))
+        append_row(tmp_path / LEDGER_NAME, {
+            "spec_index": 0, "phase": "skills", "name": "demo", "status": "failed",
+            "decision": "deploy", "run_dir": str(tmp_path / "skills-demo")})
+        second = make_runner()
+        run_pipeline(spec, run_root=tmp_path, phase_runner=second, resume=True, clock=_CLOCK)
+        assert len(second.calls) == 1
+
+    def test_later_created_row_supersedes_failed(self, tmp_path):
+        spec = _spec(PhaseSpec("skills", "demo", {}))
+        run_pipeline(spec, run_root=tmp_path, clock=_CLOCK,
+                     phase_runner=make_runner({"skills-demo": _PR_FAILED}))
+        append_row(tmp_path / LEDGER_NAME, {
+            "spec_index": 0, "phase": "skills", "name": "demo", "status": "passed",
+            "decision": "deploy", "pr_status": "created", "run_dir": str(tmp_path / "skills-demo")})
+        second = make_runner()
+        summary = run_pipeline(spec, run_root=tmp_path, phase_runner=second,
+                               resume=True, clock=_CLOCK)
+        assert second.calls == []
+        assert summary["pr_not_opened"] == []

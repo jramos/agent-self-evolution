@@ -12,6 +12,7 @@ import random
 import sys
 import time
 import traceback
+import warnings
 from pathlib import Path
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
@@ -48,6 +49,7 @@ from evolution.core.deploy_target import (
     DeployRefused,
     attempt_deploy_write,
     deploy_target_block,
+    record_check,
     record_pr_check,
     render_refusal,
     require_path_unchanged,
@@ -62,10 +64,15 @@ from evolution.core.hermes_provider import (
     resolved_lms_dump,
 )
 from evolution.core.pr_automation import (
+    EXIT_PR_FAILED,
+    PRFailed,
+    PRResult,
     create_pr,
     disabled_pr_block,
     find_git_root,
     pr_block_from_result,
+    pr_failure,
+    render_pr_failure,
 )
 from evolution.core.quality_gate import (
     CL_NULL_FALSE_PASS_WARN_RATE,
@@ -944,7 +951,17 @@ def evolve(
 
     ``regression_guard=None`` turns the guard on exactly when a closed-loop
     suite is given.
+
+    With ``create_pr_flag``, a failed PR raises ``PRFailed`` after every
+    artifact and ``gate_decision.json`` are written; a refused deploy target
+    raises ``DeployRefused``.
     """
+    if pr_allow_dirty:
+        warnings.warn(
+            "evolve(pr_allow_dirty=...) is deprecated and has no effect",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     if regression_guard and closed_loop_suite_path is None:
         raise ValueError(
             "regression_guard requires closed_loop_suite_path: the guard re-runs "
@@ -2461,40 +2478,61 @@ def evolve(
                 unit="file", path=str(skill_path), read_sha256=read_sha
             )
             held: Optional[BaseException] = None
+            pr_failed: Optional[PRFailed] = None
+            pr_error: Optional[Exception] = None
             pr_created_block: dict[str, Any] = disabled_pr_block()
             if growth_pass and create_pr_flag:
-                source_repo_root = find_git_root(skill_path)
-                source_artifact_relpath = (
-                    str(skill_path.relative_to(source_repo_root))
-                    if source_repo_root is not None
-                    else str(skill_path)
-                )
-                pr_against = f"origin/{pr_base_branch}:{source_artifact_relpath}"
-                pr_result = create_pr(
-                    source_repo_root=source_repo_root,
-                    source_artifact_relpath=source_artifact_relpath,
-                    artifact_name=skill_name,
-                    gate_decision=decision_payload,
-                    metrics={
-                        "baseline_mean": avg_baseline,
-                        "evolved_mean": avg_evolved,
-                        "delta": improvement,
-                    },
-                    base_branch=pr_base_branch,
-                    branch_prefix=pr_branch_prefix,
-                    draft=pr_draft,
-                    allow_dirty=pr_allow_dirty,
-                    console=console,
-                    render_artifact=whole_file_renderer(
-                        expected_sha256=read_sha,
-                        new_text=deployed_full,
-                        target=pr_against,
-                    ),
-                )
+                pr_against = str(skill_path)
+                try:
+                    source_repo_root = find_git_root(skill_path)
+                    source_artifact_relpath = (
+                        str(skill_path.relative_to(source_repo_root))
+                        if source_repo_root is not None
+                        else str(skill_path)
+                    )
+                    pr_against = f"origin/{pr_base_branch}:{source_artifact_relpath}"
+                    pr_result = create_pr(
+                        source_repo_root=source_repo_root,
+                        source_artifact_relpath=source_artifact_relpath,
+                        artifact_name=skill_name,
+                        gate_decision=decision_payload,
+                        metrics={
+                            "baseline_mean": avg_baseline,
+                            "evolved_mean": avg_evolved,
+                            "delta": improvement,
+                        },
+                        base_branch=pr_base_branch,
+                        branch_prefix=pr_branch_prefix,
+                        draft=pr_draft,
+                        console=console,
+                        render_artifact=whole_file_renderer(
+                            expected_sha256=read_sha,
+                            new_text=deployed_full,
+                            target=pr_against,
+                        ),
+                    )
+                except Exception as exc:
+                    # create_pr returns a failed result for any error once its
+                    # temporary worktree exists, so an exception here means
+                    # nothing was pushed: record it, write the gate and the
+                    # artifacts, then re-raise at the tail.
+                    pr_error = exc
+                    message = f"{type(exc).__name__}: {exc}"
+                    pr_result = PRResult(status="failed", reason=message)
+                    record_check(
+                        deploy_block,
+                        writer="create_pr",
+                        against=pr_against,
+                        found_sha256=None,
+                        result="error",
+                        reason=message,
+                    )
+                else:
+                    held = record_pr_check(
+                        deploy_block, pr_result, against=pr_against, read_sha256=read_sha
+                    )
+                    pr_failed = pr_failure(pr_result, base_branch=pr_base_branch)
                 pr_created_block = pr_block_from_result(pr_result)
-                held = record_pr_check(
-                    deploy_block, pr_result, against=pr_against, read_sha256=read_sha
-                )
             decision_payload["pr_created"] = pr_created_block
 
             if growth_pass and apply_in_place:
@@ -2556,9 +2594,9 @@ def evolve(
                 console.print(
                     f"  [green]✓ PR opened: {pr_created_block['url']}[/green]"
                 )
-            elif pr_created_block["status"] in ("skipped", "failed"):
+            elif pr_created_block["status"] == "skipped":
                 console.print(
-                    f"  [yellow]PR automation {pr_created_block['status']}: "
+                    f"  [yellow]PR automation skipped: "
                     f"{pr_created_block['reason']}[/yellow]"
                 )
 
@@ -2682,8 +2720,11 @@ def evolve(
                 console.print(f"\n[yellow]⚠ Evolution did not improve skill (change: {improvement:+.3f})[/yellow]")
                 console.print("  Try: more iterations, better eval dataset, or different optimizer model")
 
+            if pr_error is not None:
+                raise pr_error
+            held = held or pr_failed
             if held is not None:
-                if isinstance(held, DeployRefused):
+                if isinstance(held, (DeployRefused, PRFailed)):
                     held.run_dir = output_dir
                 raise held
         except (HermesHomeError, HermesProviderError) as exc:
@@ -3087,9 +3128,8 @@ def evolve(
     "pr_allow_dirty",
     is_flag=True,
     default=False,
-    help="Override --create-pr's dirty-tree refusal. Default behavior "
-         "skips PR creation when the source repo has uncommitted changes "
-         "to avoid sweeping unrelated edits into the evolution PR.",
+    help="DEPRECATED. No effect: --create-pr builds the PR in a temporary "
+         "worktree and never reads your working tree.",
 )
 @click.option(
     "--closed-loop-during-evolution",
@@ -3367,6 +3407,14 @@ def main(skill, iterations, eval_source, accept_split_drift, dataset_path, outpu
         )
         console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]", border_style="red"))
         sys.exit(EXIT_DEPLOY_TARGET_CHANGED)
+    except PRFailed as exc:
+        message = render_pr_failure(
+            exc,
+            run_dir=exc.run_dir,
+            kept=[Path("evolved_skill.md"), Path("baseline_skill.md")],
+        )
+        console.print(Panel(escape(message), title="[bold]PR not opened[/bold]", border_style="red"))
+        sys.exit(EXIT_PR_FAILED)
 
 
 if __name__ == "__main__":

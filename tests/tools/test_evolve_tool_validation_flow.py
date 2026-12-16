@@ -404,7 +404,7 @@ class TestPRAutomationWiring:
         run_dir = tmp_path / "run"
         self._run(temp_manifest, run_dir, create_pr_flag=False)
         payload = json.loads((run_dir / "gate_decision.json").read_text())
-        # All 5 fields present even when disabled — keeps downstream
+        # All 6 fields present even when disabled — keeps downstream
         # consumers free to use payload["pr_created"]["url"] without
         # special-casing the absence of the key.
         assert payload["pr_created"] == {
@@ -413,6 +413,7 @@ class TestPRAutomationWiring:
             "branch": None,
             "commit_sha": None,
             "url": None,
+            "pushed": "no",
         }
         assert payload["run_inputs"]["create_pr"] is False
 

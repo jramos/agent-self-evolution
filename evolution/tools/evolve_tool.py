@@ -13,6 +13,7 @@ import json
 import logging
 import sys
 import time
+import warnings
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -89,11 +90,15 @@ from evolution.core.lm_timing_callback import (
     register_litellm_failure_callback,
 )
 from evolution.core.pr_automation import (
+    EXIT_PR_FAILED,
+    PRFailed,
     create_pr,
     disabled_pr_block,
     PRResult,
     find_git_root,
     pr_block_from_result,
+    pr_failure,
+    render_pr_failure,
 )
 from evolution.core.quality_gate import (
     QUALITY_GATE_PRESETS,
@@ -603,7 +608,17 @@ def evolve(
     """Evolve one tool description inside a manifest.
 
     Returns a dict summary of the run (mirrors metrics.json).
+
+    With ``create_pr_flag``, a failed PR raises ``PRFailed`` after every
+    artifact and ``gate_decision.json`` are written; a refused deploy target
+    raises ``DeployRefused``.
     """
+    if pr_allow_dirty:
+        warnings.warn(
+            "evolve(pr_allow_dirty=...) is deprecated and has no effect",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     if regression_guard and closed_loop_suite_path is None:
         raise ValueError(
             "regression_guard requires closed_loop_suite_path: the guard re-runs "
@@ -1823,6 +1838,8 @@ def evolve(
             # deploy_target) land in it — calibration scripts grepping them
             # don't have to special-case a re-write or missing key.
             held: Optional[BaseException] = None
+            pr_failed: Optional[PRFailed] = None
+            pr_error: Optional[Exception] = None
             deploy_block: Optional[dict[str, Any]] = None
             if growth_pass:
                 read_sha = selector_surface_sha256(manifest)
@@ -1848,40 +1865,59 @@ def evolve(
                         reason="pr_unsupported_source",
                     )
                 else:
-                    source_repo_root = find_git_root(manifest_path)
-                    source_artifact_relpath = (
-                        str(manifest_path.relative_to(source_repo_root))
-                        if source_repo_root is not None
-                        else str(manifest_path)
-                    )
-                    pr_against = f"origin/{pr_base_branch}:{source_artifact_relpath}"
-                    pr_result = create_pr(
-                        source_repo_root=source_repo_root,
-                        source_artifact_relpath=source_artifact_relpath,
-                        artifact_name=tool_name,
-                        gate_decision=decision_payload,
-                        metrics={
-                            "baseline_mean": avg_baseline,
-                            "evolved_mean": avg_evolved,
-                            "delta": improvement,
-                        },
-                        base_branch=pr_base_branch,
-                        branch_prefix=pr_branch_prefix,
-                        draft=pr_draft,
-                        allow_dirty=pr_allow_dirty,
-                        console=console,
-                        render_artifact=lambda base: source.render_evolved(
-                            base,
-                            tool_name,
-                            evolved_description,
-                            expected_sha256=read_sha,
+                    pr_against = str(manifest_path)
+                    try:
+                        source_repo_root = find_git_root(manifest_path)
+                        source_artifact_relpath = (
+                            str(manifest_path.relative_to(source_repo_root))
+                            if source_repo_root is not None
+                            else str(manifest_path)
+                        )
+                        pr_against = f"origin/{pr_base_branch}:{source_artifact_relpath}"
+                        pr_result = create_pr(
+                            source_repo_root=source_repo_root,
+                            source_artifact_relpath=source_artifact_relpath,
+                            artifact_name=tool_name,
+                            gate_decision=decision_payload,
+                            metrics={
+                                "baseline_mean": avg_baseline,
+                                "evolved_mean": avg_evolved,
+                                "delta": improvement,
+                            },
+                            base_branch=pr_base_branch,
+                            branch_prefix=pr_branch_prefix,
+                            draft=pr_draft,
+                            console=console,
+                            render_artifact=lambda base: source.render_evolved(
+                                base,
+                                tool_name,
+                                evolved_description,
+                                expected_sha256=read_sha,
+                                writer="create_pr",
+                                target=pr_against,
+                            ),
+                        )
+                    except Exception as exc:
+                        # create_pr returns a failed result for any error once
+                        # its temporary worktree exists, so an exception here
+                        # means nothing was pushed: record it, write the gate
+                        # and the artifacts, then re-raise at the tail.
+                        pr_error = exc
+                        message = f"{type(exc).__name__}: {exc}"
+                        pr_result = PRResult(status="failed", reason=message)
+                        record_check(
+                            deploy_block,
                             writer="create_pr",
-                            target=pr_against,
-                        ),
-                    )
-                    held = record_pr_check(
-                        deploy_block, pr_result, against=pr_against, read_sha256=read_sha
-                    )
+                            against=pr_against,
+                            found_sha256=None,
+                            result="error",
+                            reason=message,
+                        )
+                    else:
+                        held = record_pr_check(
+                            deploy_block, pr_result, against=pr_against, read_sha256=read_sha
+                        )
+                        pr_failed = pr_failure(pr_result, base_branch=pr_base_branch)
                 pr_created_block = pr_block_from_result(pr_result)
             decision_payload["pr_created"] = pr_created_block
 
@@ -1942,9 +1978,9 @@ def evolve(
                 console.print(
                     f"  [green]✓ PR opened: {pr_created_block['url']}[/green]"
                 )
-            elif pr_created_block["status"] in ("skipped", "failed"):
+            elif pr_created_block["status"] == "skipped":
                 console.print(
-                    f"  [yellow]PR automation {pr_created_block['status']}: "
+                    f"  [yellow]PR automation skipped: "
                     f"{pr_created_block['reason']}[/yellow]"
                 )
 
@@ -2060,8 +2096,11 @@ def evolve(
                     f"\n[yellow]⚠ Evolution did not improve tool description (change: {improvement:+.3f})[/yellow]"
                 )
 
+            if pr_error is not None:
+                raise pr_error
+            held = held or pr_failed
             if held is not None:
-                if isinstance(held, DeployRefused):
+                if isinstance(held, (DeployRefused, PRFailed)):
                     held.run_dir = output_dir
                 raise held
             return metrics
@@ -2410,9 +2449,8 @@ def evolve(
     "pr_allow_dirty",
     is_flag=True,
     default=False,
-    help="Override --create-pr's dirty-tree refusal. Default behavior "
-         "skips PR creation when the source repo has uncommitted changes "
-         "to avoid sweeping unrelated edits into the evolution PR.",
+    help="DEPRECATED. No effect: --create-pr builds the PR in a temporary "
+         "worktree and never reads your working tree.",
 )
 @click.option(
     "--closed-loop-in-valset/--no-closed-loop-in-valset",
@@ -2597,6 +2635,14 @@ def main(
         )
         console.print(Panel(escape(message), title="[bold]Deploy refused[/bold]", border_style="red"))
         sys.exit(EXIT_DEPLOY_TARGET_CHANGED)
+    except PRFailed as exc:
+        message = render_pr_failure(
+            exc,
+            run_dir=exc.run_dir,
+            kept=[Path("evolved_manifest.json"), Path("baseline_manifest.json")],
+        )
+        console.print(Panel(escape(message), title="[bold]PR not opened[/bold]", border_style="red"))
+        sys.exit(EXIT_PR_FAILED)
 
 
 if __name__ == "__main__":
