@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import math
 import re
 import threading
 from collections.abc import Mapping
@@ -43,6 +44,32 @@ ROLE_CONSEQUENCES: dict[str, str] = {
     "relevance": "the candidate is dropped",
     UNSCOPED: "recorded only",
 }
+
+ScoreClass = Literal["clean", "clamped", "suspected_scale", "non_finite", "unparseable"]
+SCORE_CLASSES: tuple[str, ...] = ScoreClass.__args__
+_SCALE_FORM = re.compile(
+    r"[+-]?\d+(?:\.\d+)?\s*(?:/\s*\d+(?:\.\d+)?|%|out of\s+\d+(?:\.\d+)?)", re.IGNORECASE
+)
+
+
+def classify_score_string(value: object) -> ScoreClass:
+    """The class of one judge score string; never changes the value a parser returns."""
+    try:
+        text = str(value).strip()
+    except Exception:
+        return "unparseable"
+    try:
+        number = float(text)
+    except (ValueError, TypeError):
+        return "suspected_scale" if _SCALE_FORM.fullmatch(text) else "unparseable"
+    if not math.isfinite(number):
+        return "non_finite"
+    if 0.0 <= number <= 1.0:
+        return "clean"
+    if 1.0 < number <= 100.0:
+        return "suspected_scale"
+    return "clamped"
+
 
 RECOGNISED_COMPLETE_NATIVE = frozenset(
     {"end_turn", "stop_sequence", "eos", "eos_token", "STOP", "COMPLETE", "tool_use"}

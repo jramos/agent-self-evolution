@@ -22,8 +22,10 @@ from evolution.core.lm_integrity import (
     LMOutputIncomplete,
     LMOutputTruncated,
     LMOutputUnverified,
+    SCORE_CLASSES,
     ResponseFacts,
     active_scope,
+    classify_score_string,
     lm_role,
     normalize_model_id,
     response_facts,
@@ -509,3 +511,48 @@ class TestLedgerIntegrity:
     def test_response_facts_unreported_served_model(self, served):
         response = SimpleNamespace(model=served, choices=[_choice("stop")])
         assert response_facts(response).served_model is None
+
+
+_REFERENCE_FALLBACK = 0.5
+
+
+def _main_clamp(value):  # frozen copy of the shipped parser, for parity checks
+    try:
+        return min(1.0, max(0.0, float(str(value).strip())))
+    except (ValueError, TypeError):
+        return _REFERENCE_FALLBACK
+
+
+CLASS_CASES = [
+    ("0.8", "clean"), (" 0.8\n", "clean"), ("1e-1", "clean"), ("0", "clean"), ("1", "clean"),
+    ("1.0", "clean"), ("0.5 ", "clean"),
+    ("-1", "clamped"), ("-0.2", "clamped"), ("150", "clamped"), ("100.0001", "clamped"),
+    ("1.0000001", "suspected_scale"), ("1.5", "suspected_scale"), ("3", "suspected_scale"),
+    ("8", "suspected_scale"), ("80", "suspected_scale"), ("100", "suspected_scale"),
+    ("0_8", "suspected_scale"),
+    ("8/10", "suspected_scale"), ("80%", "suspected_scale"), ("8 out of 10", "suspected_scale"),
+    ("nan", "non_finite"), ("inf", "non_finite"), ("-inf", "non_finite"),
+    ("Infinity", "non_finite"), ("1e400", "non_finite"),
+    ("", "unparseable"), ("High", "unparseable"), ("0.8 (good)", "unparseable"),
+    ("None", "unparseable"), (None, "unparseable"), (True, "unparseable"),
+    ([0.8], "unparseable"),
+]
+
+
+class TestClassifyScoreString:
+    @pytest.mark.parametrize(("raw", "expected"), CLASS_CASES)
+    def test_class_of_each_string(self, raw, expected):
+        assert classify_score_string(raw) == expected
+
+    def test_class_names_are_the_closed_set(self):
+        assert SCORE_CLASSES == ("clean", "clamped", "suspected_scale", "non_finite", "unparseable")
+
+    def test_unparseable_strings_are_exactly_those_the_parser_makes_neutral(self):
+        for raw, expected in CLASS_CASES:
+            if expected == "unparseable":
+                assert _main_clamp(raw) == _REFERENCE_FALLBACK
+
+    def test_non_string_inputs_follow_clamp_semantics(self):
+        assert classify_score_string(0.8) == "clean"
+        assert classify_score_string(8) == "suspected_scale"
+        assert classify_score_string(float("nan")) == "non_finite"
