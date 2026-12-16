@@ -103,6 +103,7 @@ from evolution.core.quality_gate import (
     resolve_proposer_mode,
     run_benchmark_hook,
     text_unchanged,
+    try_write_provider_abort,
     write_artifact,
     write_cl_baseline_incomplete_abort,
     write_cost_ceiling_abort,
@@ -680,6 +681,7 @@ def evolve(
     root_logger.addHandler(file_handler)
     evolved_description: Optional[str] = None
     run_inputs: Optional[dict] = None
+    stage = "preflight"
 
     def _abort_run_inputs() -> dict[str, Any]:
         # The abort can fire before the deploy path has built run_inputs.
@@ -1119,6 +1121,7 @@ def evolve(
                 reflection_minibatch_size=config.reflection_minibatch_size,
                 gepa_kwargs={"acceptance_criterion": config.gepa_acceptance},
             )
+            stage = "optimization"
             optimized_module = optimizer.compile(
                 baseline_module, trainset=trainset, valset=valset,
             )
@@ -1163,6 +1166,7 @@ def evolve(
                 )
             else:
                 evolved_description = optimized_module.description_text
+            stage = "post_optimization"
 
             console.print("\n[bold]Validating evolved description (static checks)[/bold]")
             static_constraints = validator.validate_candidate_static(
@@ -2061,7 +2065,33 @@ def evolve(
                     held.run_dir = output_dir
                 raise held
             return metrics
-        except (HermesHomeError, HermesProviderError, UnpricedModelRefused) as exc:
+        except (HermesHomeError, HermesProviderError) as exc:
+            logger.error("Run stopped: %s", exc)
+            try:
+                abort_inputs = _abort_run_inputs()
+            except Exception as err:
+                abort_inputs = None
+                logger.warning(
+                    "Could not build run inputs for the abort record: %s: %s",
+                    type(err).__name__, err,
+                )
+            preserved_fields = _preserve_candidate(
+                output_dir, manifest, tool_name, baseline_description, evolved_description,
+            )
+            if abort_inputs is not None:
+                try_write_provider_abort(
+                    exc,
+                    stage=stage,
+                    output_dir=output_dir,
+                    run_inputs=abort_inputs,
+                    extra_fields={
+                        "artifact_type": "tool_description",
+                        "target_tool": tool_name,
+                        **preserved_fields,
+                    },
+                )
+            raise
+        except UnpricedModelRefused as exc:
             logger.error("Run stopped: %s", exc)
             raise
         except CostCeilingExceeded as exc:

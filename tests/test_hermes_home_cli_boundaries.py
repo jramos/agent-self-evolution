@@ -72,7 +72,8 @@ def test_evolve_skill_sessiondb_refused_profile_exits_cleanly(tmp_path, refused_
     assert "Run stopped: " in (tmp_path / "run" / "run.log").read_text()
 
 
-def test_evolve_tool_sessiondb_refused_profile_exits_cleanly(tmp_path, refused_profile):
+def test_evolve_tool_sessiondb_refused_profile_exits_cleanly(tmp_path, refused_profile, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     tools_dir = tmp_path / "tools"
     tools_dir.mkdir()
     (tools_dir / "__init__.py").write_text("")
@@ -257,7 +258,10 @@ def test_evolve_skill_closed_loop_refused_profile_exits_cleanly(tmp_path, suite_
     _assert_clean_refusal(result)
 
 
-def test_evolve_tool_closed_loop_refused_profile_exits_cleanly(tmp_path, suite_path, fake_hermes_repo):
+def test_evolve_tool_closed_loop_refused_profile_exits_cleanly(
+    tmp_path, suite_path, fake_hermes_repo, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
     fake_builder = MagicMock()
     fake_builder.generate_tool_selection.return_value = _examples(30)
     with patch("evolution.tools.evolve_tool.SyntheticDatasetBuilder", return_value=fake_builder), \
