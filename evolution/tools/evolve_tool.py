@@ -386,7 +386,7 @@ def _locked_hermes_apply(
     """
     from evolution.validation.validator import ConcurrentRunError, exclusive_target_lock
 
-    lock_dir = manifest.find_tool(tool_name).source_location[0].parent
+    lock_dir = manifest.find_tool(tool_name).source_location[0].resolve().parent
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(exclusive_target_lock(lock_dir))

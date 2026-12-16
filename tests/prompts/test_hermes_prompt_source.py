@@ -1,6 +1,7 @@
 """Tests for HermesPromptSource — AST-based read/write/list."""
 from __future__ import annotations
 
+import stat
 import textwrap
 from pathlib import Path
 
@@ -87,6 +88,38 @@ def test_write_preserves_file_parseability(fake_hermes_repo: Path):
     # File must still be valid Python.
     import ast as _ast
     _ast.parse((fake_hermes_repo / "agent" / "prompt_builder.py").read_text())
+
+
+@pytest.mark.parametrize("want", [0o644, 0o755])
+def test_write_keeps_mode(fake_hermes_repo: Path, want: int):
+    pb = fake_hermes_repo / "agent" / "prompt_builder.py"
+    pb.chmod(want)
+    HermesPromptSource(hermes_repo=fake_hermes_repo).write("MEMORY_GUIDANCE", "new")
+    assert oct(stat.S_IMODE(pb.stat().st_mode)) == oct(want)
+
+
+def test_write_keeps_setgid_bit(fake_hermes_repo: Path):
+    pb = fake_hermes_repo / "agent" / "prompt_builder.py"
+    pb.chmod(0o2755)
+    if stat.S_IMODE(pb.stat().st_mode) != 0o2755:
+        pytest.skip("host does not keep the setgid bit")
+    HermesPromptSource(hermes_repo=fake_hermes_repo).write("MEMORY_GUIDANCE", "new")
+    assert oct(stat.S_IMODE(pb.stat().st_mode)) == oct(0o2755)
+
+
+def test_write_through_a_symlinked_prompt_builder(fake_hermes_repo: Path, tmp_path: Path):
+    link = fake_hermes_repo / "agent" / "prompt_builder.py"
+    real = tmp_path / "elsewhere" / "prompt_builder.py"
+    real.parent.mkdir()
+    real.write_bytes(link.read_bytes())
+    link.unlink()
+    link.symlink_to(real)
+
+    HermesPromptSource(hermes_repo=fake_hermes_repo).write("MEMORY_GUIDANCE", "new")
+
+    assert link.is_symlink()
+    assert HermesPromptSource(hermes_repo=fake_hermes_repo).read("MEMORY_GUIDANCE") == "new"
+    assert "'new'" in real.read_text()
 
 
 def test_write_unknown_section_raises(fake_hermes_repo: Path):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import stat
 from pathlib import Path
 
 import pytest
@@ -315,7 +316,7 @@ class TestApplyEvolved:
         def boom(src, dst):
             raise OSError("simulated replace failure")
 
-        monkeypatch.setattr("evolution.tools.tool_source.os.replace", boom)
+        monkeypatch.setattr("evolution.core.atomic_write.os.replace", boom)
 
         with pytest.raises(OSError, match="simulated replace failure"):
             source.apply_evolved(
@@ -493,6 +494,51 @@ class TestApplyEvolved:
         assert new_mode == original_mode, (
             f"permissions clobbered: was {oct(original_mode)}, became {oct(new_mode)}"
         )
+
+    @staticmethod
+    def _apply_simple_tool(root: Path) -> None:
+        source = HermesToolSource(root)
+        manifest = source.find_manifest(root)
+        assert source.apply_evolved(
+            source_path=root,
+            target_tool="simple_tool",
+            new_description="new description",
+            expected_sha256=selector_surface_sha256(manifest),
+        ) == "applied"
+
+    @pytest.mark.parametrize("want", [0o644, 0o755])
+    def test_apply_evolved_keeps_mode(self, hermes_fixture_copy: Path, want: int):
+        file_path = hermes_fixture_copy / "simple_tool.py"
+        file_path.chmod(want)
+
+        self._apply_simple_tool(hermes_fixture_copy)
+
+        assert oct(stat.S_IMODE(file_path.stat().st_mode)) == oct(want)
+
+    def test_apply_evolved_keeps_setgid_bit(self, hermes_fixture_copy: Path):
+        file_path = hermes_fixture_copy / "simple_tool.py"
+        file_path.chmod(0o2755)
+        if stat.S_IMODE(file_path.stat().st_mode) != 0o2755:
+            pytest.skip("host does not keep the setgid bit")
+
+        self._apply_simple_tool(hermes_fixture_copy)
+
+        assert oct(stat.S_IMODE(file_path.stat().st_mode)) == oct(0o2755)
+
+    def test_apply_evolved_through_a_symlinked_tool_file(
+        self, hermes_fixture_copy: Path, tmp_path: Path
+    ):
+        link = hermes_fixture_copy / "simple_tool.py"
+        real = tmp_path / "outside" / "simple_tool.py"
+        real.parent.mkdir()
+        shutil.copy2(link, real)
+        link.unlink()
+        link.symlink_to(real)
+
+        self._apply_simple_tool(hermes_fixture_copy)
+
+        assert link.is_symlink()
+        assert "new description" in real.read_text()
 
 
 class TestSidecarMetadata:

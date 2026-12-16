@@ -10,11 +10,9 @@ from __future__ import annotations
 
 import ast
 import logging
-import os
-import shutil
-import tempfile
 from pathlib import Path
 
+from evolution.core.atomic_write import atomic_write_bytes
 from evolution.prompts.prompt_source import SectionDescriptor
 
 logger = logging.getLogger(__name__)
@@ -84,8 +82,9 @@ class HermesPromptSource:
         round-trips byte-equal regardless of embedded newlines, quotes,
         or backslashes. Other constants are left verbatim.
 
-        The write is atomic (tempfile + ``os.replace``) and guarded: the
-        new bytes must parse as Python before the original is replaced.
+        The write is atomic (``atomic_write_bytes``: the file's mode and a
+        symlink survive) and guarded: the new bytes must parse as Python
+        before the original is replaced.
         A botched splice (only possible if AST extraction were wrong)
         raises and leaves ``prompt_builder.py`` untouched, rather than
         leaving the user's Hermes unstartable.
@@ -112,20 +111,7 @@ class HermesPromptSource:
                 f"would not parse as Python ({exc}). Original file untouched."
             ) from exc
 
-        self._atomic_write_bytes(self.prompt_builder_path, new_bytes)
-
-    @staticmethod
-    def _atomic_write_bytes(path: Path, data: bytes) -> None:
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=path.suffix)
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            shutil.copymode(path, tmp_path)
-            os.replace(tmp_path, path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_write_bytes(self.prompt_builder_path, new_bytes)
 
 
 def _byte_offset(data: bytes, lineno: int, col_offset: int) -> int:

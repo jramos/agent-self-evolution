@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import os
 import re
 from pathlib import Path
 from unittest.mock import patch
@@ -180,6 +181,38 @@ class TestHermesApply:
         assert gate["deploy_target"]["refused"] is True
         assert spy.call_count == 1
         assert HermesPromptSource(tmp_path).read(_SECTION) == _BASELINE
+
+    def test_hermes_lock_is_taken_on_the_real_file_directory(self, tmp_path):
+        from unittest.mock import MagicMock
+
+        from evolution.prompts import backend as backend_mod
+
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        link_dir = tmp_path / "agent"
+        link_dir.mkdir()
+        (real_dir / "prompt_builder.py").write_text("X = 1\n")
+        link = link_dir / "prompt_builder.py"
+        link.symlink_to(real_dir / "prompt_builder.py")
+        locked = []
+
+        @contextlib.contextmanager
+        def record(dir_path):
+            locked.append(Path(os.path.realpath(dir_path)))
+            yield
+
+        backend = backend_mod.PromptBackend(
+            source=MagicMock(spec=HermesPromptSource),
+            installer=MagicMock(),
+            runner=MagicMock(),
+            baseline_text="X",
+            deploy_target=link,
+            target_region_sha256=None,
+        )
+        with patch.object(backend_mod, "exclusive_target_lock", record), \
+                patch.object(backend_mod.PromptBackend, "_check_and_write", return_value="applied"):
+            assert backend.deploy(_SECTION, "new") == "applied"
+        assert locked == [Path(os.path.realpath(real_dir))]
 
     def test_hermes_builder_deleted_refuses(self, tmp_path):
         builder = _builder(tmp_path)

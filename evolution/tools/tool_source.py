@@ -12,15 +12,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
-import shutil
-import tempfile
 from dataclasses import dataclass, field
 from json.decoder import scanstring
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from evolution.core.atomic_write import atomic_write_bytes
 from evolution.core.deploy_target import (
     DeployTargetChanged,
     Writer,
@@ -311,21 +309,6 @@ def _plugin_cache_status(path: Path) -> ApplyStatus | None:
     return "skipped_plugin_cache"
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=path.suffix)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        # mkstemp creates files with mode 0600; copy the original mode
-        # so atomic replace doesn't clobber the source file's perms.
-        shutil.copymode(path, tmp_path)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 class ToolSource(Protocol):
     """Protocol for tool-manifest discovery adapters."""
 
@@ -444,7 +427,7 @@ class MCPManifestSource:
             writer="apply",
             target=str(source_path),
         )
-        _atomic_write_bytes(source_path.resolve(), new_bytes)
+        atomic_write_bytes(source_path, new_bytes)
         return "applied"
 
 

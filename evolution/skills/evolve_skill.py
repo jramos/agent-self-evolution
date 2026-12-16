@@ -8,11 +8,8 @@ Usage:
 import difflib
 import json
 import logging
-import os
 import random
-import shutil
 import sys
-import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -35,6 +32,7 @@ from evolution.core.config import EvolutionConfig
 from evolution.core import config as core_config
 from evolution.core.auth_check import preflight as _preflight_lm_credentials
 from evolution.core.abstention import abstained_task_reps
+from evolution.core.atomic_write import atomic_write_bytes
 from evolution.core.saturation_check import (
     saturation_preflight,
     render_saturation_panel,
@@ -876,18 +874,7 @@ def _apply_in_place(
         expected_sha256=expected_sha256,
         path=skill_path,
     )
-    # Replacing the link itself would turn a symlinked SKILL.md into a copy.
-    dest = skill_path.resolve()
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as tmp:
-            tmp.write(evolved_full.encode("utf-8"))
-        shutil.copymode(dest, tmp_path)
-        os.replace(tmp_path, dest)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(skill_path, evolved_full.encode("utf-8"))
     return "applied"
 
 
